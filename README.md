@@ -158,7 +158,10 @@ separate, CPU-only binary: `cargo install --path crates/loractl-api`.
   Applied per example at batch assembly from a seeded host-side generator keyed
   by `(seed, global step, row)` — so it varies across epochs and a resumed run
   reproduces it — against one shared cached empty-caption conditioning. Off by
-  default; see `config/examples/lora.yaml`. Per-tag dropout is #220.
+  default; see `config/examples/lora.yaml`. Before the first step the run
+  reports how many rows it will train unconditioned (`caption dropout: 37 of
+  400 rows over steps 1..=200 (9.3%)`, #251), exact rather than estimated
+  because the generator is pure. Per-tag dropout is #220.
 - **Numerics proof.** `just test` runs an always-on, offline test that pins the
   LoRA toy's trained factors and per-step losses against a checked-in PyTorch
   golden (`1e-5` tolerance; frozen base bit-exact), plus a black-box
@@ -252,7 +255,7 @@ SSE:
 The API is **unauthenticated by default**; the localhost bind is what makes
 that safe and it is enforced — a non-loopback bind refuses to start unless
 `LORACTL_API_TOKEN` is set. Output paths are confined under
-`LORACTL_OUTPUT_BASE`, with `LORACTL_MAX_CONCURRENT_RUNS` and
+`LORACTL_OUTPUT_BASE` and dataset/model paths under `LORACTL_INPUT_BASE`, with `LORACTL_MAX_CONCURRENT_RUNS` and
 `LORACTL_RUN_RETENTION` bounding concurrency and memory. The full wire contract
 lives in [docs/api/events.md](docs/api/events.md); the design decisions in
 [ADR-0003](docs/adrs/0003-http-api-event-streaming.md).
