@@ -29,14 +29,17 @@
 //! `total` is `steps` from the config — a TOTAL, not a remainder, matching
 //! [`ResumeConfig`](crate::config::ResumeConfig)'s contract. Resuming with a
 //! *different* `steps` therefore stretches the decay over the new total; keep
-//! `steps` fixed across a resume to continue the original curve.
+//! `steps` fixed across a resume to continue the original curve. A resume that
+//! changes it under `linear`/`cosine` emits a warning naming both totals
+//! ([`crate::resume::schedule_horizon_warning`], #247).
 //!
 //! # Shape
 //!
 //! Steps are 1-based and the rate is the one **applied during** that step.
 //!
-//! - **Warmup** (`warmup_steps = W`): step `s <= W` runs at `base * s / W`, so
-//!   step `W` reaches the peak exactly.
+//! - **Warmup** (`warmup_steps = W`): step `s <= W` runs at
+//!   `base * (s - 1) / W` — step 1 at rate 0, the diffusers/kohya convention
+//!   (#247) — and step `W + 1` is the first at the peak.
 //! - **Decay** starts after warmup. With `d = s - 1 - W` (0 on the first
 //!   post-warmup step) and `span = max(total - W, 1)`, the progress is
 //!   `p = min(d / span, 1)`:
@@ -49,8 +52,16 @@
 //! The rate is sampled at the *start* of each step (the torch convention), so
 //! `linear`/`cosine` approach `min_lr` over the run and the final step sits one
 //! increment above it; `min_lr` is the asymptote, reached only by a step past
-//! `total`, where `p` clamps at 1. The first post-warmup step is at `p = 0`, so
-//! it repeats the peak: the peak is held for two steps, never skipped.
+//! `total`, where `p` clamps at 1. The first post-warmup step is at `p = 0`,
+//! the peak.
+//!
+//! # Against diffusers
+//!
+//! `constant` (with warmup), `linear` and `cosine` match diffusers' own
+//! `get_*_schedule_with_warmup` at a pinned tag, warmup included, with
+//! `min_lr = 0` (`tests/lr_schedule_reference.rs`): loractl's 1-based step `s`
+//! is diffusers' 0-based scheduler index `s - 1`. `exponential` and `step`
+//! have no diffusers equivalent.
 
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
@@ -141,7 +152,7 @@ impl ScheduleKind {
 pub struct ScheduleConfig {
     /// The decay curve. Default: `constant`.
     pub kind: ScheduleKind,
-    /// Linear warmup from ~0 to the peak over this many steps (0 = none).
+    /// Linear warmup from 0 to the peak over this many steps (0 = none).
     /// Valid with every `kind`, including `constant` (warmup then flat).
     /// Must be less than `steps`.
     pub warmup_steps: u64,
@@ -184,7 +195,7 @@ impl ScheduleConfig {
     pub fn lr_at(&self, base: f64, step: u64, total: u64) -> f64 {
         let idx = step.saturating_sub(1);
         if idx < self.warmup_steps {
-            return base * (idx + 1) as f64 / self.warmup_steps as f64;
+            return base * idx as f64 / self.warmup_steps as f64;
         }
         let d = idx - self.warmup_steps;
         let span = total.saturating_sub(self.warmup_steps).max(1);
@@ -303,15 +314,15 @@ mod tests {
             ..ScheduleConfig::default()
         };
         let got: Vec<f64> = (1..=6).map(|k| s.lr_at(BASE, k, 100)).collect();
-        // Hand-computed: base * {1,2,3,4}/4, then flat.
-        let want = [0.25e-3, 0.5e-3, 0.75e-3, 1e-3, 1e-3, 1e-3];
+        // Hand-computed: base * {0,1,2,3}/4, then flat (diffusers' convention).
+        let want = [0.0, 0.25e-3, 0.5e-3, 0.75e-3, 1e-3, 1e-3];
         for (g, w) in got.iter().zip(want) {
             close(*g, w);
         }
         assert_eq!(
-            got[3].to_bits(),
+            got[4].to_bits(),
             BASE.to_bits(),
-            "step W is exactly the peak"
+            "step W + 1 is exactly the peak"
         );
     }
 
@@ -340,13 +351,15 @@ mod tests {
         close(s.lr_at(BASE, 56, 100), 0.5e-3);
         // Step 11 is the first decay step: p = 0, the peak again.
         assert_eq!(s.lr_at(BASE, 11, 100).to_bits(), BASE.to_bits());
-        // Step 10 (end of warmup) is the peak.
-        assert_eq!(s.lr_at(BASE, 10, 100).to_bits(), BASE.to_bits());
+        // Step 10 is the last warmup step: 9/10 of the peak.
+        close(s.lr_at(BASE, 10, 100), 0.9e-3);
+        // Step 1 runs at rate 0.
+        assert_eq!(s.lr_at(BASE, 1, 100), 0.0);
         // Quarter point: step 33 -> d = 22 -> p = 22/90.
         let p = 22.0 / 90.0;
         close(s.lr_at(BASE, 33, 100), 1e-3 * 0.5 * (1.0 + (PI * p).cos()));
-        // Mid-warmup.
-        close(s.lr_at(BASE, 5, 100), 0.5e-3);
+        // Mid-warmup: step 6 -> 5/10.
+        close(s.lr_at(BASE, 6, 100), 0.5e-3);
         // Beyond total: floor (0).
         assert_eq!(s.lr_at(BASE, 101, 100), 0.0);
         assert_eq!(s.lr_at(BASE, 10_000, 100), 0.0);
@@ -394,8 +407,8 @@ mod tests {
         };
         // d = step - 3 after warmup: drops = d / 3.
         let at = |k| s.lr_at(BASE, k, 100);
-        close(at(1), 0.5e-3);
-        close(at(2), 1e-3);
+        assert_eq!(at(1), 0.0);
+        close(at(2), 0.5e-3);
         close(at(3), 1e-3); // d = 0
         close(at(5), 1e-3); // d = 2
         close(at(6), 1e-4); // d = 3 -> one drop

@@ -125,9 +125,11 @@ fn step_events_carry_the_scheduled_lr() {
     for (step, _, lr) in &got {
         assert_eq!(*lr, config.optim.lr_at(*step, 10), "step {step}");
     }
-    // Warmup ramps to the peak, then decay strictly lowers it.
-    assert!((got[0].2 - 0.01 / 3.0).abs() < 1e-12);
-    assert_eq!(got[2].2, 0.01);
+    // Warmup ramps from 0 (diffusers' convention, #247) to the peak at step
+    // W + 1, then decay strictly lowers it.
+    assert_eq!(got[0].2, 0.0);
+    assert!((got[1].2 - 0.01 / 3.0).abs() < 1e-12);
+    assert_eq!(got[3].2, 0.01);
     assert!(got[9].2 < got[3].2 && got[9].2 > 0.0);
 
     // MockTrainer reports through the same function.
@@ -261,7 +263,7 @@ fn diffusion(dir: PathBuf, dataset: PathBuf, steps: u64, schedule: ScheduleConfi
 /// curve continues; the warmup does not restart.
 ///
 /// The schedule has a 2-step warmup so a restart is unmistakable: a restarted
-/// run would report 0.005 (warmup step 1) at step 3, where the correct rate is
+/// run would report 0.0 (warmup step 1) at step 3, where the correct rate is
 /// the 0.01 peak. That teeth-check is asserted explicitly so the equality
 /// cannot pass vacuously (e.g. a schedule flat over these steps).
 #[test]
@@ -281,7 +283,8 @@ fn a_resumed_run_continues_on_the_curve() {
         (1..=6).collect::<Vec<_>>()
     );
     // Teeth: warmup is visibly different from the peak.
-    assert_eq!(full[0].2, 0.005);
+    assert_eq!(full[0].2, 0.0);
+    assert_eq!(full[1].2, 0.005);
     assert_eq!(full[2].2, 0.01);
 
     let mut resumed = diffusion(out.0.join("recovered"), dataset, 6, schedule);
@@ -302,5 +305,60 @@ fn a_resumed_run_continues_on_the_curve() {
     assert_ne!(
         tail[0].2, full[0].2,
         "the resumed first step must NOT be the warmup's first step"
+    );
+}
+
+/// Every `Warning` message a run emits.
+fn warnings_of(config: &TrainConfig) -> Vec<String> {
+    let mut out = Vec::new();
+    DiffusionTrainer
+        .train(config, &mut |event| {
+            if let TrainEvent::Warning { message } = event {
+                out.push(message);
+            }
+        })
+        .expect("the run completes");
+    out
+}
+
+/// #247: the rate is a pure function of `(step, steps)`, so resuming with a
+/// different `steps` silently stretches a `linear`/`cosine` decay. The
+/// original total is already in the artifact (`ss_max_train_steps`); a resume
+/// that changes it must say so, naming both totals. Resuming with the same
+/// total must not, or the warning is noise nobody reads.
+#[test]
+fn a_resume_that_changes_the_decay_horizon_warns_with_both_totals() {
+    let _lock = TRAIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let out = TempDir::new("lr-horizon");
+    let dataset = staged_dataset(&out);
+    let schedule = cosine_with_warmup(2);
+    let dir = out.0.join("full");
+    steps_of(
+        &mut DiffusionTrainer,
+        &diffusion(dir.clone(), dataset.clone(), 6, schedule.clone()),
+    );
+
+    let mut stretched = diffusion(
+        out.0.join("stretched"),
+        dataset.clone(),
+        8,
+        schedule.clone(),
+    );
+    stretched.resume.from = Some(dir.join("checkpoint-2.safetensors"));
+    let warnings = warnings_of(&stretched);
+    let horizon: Vec<_> = warnings
+        .iter()
+        .filter(|m| m.contains("decay horizon"))
+        .collect();
+    assert_eq!(horizon.len(), 1, "{warnings:#?}");
+    assert!(horizon[0].contains("steps: 6"), "{}", horizon[0]);
+    assert!(horizon[0].contains("steps: 8"), "{}", horizon[0]);
+
+    let mut same = diffusion(out.0.join("same"), dataset, 6, schedule);
+    same.resume.from = Some(dir.join("checkpoint-2.safetensors"));
+    let warnings = warnings_of(&same);
+    assert!(
+        warnings.iter().all(|m| !m.contains("decay horizon")),
+        "{warnings:#?}"
     );
 }
