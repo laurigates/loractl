@@ -1036,9 +1036,9 @@ mod tests {
             assert_eq!(flagged.optim.lr, 0.001);
             assert_eq!(flagged.optim.schedule, from_env.optim.schedule);
             assert_eq!(
-                flagged.optim.lr_at(5, 10),
+                flagged.optim.lr_at(6, 10),
                 0.001,
-                "--lr is the peak: warmup ends exactly at it"
+                "--lr is the peak: step W + 1 runs exactly at it"
             );
             Ok(())
         });

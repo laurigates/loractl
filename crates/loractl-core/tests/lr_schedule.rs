@@ -125,9 +125,11 @@ fn step_events_carry_the_scheduled_lr() {
     for (step, _, lr) in &got {
         assert_eq!(*lr, config.optim.lr_at(*step, 10), "step {step}");
     }
-    // Warmup ramps to the peak, then decay strictly lowers it.
-    assert!((got[0].2 - 0.01 / 3.0).abs() < 1e-12);
-    assert_eq!(got[2].2, 0.01);
+    // Warmup ramps from 0 (diffusers' convention, #247) to the peak at step
+    // W + 1, then decay strictly lowers it.
+    assert_eq!(got[0].2, 0.0);
+    assert!((got[1].2 - 0.01 / 3.0).abs() < 1e-12);
+    assert_eq!(got[3].2, 0.01);
     assert!(got[9].2 < got[3].2 && got[9].2 > 0.0);
 
     // MockTrainer reports through the same function.
@@ -261,7 +263,7 @@ fn diffusion(dir: PathBuf, dataset: PathBuf, steps: u64, schedule: ScheduleConfi
 /// curve continues; the warmup does not restart.
 ///
 /// The schedule has a 2-step warmup so a restart is unmistakable: a restarted
-/// run would report 0.005 (warmup step 1) at step 3, where the correct rate is
+/// run would report 0.0 (warmup step 1) at step 3, where the correct rate is
 /// the 0.01 peak. That teeth-check is asserted explicitly so the equality
 /// cannot pass vacuously (e.g. a schedule flat over these steps).
 #[test]
@@ -281,7 +283,8 @@ fn a_resumed_run_continues_on_the_curve() {
         (1..=6).collect::<Vec<_>>()
     );
     // Teeth: warmup is visibly different from the peak.
-    assert_eq!(full[0].2, 0.005);
+    assert_eq!(full[0].2, 0.0);
+    assert_eq!(full[1].2, 0.005);
     assert_eq!(full[2].2, 0.01);
 
     let mut resumed = diffusion(out.0.join("recovered"), dataset, 6, schedule);

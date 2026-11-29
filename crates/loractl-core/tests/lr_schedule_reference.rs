@@ -11,16 +11,10 @@
 //! diffusers' `lr_lambda(k)` takes a 0-based scheduler index and its value is
 //! applied during optimizer step `k + 1` (the scheduler is stepped after the
 //! optimizer). loractl's [`ScheduleConfig::lr_at`] takes the 1-based step `s`
-//! the rate is applied during. So:
-//!
-//! - **Decay (`s > W`)**: `lr_at(1, s, total) == lambda[s - 1]`, exactly the
-//!   diffusers curve, with `min_lr = 0` (diffusers has no floor).
-//! - **Warmup (`s <= W`)**: `lr_at(1, s, total) == lambda[s]`. This is a
-//!   **deliberate one-step divergence**: diffusers runs step 1 at rate 0 (a
-//!   wasted step) and first reaches the peak at step `W + 1`; loractl starts
-//!   at `1/W` and reaches the peak at step `W`, holding it for two steps (see
-//!   the `schedule` module docs). The divergence is pinned here rather than
-//!   hidden, so switching to the diffusers convention is a visible decision.
+//! the rate is applied during. So at every step, warmup included,
+//! `lr_at(1, s, total) == lambda[s - 1]`, with `min_lr = 0` (diffusers has no
+//! floor). Step 1 of a warmup therefore runs at rate 0, as in diffusers and
+//! kohya (#247).
 //!
 //! `exponential` and `step` have no diffusers equivalent and are not in the
 //! golden.
@@ -57,14 +51,15 @@ fn schedule(case: &Case) -> ScheduleConfig {
 const TOL: f64 = 1e-12;
 
 #[test]
-fn decay_matches_the_diffusers_curve_at_every_step() {
+fn every_step_matches_the_diffusers_curve() {
     let golden = golden();
     assert!(golden.source.starts_with("diffusers "), "{}", golden.source);
     let mut compared = 0;
+    let mut warmup_compared = 0;
     for case in &golden.cases {
         let sched = schedule(case);
         assert_eq!(case.lambda.len() as u64, case.total + 1, "golden shape");
-        for s in (case.warmup_steps + 1)..=case.total {
+        for s in 1..=case.total {
             let ours = sched.lr_at(1.0, s, case.total);
             let theirs = case.lambda[(s - 1) as usize];
             assert!(
@@ -75,9 +70,17 @@ fn decay_matches_the_diffusers_curve_at_every_step() {
                 case.total
             );
             compared += 1;
+            warmup_compared += usize::from(s <= case.warmup_steps);
+        }
+        if case.warmup_steps > 0 {
+            // The convention Lauri chose: a warmup's first step is a zero-rate
+            // step, exactly, on both sides.
+            assert_eq!(sched.lr_at(1.0, 1, case.total), 0.0);
+            assert_eq!(case.lambda[0], 0.0);
         }
     }
-    // Teeth: every kind contributed, and a vacuous loop can't pass.
+    // Teeth: every kind contributed, warmup was exercised, and a vacuous loop
+    // can't pass.
     for kind in ["constant", "linear", "cosine"] {
         assert!(
             golden.cases.iter().any(|c| c.kind == kind),
@@ -85,29 +88,8 @@ fn decay_matches_the_diffusers_curve_at_every_step() {
         );
     }
     assert!(compared > 100, "compared only {compared} steps");
-}
-
-#[test]
-fn warmup_runs_one_step_ahead_of_diffusers_by_design() {
-    let mut compared = 0;
-    for case in golden().cases.iter().filter(|c| c.warmup_steps > 0) {
-        let sched = schedule(case);
-        for s in 1..=case.warmup_steps {
-            let ours = sched.lr_at(1.0, s, case.total);
-            assert!(
-                (ours - case.lambda[s as usize]).abs() <= TOL,
-                "{} W={} step {s}: loractl {ours} vs diffusers lambda[{s}] {}",
-                case.kind,
-                case.warmup_steps,
-                case.lambda[s as usize]
-            );
-            // The divergence is real, not a vacuous equality: diffusers' rate
-            // for the same step is strictly lower.
-            assert!(ours > case.lambda[(s - 1) as usize]);
-            compared += 1;
-        }
-        // diffusers' first step is a zero-rate step; loractl's is not.
-        assert_eq!(case.lambda[0], 0.0);
-    }
-    assert!(compared >= 15, "compared only {compared} warmup steps");
+    assert!(
+        warmup_compared >= 15,
+        "compared only {warmup_compared} warmup steps"
+    );
 }

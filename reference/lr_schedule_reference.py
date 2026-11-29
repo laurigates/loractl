@@ -25,9 +25,8 @@ torch's `ExponentialLR` / `StepLR`) and stay covered by the hand-computed
 cases in `tests/lr_schedule.rs`.
 
 Output: `lambda[k]` for k = 0..=total, diffusers' 0-based scheduler index.
-The Rust side maps its 1-based step onto that index; see
-`tests/lr_schedule_reference.rs` for the mapping and the one deliberate
-divergence (warmup).
+The Rust side maps its 1-based step `s` onto index `s - 1`; see
+`tests/lr_schedule_reference.rs`.
 
 Usage: just lr-schedule-reference
 """
