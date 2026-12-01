@@ -29,6 +29,21 @@ ignore = [
     "RUSTSEC-2026-0367", # extract() preserves SUID/SGID bits
     "RUSTSEC-2026-0368", # extract() creates symlinks escaping the destination
     "RUSTSEC-2026-0369", # extract() applies permissions through symlinks
+    # Five more zip advisories (2026-11) on the same two opt-in paths, the fix
+    # again zip >= 9 and unreachable under burn 0.21. Checked against the
+    # crate sources (candle-core 0.10.2, tch 0.22.0, torch-sys 0.22.0) on
+    # 2026-12-01: none calls `extract()`, `ZipStreamReader` or
+    # `by_index_decrypt`/`by_name_decrypt`; they read entries with
+    # `by_index`/`by_name` only. zip 0.6.6 does build with AES support (tch
+    # takes default features), but `by_index` without a password returns
+    # PASSWORD_REQUIRED for an encrypted entry before any AES code runs. zip
+    # 7.4.0 comes in with default-features = false, so its `legacy-zip`
+    # decoders are not compiled. Re-check when burn is bumped (#79).
+    "RUSTSEC-2026-0429", # extract() aborts on a symlink entry with a large declared size
+    "RUSTSEC-2026-0545", # AES entries returned without checking the authentication code
+    "RUSTSEC-2026-0546", # extract() writes outside the destination through symlink targets
+    "RUSTSEC-2026-0547", # legacy Shrink/Reduce/Implode decoders preallocate the declared size
+    "RUSTSEC-2026-0548", # ZipStreamReader extracts under local-header names
     # zstd-safe 5.0.2 <- zstd 0.11.2 <- zip 0.6.6 <- tch 0.22.0 / torch-sys
     # 0.22.0 <- burn-tch 0.21.0: the same opt-in `tch` path as the zip entries
     # above, and absent from the default and every exercised feature set
