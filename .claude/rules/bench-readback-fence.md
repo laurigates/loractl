@@ -1,3 +1,7 @@
+---
+paths:
+  - "crates/**/*.rs"
+---
 # `just bench` Depends on the Per-Step Loss Readback — Don't Defer or Batch It
 
 `StepBench` (`crates/loractl-core/src/bench.rs`) times a training step as the

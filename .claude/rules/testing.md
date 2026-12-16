@@ -1,3 +1,8 @@
+---
+paths:
+  - "crates/**/*.rs"
+  - "reference/**"
+---
 # Testing — loractl
 
 loractl-specific testing requirements. General test-tier guidance is in the
