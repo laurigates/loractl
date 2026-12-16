@@ -35,9 +35,10 @@ just fmt-check && just lint
 ```
 
 CI additionally runs `feature-lints` (clippy over the opt-in
-mnist/gpt2-real/qwen-vae-real/qwen3vl-real/mmdit-real/wgpu paths) and `deny`
-(`cargo deny check`). Run the matching `just lint-<feature>` / `just deny`
-locally when a change touches a feature-gated path or the dependency graph.
+mnist/gpt2-real/qwen-vae-real/qwen3vl-real/mmdit-real/wgpu paths), `deny`
+(`cargo deny check`) and `security-audit` (`cargo audit`). Run the matching
+`just lint-<feature>` / `just deny` / `just audit` locally when a change touches
+a feature-gated path or the dependency graph.
 
 **The few commands with judgment attached** — the rest are self-explanatory
 from `just --list`:
@@ -112,6 +113,8 @@ this pattern when adding new overridable flags.
   workspace `Cargo.toml` (bumped from 1.85 to satisfy burn 0.21's MSRV). Shared
   deps go in `[workspace.dependencies]`.
 - `Cargo.lock` **is committed** (this workspace produces a binary).
+- Commit scopes track the crates and subsystems: `core`, `cli`, `api`,
+  `config`, `trainer`, `ci`, `docs`.
 - Roadmap milestones are tracked as issues #1–#4, #17–#25 and #82 — keep
   [`docs/roadmap.md`](docs/roadmap.md), the README checklist, and the issues in
   sync when a milestone lands.

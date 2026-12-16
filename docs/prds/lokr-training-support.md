@@ -331,7 +331,7 @@ the prefix and be covered by the same contract test over the Krea 2 sites.
 
 ## Testing
 
-RED → GREEN, per `.claude/rules/testing.md` and `development.md`:
+RED → GREEN, per `.claude/rules/testing.md`:
 
 1. **Numerics golden (RED first).** Add `tests/lokr_reference.rs` pinning
    `LokrDelta::forward` against a **LyCORIS/PyTorch reference**: a new

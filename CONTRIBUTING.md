@@ -86,7 +86,6 @@ reference, not merely asserted to run. The numerics proofs assert against
 checked-in **PyTorch goldens** (regenerate with `just reference` /
 `just flow-reference` / `just gpt2-tiny-reference`, which need `torch` via
 `uv`). Follow RED → GREEN → REFACTOR — see
-[`.claude/rules/development.md`](.claude/rules/development.md) and
 [`.claude/rules/testing.md`](.claude/rules/testing.md).
 
 ## Commits & PRs
