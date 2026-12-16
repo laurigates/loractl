@@ -56,7 +56,8 @@ a chore:
 1. Read the claim it printed. Decide whether the prose is *still true* — Surface
    only knows the code moved, never whether the sentence is now wrong.
 2. If the prose is stale, fix it first.
-3. Only then `surf verify` to re-seal the hash, and commit prose + code together.
+3. Only then re-seal that one anchor with `surf verify "<its at: value>"` (bare
+   `surf verify` re-seals every claim), and commit prose + code together.
 
 `surf check --format json` emits a machine-readable verdict if you want a
 reviewer to judge the "is it still true?" half.
