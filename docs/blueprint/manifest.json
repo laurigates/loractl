@@ -1,9 +1,9 @@
 {
-  "format_version": "3.4.0",
+  "format_version": "3.5.0",
   "created_at": "2026-07-04T04:52:01Z",
-  "updated_at": "2026-08-10T11:19:35Z",
+  "updated_at": "2026-12-14T06:03:32Z",
   "created_by": {
-    "blueprint_plugin": "3.38.0"
+    "blueprint_plugin": "3.52.7"
   },
   "project": {
     "name": "loractl",
@@ -126,7 +126,7 @@
     "documents": {
       "ADR-0001": {
         "path": "docs/adrs/0001-first-real-target-model.md",
-        "title": "First real target model for LoRA adaptation (M3)",
+        "title": "0001 — First real target model for LoRA adaptation (M3)",
         "status": "Accepted",
         "domain": null,
         "relates_to": [],
@@ -135,7 +135,7 @@
       },
       "ADR-0002": {
         "path": "docs/adrs/0002-adapter-format-and-sample-semantics.md",
-        "title": "Adapter format and sample semantics (M4)",
+        "title": "0002 — Adapter format and sample semantics (M4)",
         "status": "Accepted",
         "domain": null,
         "relates_to": [],
@@ -144,7 +144,7 @@
       },
       "ADR-0003": {
         "path": "docs/adrs/0003-http-api-event-streaming.md",
-        "title": "HTTP API: event serialization, streaming, and run lifecycle (M5)",
+        "title": "0003 — HTTP API: event serialization, streaming, and run lifecycle (M5)",
         "status": "Accepted",
         "domain": null,
         "relates_to": [],
@@ -153,7 +153,7 @@
       },
       "ADR-0004": {
         "path": "docs/adrs/0004-krea2-image-diffusion-target.md",
-        "title": "Krea 2 as the image-diffusion LoRA target (M6+)",
+        "title": "0004 — Krea 2 as the image-diffusion LoRA target (M6+)",
         "status": "Accepted",
         "domain": null,
         "relates_to": [],
@@ -162,7 +162,7 @@
       },
       "ADR-0005": {
         "path": "docs/adrs/0005-int4-training-vram-bound.md",
-        "title": "int4 real-model training is VRAM-bound, not a cubecl reclaim bug; offloading is burn/loractl's job",
+        "title": "0005 — int4 real-model training is VRAM-bound, not a cubecl reclaim bug; offloading is burn/loractl's job",
         "status": "Accepted",
         "domain": null,
         "relates_to": [],
@@ -171,7 +171,7 @@
       },
       "ADR-0006": {
         "path": "docs/adrs/0006-reduced-precision-accuracy-gate.md",
-        "title": "Relative-accuracy gate for reduced-precision numerics (int8/int4/fp8/f16)",
+        "title": "0006 — Relative-accuracy gate for reduced-precision numerics (int8/int4/fp8/f16)",
         "status": "Accepted",
         "domain": null,
         "relates_to": [],
@@ -180,7 +180,7 @@
       },
       "ADR-0007": {
         "path": "docs/adrs/0007-adapter-algorithm-strategy.md",
-        "title": "Adapter-algorithm strategy: which PEFT methods to support, and separating parameter-efficiency from the VRAM wall",
+        "title": "0007 — Adapter-algorithm strategy: which PEFT methods to support, and separating parameter-efficiency from the VRAM wall",
         "status": "Proposed",
         "domain": null,
         "relates_to": [],
@@ -189,7 +189,7 @@
       },
       "ADR-0008": {
         "path": "docs/adrs/0008-host-offload-mechanism-and-scope.md",
-        "title": "Host-RAM offload: explicit scheduled transfer, not demand paging; and why the lever stays reserved",
+        "title": "0008 — Host-RAM offload: explicit scheduled transfer, not demand paging; and why the lever stays reserved",
         "status": "Accepted",
         "domain": null,
         "relates_to": [],
@@ -198,7 +198,7 @@
       },
       "ADR-0010": {
         "path": "docs/adrs/0010-rtx4090-throughput-lever-triage.md",
-        "title": "RTX 4090 throughput: the premise is unmeasured, and three of the four proposed levers are already shipped or dead by construction",
+        "title": "0010 — RTX 4090 throughput: the premise is unmeasured, and three of the four proposed levers are already shipped or dead by construction",
         "status": "Accepted",
         "domain": null,
         "relates_to": [],
@@ -216,7 +216,7 @@
       },
       "ADR-0011": {
         "path": "docs/adrs/0011-comfyui-cross-process-vram-sharing.md",
-        "title": "Cross-process VRAM sharing with ComfyUI is closed at the cubecl storage layer, and would not fit the card even if it were open",
+        "title": "0011 — Cross-process VRAM sharing with ComfyUI is closed at the cubecl storage layer, and would not fit the card even if it were open",
         "status": "Accepted",
         "domain": null,
         "relates_to": [],
@@ -225,7 +225,7 @@
       },
       "ADR-0012": {
         "path": "docs/adrs/0012-diffusion-resume-semantics.md",
-        "title": "Diffusion resume: `steps` is a total, provenance is read, and the optimizer state lives in a sidecar",
+        "title": "0012 — Diffusion resume: `steps` is a total, provenance is read, and the optimizer state lives in a sidecar",
         "status": "Accepted",
         "domain": null,
         "relates_to": [],
@@ -234,12 +234,26 @@
       },
       "ADR-0013": {
         "path": "docs/adrs/0013-minimax-h3-conditioner.md",
-        "title": "MiniMax H3's conditioner: loractl's f32 encode path rules out the 32B, and a projected 4B is the only route that fits the box",
+        "title": "0013 — MiniMax H3's conditioner: loractl's f32 encode path rules out the 32B, and a projected 4B is the only route that fits the box",
         "status": "Proposed",
         "domain": null,
         "relates_to": [],
         "github_issues": [],
         "created": "2026-08-09"
+      },
+      "ADR-0014": {
+        "path": "docs/adrs/0014-binary-releases-with-dist-and-homebrew.md",
+        "title": "0014 — Binary releases: release-please tags, dist builds, and a Homebrew formula pushed with a GitHub App",
+        "status": "Accepted",
+        "relates_to": [],
+        "github_issues": []
+      },
+      "ADR-0009": {
+        "path": "docs/adrs/0009-bench-step-timing-mechanism.md",
+        "title": "0009 — Step throughput is timed from the `TrainEvent` stream, fenced by the loss readback",
+        "status": "Accepted",
+        "relates_to": [],
+        "github_issues": []
       }
     },
     "github_issues": {}
@@ -260,6 +274,14 @@
       "changes": [
         "Added automation block (autonomy_level=1, interaction_mode=normal, work_orders auto_draft/auto_execute=false)",
         "task_registry auto_run/schedule contract now executed by blueprint-autorun"
+      ]
+    },
+    {
+      "from": "3.4.0",
+      "to": "3.5.0",
+      "date": "2026-12-14T06:03:32Z",
+      "changes": [
+        "id_registry maintained by one engine (blueprint-autorun.sh --registry-reconcile)"
       ]
     }
   ]
