@@ -96,6 +96,6 @@ and, when the change touches a feature-gated path, the matching
 The failure is silent and delayed by construction: nothing errors, because
 nothing compiled. The cost of prevention is one `just lint` (which the repo's
 documented pre-commit gate already prescribes — see
-[`development.md`](development.md)); the cost of missing it is a broken example
+[`CLAUDE.md`](../../CLAUDE.md) § Commands); the cost of missing it is a broken example
 discovered by hand on the GPU host, or a feature path that has been quietly
 uncompilable for weeks.

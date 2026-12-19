@@ -35,9 +35,10 @@ just fmt-check && just lint
 ```
 
 CI additionally runs `feature-lints` (clippy over the opt-in
-mnist/gpt2-real/qwen-vae-real/qwen3vl-real/mmdit-real/wgpu paths) and `deny`
-(`cargo deny check`). Run the matching `just lint-<feature>` / `just deny`
-locally when a change touches a feature-gated path or the dependency graph.
+mnist/gpt2-real/qwen-vae-real/qwen3vl-real/mmdit-real/wgpu paths), `deny`
+(`cargo deny check`) and `security-audit` (`cargo audit`). Run the matching
+`just lint-<feature>` / `just deny` / `just audit` locally when a change touches
+a feature-gated path or the dependency graph.
 
 **The few commands with judgment attached** — the rest are self-explanatory
 from `just --list`:
@@ -49,7 +50,7 @@ from `just --list`:
 | `just bench-offline` | Keeps the harness runnable without a GPU. Its *numbers are meaningless* (a 2-block toy at 32px) — smoke only. |
 | `just test-cuda` / `just test-wgpu` | Real-GPU smokes, opt-in. Hosted CI is GPU-free (ndarray default). |
 | `just quant-probe` | On-box int8/int4 VRAM + dequant-error proof. |
-| `just surf` | The docs↔code drift gate over `hubs/*.md` (CI parity: `docs-drift.yml`). A hit means the anchored *code* moved — never that the prose is wrong. Re-read the claim, fix `hubs/` if it is now stale, and only then `surf verify` to re-seal. Needs `surf` on PATH; CI installs its own, so the gate holds either way. |
+| `just surf` | The docs↔code drift gate over `hubs/*.md` (CI parity: `docs-drift.yml`). A hit means the anchored *code* moved — never that the prose is wrong. Re-read the claim, fix `hubs/` if it is now stale, and only then re-seal that one anchor with `surf verify "<its at: value>"`; bare `surf verify` re-seals every claim (procedure: the `surf-anchor-reseal` skill). Needs `surf` on PATH; CI installs its own, so the gate holds either way. |
 
 Real GPU proofs run on the self-hosted RTX 4090 via a **dispatchable**
 workflow: `gh workflow run gpu.yml` (`-f suite=all` adds the wgpu smokes,
@@ -112,6 +113,8 @@ this pattern when adding new overridable flags.
   workspace `Cargo.toml` (bumped from 1.85 to satisfy burn 0.21's MSRV). Shared
   deps go in `[workspace.dependencies]`.
 - `Cargo.lock` **is committed** (this workspace produces a binary).
+- Commit scopes track the crates and subsystems: `core`, `cli`, `api`,
+  `config`, `trainer`, `ci`, `docs`.
 - Roadmap milestones are tracked as issues #1–#4, #17–#25 and #82 — keep
   [`docs/roadmap.md`](docs/roadmap.md), the README checklist, and the issues in
   sync when a milestone lands.

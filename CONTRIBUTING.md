@@ -56,7 +56,8 @@ a chore:
 1. Read the claim it printed. Decide whether the prose is *still true* — Surface
    only knows the code moved, never whether the sentence is now wrong.
 2. If the prose is stale, fix it first.
-3. Only then `surf verify` to re-seal the hash, and commit prose + code together.
+3. Only then re-seal that one anchor with `surf verify "<its at: value>"` (bare
+   `surf verify` re-seals every claim), and commit prose + code together.
 
 `surf check --format json` emits a machine-readable verdict if you want a
 reviewer to judge the "is it still true?" half.
@@ -86,7 +87,6 @@ reference, not merely asserted to run. The numerics proofs assert against
 checked-in **PyTorch goldens** (regenerate with `just reference` /
 `just flow-reference` / `just gpt2-tiny-reference`, which need `torch` via
 `uv`). Follow RED → GREEN → REFACTOR — see
-[`.claude/rules/development.md`](.claude/rules/development.md) and
 [`.claude/rules/testing.md`](.claude/rules/testing.md).
 
 ## Commits & PRs
