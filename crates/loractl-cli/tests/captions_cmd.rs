@@ -77,3 +77,100 @@ fn a_folder_of_only_skipped_formats_is_reported_and_an_empty_one_is_an_error() {
 
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[cfg(unix)]
+mod draft {
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Output};
+
+    /// A dataset of empty `images`, plus a captioner running `script`.
+    fn fixture(tag: &str, images: &[&str], script: &str) -> (PathBuf, PathBuf) {
+        let root =
+            std::env::temp_dir().join(format!("loractl-cli-draft-{tag}-{}", std::process::id()));
+        let dataset = root.join("data set");
+        std::fs::create_dir_all(&dataset).unwrap();
+        for image in images {
+            std::fs::write(dataset.join(image), "").unwrap();
+        }
+        let captioner = root.join("captioner");
+        std::fs::write(&captioner, format!("#!/bin/sh\n{script}\n")).unwrap();
+        std::fs::set_permissions(&captioner, std::fs::Permissions::from_mode(0o755)).unwrap();
+        (dataset, captioner)
+    }
+
+    fn draft(dataset: &Path, captioner: &Path, args: &[&str]) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_loractl"))
+            .args(["captions", "draft"])
+            .arg(dataset)
+            .arg("--with")
+            .arg(captioner)
+            .args(args)
+            .output()
+            .expect("run `loractl captions draft`")
+    }
+
+    fn read(dataset: &Path, name: &str) -> String {
+        std::fs::read_to_string(dataset.join(name)).unwrap()
+    }
+
+    #[test]
+    fn it_captions_only_images_without_a_file_and_passes_arguments_through() {
+        let (dataset, captioner) = fixture(
+            "ok",
+            &["a.png", "b.png", "c.png"],
+            r#"echo "$1 $2"; basename "$3""#,
+        );
+        std::fs::write(dataset.join("a.txt"), "mine").unwrap();
+        std::fs::write(dataset.join("b.txt"), "").unwrap();
+
+        let output = draft(
+            &dataset,
+            &captioner,
+            &["--trigger-word", "sks woman", "--", "--style", "two words"],
+        );
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(read(&dataset, "a.txt"), "mine");
+        assert_eq!(read(&dataset, "b.txt"), "", "an empty caption is a choice");
+        assert_eq!(
+            read(&dataset, "c.txt"),
+            "sks woman, --style two words c.png\n"
+        );
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(stdout.contains("3 images, 2 captioned"), "{stdout}");
+        assert!(
+            stdout.contains("caption without a trigger word: 1"),
+            "{stdout}"
+        );
+        std::fs::remove_dir_all(dataset.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn a_failing_or_silent_captioner_stops_the_run_and_keeps_earlier_captions() {
+        for (tag, on_b, message) in [
+            ("fail", "echo partial; exit 3", "exit status: 3"),
+            ("silent", "exit 0", "printed nothing"),
+        ] {
+            let (dataset, captioner) = fixture(
+                tag,
+                &["a.png", "b.png", "c.png"],
+                &format!("case \"$1\" in *b.png) {on_b};; esac\necho ok"),
+            );
+            let output = draft(&dataset, &captioner, &[]);
+            assert!(!output.status.success());
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            assert!(
+                stderr.contains(message) && stderr.contains("b.png"),
+                "{stderr}"
+            );
+            assert_eq!(read(&dataset, "a.txt"), "ok\n");
+            assert!(!dataset.join("b.txt").exists());
+            assert!(!dataset.join("c.txt").exists());
+            std::fs::remove_dir_all(dataset.parent().unwrap()).ok();
+        }
+    }
+}
