@@ -564,8 +564,11 @@ alternatives they were chosen over — are
   mattered: a NaN moment restores cleanly and kills the run one step later
   inside `check_step_loss`, whose message blames f16 range unconditionally —
   so without the guard the operator is sent to `compute.precision` instead of to
-  the file. `save_optimizer_state` writes in place with no temp-and-rename, so a
-  truncated sidecar is reachable rather than hypothetical.
+  the file. A truncated file is a separate failure and does not parse.
+- **Adapters and sidecars are written to a temporary file and renamed**
+  (`crates/loractl-core/src/atomic_file.rs`), so an interrupted write leaves the
+  previous artifact intact. The adapter and its sidecar are still two renames;
+  the step-count check above covers a kill between them.
 - **Not restored: the RNG stream.** burn 0.21 exposes no save/restore, so a
   resumed run is a continuation and not a bit-identical replay. The single
   resume `Warning` says so.

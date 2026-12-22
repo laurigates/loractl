@@ -43,6 +43,7 @@
 //! sink](crate::event::TrainEvent).
 
 use crate::adapters::LoraAdapters;
+use crate::atomic_file::write_atomically;
 use crate::config::{OutputConfig, ResumeConfig, ScheduleConfig, ScheduleKind};
 use crate::export::{OwnedF32Tensor, to_owned_f32};
 use crate::metadata::{LoraMetadata, read_metadata};
@@ -261,8 +262,8 @@ pub fn plan_resume(resume: &ResumeConfig, output: &OutputConfig) -> Result<Optio
         bail!(
             "{} records {steps_done} of {planned} steps and carries no \
              training-finished timestamp — the final export is only ever written \
-             on a completed run, so this file is a checkpoint copied into place \
-             or an interrupted write. Set `resume.allow_unfinished: true` (or \
+             on a completed run, so this file is a checkpoint copied into place. \
+             Set `resume.allow_unfinished: true` (or \
              pass --resume-unfinished) to use it anyway, name it explicitly with \
              `resume.from` / --resume, or pass --no-resume to start fresh.",
             source.display()
@@ -473,9 +474,10 @@ pub fn save_optimizer_state<AB: AutodiffBackend>(
     // No sd-webui hashes here (unlike `export_adapters`): nothing indexes this
     // file, and computing them costs a second full serialization of the
     // largest artifact the run writes.
-    safetensors::serialize_to_file(views, Some(header), path)
-        .with_context(|| format!("writing optimizer state to {}", path.display()))?;
-    Ok(())
+    write_atomically(path, |tmp| {
+        Ok(safetensors::serialize_to_file(views, Some(header), tmp)?)
+    })
+    .with_context(|| format!("writing optimizer state to {}", path.display()))
 }
 
 /// Read a sidecar back into `optim`, rebuilding the `ParamId` map against the
@@ -551,8 +553,7 @@ pub fn load_optimizer_state<AB: AutodiffBackend>(
         // one step later inside `check_step_loss` — whose message blames f16
         // range unconditionally (`.claude/rules/gpu-runner-failure-signatures.md`),
         // pointing the operator at `compute.precision` rather than at this
-        // file. `save_optimizer_state` writes in place with no temp-and-rename,
-        // so a truncated or half-rewritten sidecar is a reachable source.
+        // file. A truncated file never reaches here: it fails to parse above.
         if let Some(bad) = vals.iter().position(|v| !v.is_finite()) {
             bail!(
                 "optimizer state {key} is not finite (element {bad} is {}) — \

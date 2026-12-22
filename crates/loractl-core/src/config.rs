@@ -703,9 +703,9 @@ pub struct ResumeConfig {
     ///
     /// Off by default and a hard error rather than a warning: the final
     /// export is *only* ever written with a finish timestamp, so an unfinished
-    /// file at that path means someone copied a checkpoint over it or a write
-    /// was interrupted — and a warning scrolls past inside a multi-hour run
-    /// whose whole cost is what the mistake wastes. An operator who knows the
+    /// file at that path means someone copied a checkpoint over it — and a
+    /// warning scrolls past inside a multi-hour run whose whole cost is what
+    /// the mistake wastes. An operator who knows the
     /// file is good sets this (or passes `--resume-unfinished`). It does not
     /// apply to `from`, which is explicit already.
     pub allow_unfinished: bool,

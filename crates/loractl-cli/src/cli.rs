@@ -373,7 +373,7 @@ struct TrainCmd {
     /// Override `resume.allow_unfinished`: let the automatic path resume an
     /// artifact whose `__metadata__` says the run that wrote it did not
     /// finish. Only needed after a checkpoint has been copied over the final
-    /// artifact, or an interrupted write — `--resume` does not need it.
+    /// artifact — `--resume` does not need it.
     #[arg(long)]
     resume_unfinished: bool,
 }

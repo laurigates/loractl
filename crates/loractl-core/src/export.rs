@@ -28,6 +28,7 @@
 //! early interop lock (see the milestone plan / ADR-0004).
 
 use crate::adapters::LoraAdapters;
+use crate::atomic_file::write_atomically;
 use crate::metadata::LoraMetadata;
 use anyhow::{Context, Result, bail};
 use burn::module::Param;
@@ -350,10 +351,12 @@ pub fn export_adapters<B: Backend>(
         }
     };
 
-    safetensors::serialize_to_file(views, header, path)
-        .with_context(|| format!("writing adapter export to {}", path.display()))?;
-
-    Ok(())
+    // Via a temporary: on a resume `path` is usually the file the run resumed
+    // from, and an interrupted in-place write would destroy it.
+    write_atomically(path, |tmp| {
+        Ok(safetensors::serialize_to_file(views, header, tmp)?)
+    })
+    .with_context(|| format!("writing adapter export to {}", path.display()))
 }
 
 /// Load a previously [`export_adapters`]-written file back into a freshly

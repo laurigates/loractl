@@ -1,0 +1,123 @@
+//! Write-then-rename for the artifacts a run cannot afford to lose.
+//!
+//! `safetensors::serialize_to_file` and `std::fs::write` truncate the
+//! destination before the first byte of the new content exists. On a resume
+//! the destination is usually the file the run resumed from, so a kill or a
+//! full disk mid-write would destroy the old adapter without producing a new
+//! one. [`write_atomically`] keeps the old file until the new one is complete.
+
+use anyhow::{Context, Result};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Produce `path` by running `write` on a temporary sibling, syncing it, and
+/// renaming it into place. If anything fails the temporary is removed and
+/// whatever was at `path` before is untouched.
+///
+/// `path`'s parent directory must exist.
+pub(crate) fn write_atomically(path: &Path, write: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
+    let tmp = temp_sibling(path);
+    let result = write(&tmp)
+        .and_then(|()| {
+            // Opened for writing because Windows refuses to flush a read-only
+            // handle. Synced before the rename so a power loss cannot publish
+            // a name whose data never reached the disk.
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&tmp)
+                .and_then(|f| f.sync_all())
+                .with_context(|| format!("syncing {}", tmp.display()))
+        })
+        .and_then(|()| {
+            std::fs::rename(&tmp, path)
+                .with_context(|| format!("moving {} to {}", tmp.display(), path.display()))
+        });
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
+/// A sibling of `path` no other writer uses: the process id separates
+/// processes, and the counter separates concurrent runs inside one
+/// `loractl-api` process. Appended to the full file name, so
+/// `x.safetensors` and `x.safetensors.json` cannot collide.
+fn temp_sibling(path: &Path) -> PathBuf {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(
+        ".tmp{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    path.with_file_name(name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anyhow::bail;
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let dir =
+                std::env::temp_dir().join(format!("loractl-{tag}-{}-{nanos}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn names(&self) -> Vec<String> {
+            std::fs::read_dir(&self.0)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect()
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn a_failed_write_leaves_the_old_file_and_no_temporary() {
+        let dir = TempDir::new("atomic-fail");
+        let path = dir.0.join("lora.safetensors");
+        std::fs::write(&path, b"the only good copy").unwrap();
+
+        let err = write_atomically(&path, |tmp| {
+            std::fs::write(tmp, b"half a fi")?;
+            bail!("disk full")
+        })
+        .expect_err("the writer's error is returned");
+
+        assert!(format!("{err:#}").contains("disk full"), "{err:#}");
+        assert_eq!(std::fs::read(&path).unwrap(), b"the only good copy");
+        assert_eq!(dir.names(), vec!["lora.safetensors"]);
+    }
+
+    #[test]
+    fn a_successful_write_replaces_the_file_and_leaves_no_temporary() {
+        let dir = TempDir::new("atomic-ok");
+        let path = dir.0.join("lora.safetensors");
+        std::fs::write(&path, b"old").unwrap();
+        write_atomically(&path, |tmp| Ok(std::fs::write(tmp, b"new")?)).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        assert_eq!(dir.names(), vec!["lora.safetensors"]);
+    }
+
+    /// Two runs inside one `loractl-api` process share a process id, so the
+    /// temporary name needs more than that to be private to one write.
+    #[test]
+    fn concurrent_writes_in_one_process_get_different_temporaries() {
+        let path = Path::new("/out/lora.safetensors");
+        assert_ne!(temp_sibling(path), temp_sibling(path));
+    }
+}

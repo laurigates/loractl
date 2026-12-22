@@ -226,3 +226,14 @@ cannot decay into "someone added it and nobody noticed".
   optimizer state.
 - **Multi-file / sharded adapters** would break the "sidecar beside the source,
   same stem" rule, which assumes one artifact per run.
+
+## Addendum (2026-12-22)
+
+**Artifact writes are atomic.** The adapter export, its optimizer sidecar and
+the synthetic path's snapshot were written in place, so a kill or a full disk
+during the final export of a resumed run destroyed the file it had resumed
+from. All three now write a temporary sibling, sync it and rename it
+(`crates/loractl-core/src/atomic_file.rs`). Decision 4 lists "a write was
+interrupted" as a source of an unfinished file at the final path; that was
+wrong before this change as well, because a short safetensors file does not
+parse. The one remaining source is a copied checkpoint.

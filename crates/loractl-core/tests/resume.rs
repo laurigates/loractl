@@ -266,9 +266,8 @@ fn restored_optimizer_moments_change_the_next_update() {
 ///
 /// The final export is only ever written with a finish timestamp, so an
 /// unfinished file there means a checkpoint was copied into place (exactly the
-/// recovery workflow the issue describes) or a write was interrupted. Refusing
-/// costs one flag; not refusing costs a run that silently trains on a file
-/// nobody chose.
+/// recovery workflow the issue describes). Refusing costs one flag; not
+/// refusing costs a run that silently trains on a file nobody chose.
 #[test]
 fn an_unfinished_auto_target_is_refused_by_name_with_a_documented_way_through() {
     const BASE: u64 = 4;
@@ -441,10 +440,9 @@ fn a_corrupt_resume_source_is_refused_by_tensor_name() {
 /// named. A corrupt moment restores cleanly, poisons the first update, and the
 /// run dies one step later inside `check_step_loss` — whose message blames f16
 /// range unconditionally (`.claude/rules/gpu-runner-failure-signatures.md`),
-/// sending the operator to `compute.precision` instead of to this file. The
-/// source is reachable: `save_optimizer_state` writes in place with no
-/// temp-and-rename, so an interrupted write leaves a structurally valid file
-/// with garbage in it.
+/// sending the operator to `compute.precision` instead of to this file.
+/// (A *truncated* sidecar is a different failure: it does not parse. See
+/// `a_rewrite_never_touches_the_previous_artifacts_in_place`.)
 #[test]
 fn a_corrupt_optimizer_sidecar_is_refused_by_key() {
     const BASE: u64 = 2;
@@ -476,6 +474,54 @@ fn a_corrupt_optimizer_sidecar_is_refused_by_key() {
     // Named as the sidecar, not as the adapter: the whole point is that the
     // operator is sent to the right file.
     assert!(message.contains("sidecar"), "{message}");
+}
+
+/// The final export of a resumed run replaces the file it resumed from, so
+/// both artifacts must be written beside the old ones and renamed into place:
+/// an interrupted in-place write would lose the only finished adapter.
+///
+/// A hard link to each old artifact is the detector. A rename gives the path a
+/// new inode and leaves the link's contents alone; a truncating write goes
+/// through to the link.
+#[test]
+fn a_rewrite_never_touches_the_previous_artifacts_in_place() {
+    const BASE: u64 = 2;
+    let _lock = TRAIN_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let out = TempDir::new("resume-atomic");
+    let dataset = staged_dataset(&out);
+    let dir = out.0.join("out");
+    run(&config(dir.clone(), dataset.clone(), BASE));
+
+    let artifacts = ["krea2-lora.safetensors", "krea2-lora.optim.safetensors"];
+    let before: Vec<Vec<u8>> = artifacts
+        .iter()
+        .map(|name| {
+            std::fs::hard_link(dir.join(name), out.0.join(name)).unwrap();
+            std::fs::read(dir.join(name)).unwrap()
+        })
+        .collect();
+
+    run(&config(dir.clone(), dataset.clone(), BASE + 1));
+    for (name, before) in artifacts.iter().zip(&before) {
+        assert_eq!(
+            &std::fs::read(out.0.join(name)).unwrap(),
+            before,
+            "{name} was rewritten in place"
+        );
+        assert_ne!(&std::fs::read(dir.join(name)).unwrap(), before, "{name}");
+    }
+
+    // A short sidecar is a parse error, not a silently partial restore.
+    let sidecar = dir.join(artifacts[1]);
+    let bytes = std::fs::read(&sidecar).unwrap();
+    std::fs::write(&sidecar, &bytes[..bytes.len() - 1]).unwrap();
+    let err = DiffusionTrainer
+        .train(&config(dir, dataset, BASE + 2), &mut |_| {})
+        .expect_err("a truncated sidecar must not be resumed from");
+    let message = format!("{err:#}");
+    assert!(message.contains("parsing optimizer state"), "{message}");
 }
 
 /// `resume.auto: false` (`--no-resume`) forces a fresh start into a directory

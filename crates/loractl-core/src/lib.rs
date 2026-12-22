@@ -69,6 +69,7 @@
 pub mod accuracy;
 pub mod adapter;
 pub mod adapters;
+mod atomic_file;
 pub mod bench;
 pub mod block_ckpt;
 pub mod burn_trainer;
