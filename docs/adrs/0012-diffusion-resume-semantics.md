@@ -308,3 +308,21 @@ the draws along with the numbering.
 The loss values of a given seed changed once with this. The objective and the
 timestep distribution did not: the draws go through the same `flow::logit_to_t`
 that the golden pins.
+
+**Considered: `burn_train::checkpoint` (Decision 5, #214).** burn-train has a
+checkpointer, so `crates/loractl-core/src/resume.rs` was compared with it at
+0.21.0, the pinned version, and at 0.22.1. The module stays as it is.
+
+- burn keys the optimizer record by `ParamId`, which is random per construction,
+  and `import_adapters` mints new ids. A record written by burn would restore
+  nothing here, without an error. 0.22.1 still keys it that way.
+- Most of the module is loractl's own policy: the source checks, the provenance
+  states, the step-count match between adapter and sidecar, the site-path keys
+  and the operator message. Delegating would replace only the file read and
+  write, and would add a dependency and a second file format.
+- `LearningCheckpointer` needs a `Learner` and panics on IO errors.
+  `KeepLastNCheckpoints` deletes `epoch - N`, which names no file when
+  checkpoints are numbered by step.
+
+Revisit if burn keys optimizer records by module path on load, or if the kohya
+file stops being the resume source.
