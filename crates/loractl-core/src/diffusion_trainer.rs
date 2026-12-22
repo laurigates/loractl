@@ -580,6 +580,9 @@ fn encode_phase<B: burn::tensor::backend::Backend>(
     if let Some(message) = crate::envelope::preflight_advisory(config) {
         (sink.borrow_mut())(TrainEvent::Warning { message });
     }
+    if let Some(message) = crate::dataset::skipped_images_warning(&config.dataset.path)? {
+        (sink.borrow_mut())(TrainEvent::Warning { message });
+    }
 
     emit(
         PhaseName::Encode,
@@ -2174,9 +2177,14 @@ mod tests {
     }
 
     /// Drives the real `encode_phase` for the real `Krea2` variant at
-    /// `resolution`, int4 on a GPU backend, over a folder of `images` PNGs. There is no model under `model.base`, so the call
+    /// `resolution`, int4 on a GPU backend, over a folder of `images` PNGs plus
+    /// `extra` empty files. There is no model under `model.base`, so the call
     /// fails when it loads the VAE; returns the events emitted before that.
-    fn encode_events_without_a_model(resolution: u32, images: usize) -> Vec<TrainEvent> {
+    fn encode_events_without_a_model(
+        resolution: u32,
+        images: usize,
+        extra: &[&str],
+    ) -> Vec<TrainEvent> {
         use crate::config::{BackendKind, ComputeConfig, DatasetConfig, Quant};
         use burn::backend::NdArray;
         use std::sync::atomic::{AtomicU64, Ordering};
@@ -2192,6 +2200,9 @@ mod tests {
             image::RgbImage::from_fn(8, 8, |x, y| image::Rgb([(x * 8) as u8, (y * 8) as u8, 7]))
                 .save(dir.join(format!("{i}.png")))
                 .unwrap();
+        }
+        for name in extra {
+            std::fs::write(dir.join(name), "").unwrap();
         }
         // #200: the tokenizer is resolved BEFORE the VAE, and with none under
         // the (absent) base the resolver would fetch from the network. An
@@ -2275,9 +2286,8 @@ mod tests {
     /// it failed nothing.
     #[test]
     fn the_fit_advisory_reaches_the_sink_before_the_encode_phase() {
-        let events = encode_events_without_a_model(1024, 1);
-        let warnings = warnings(&events);
-        let [(at, message)] = warnings[..] else {
+        let events = encode_events_without_a_model(1024, 1, &[]);
+        let [(at, message)] = warnings(&events)[..] else {
             panic!("the 1024px int4 config must be warned about once: {events:#?}");
         };
         assert!(
@@ -2291,7 +2301,28 @@ mod tests {
     /// says nothing about the fit and a large dataset is not warned about.
     #[test]
     fn a_large_dataset_at_the_measured_resolution_is_not_warned_about() {
-        let events = encode_events_without_a_model(512, 49);
+        let events = encode_events_without_a_model(512, 49, &[]);
+        assert!(warnings(&events).is_empty(), "{events:#?}");
+    }
+
+    /// Images the scan skips because of their format get one warning, before
+    /// the encode phase. Files that are not images do not count.
+    #[test]
+    fn skipped_image_formats_are_warned_about_once() {
+        let events = encode_events_without_a_model(
+            512,
+            1,
+            &["d.webp", "b.HEIC", "a.webp", "c.tiff", "0.txt", "notes.md"],
+        );
+        let [(at, message)] = warnings(&events)[..] else {
+            panic!("expected one warning: {events:#?}");
+        };
+        assert!(at < first_encode(&events), "{events:#?}");
+        assert!(message.contains("4 image(s)"), "{message}");
+        assert!(message.contains("(a.webp, b.HEIC, c.tiff, …)"), "{message}");
+        assert!(message.contains("loractl captions check"), "{message}");
+
+        let events = encode_events_without_a_model(512, 1, &["0.txt", "notes.md"]);
         assert!(warnings(&events).is_empty(), "{events:#?}");
     }
 }

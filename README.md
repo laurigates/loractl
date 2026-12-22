@@ -314,10 +314,11 @@ dataset:
   roughly `resolution²` pixels. That crop is **lossy at the edges**: an image
   far from every bucket's aspect loses the overflow, so crop it yourself when
   the subject sits near a border — or see `bucketing: grid` below.
-- **`.png`, `.jpg`, `.jpeg` only** — every other extension is skipped
-  *silently*. A folder of `.webp` therefore reads as empty and fails fast (`no
-  .png/.jpg/.jpeg images found in …`); a folder with a few of them quietly
-  trains on fewer images than you counted.
+- **`.png`, `.jpg`, `.jpeg` only** — images in other formats (`.webp`, `.heic`,
+  `.tiff`, …) are skipped. A run warns once about them before the encode phase,
+  with the count and the first few names, and `loractl captions check` lists
+  them all. A folder holding nothing else fails fast (`no .png/.jpg/.jpeg images
+  found in …`).
 - **`resolution` must be a multiple of 16** (Krea 2's compression × patch
   grid). An unaligned value is a config error, not a panic.
 
