@@ -318,6 +318,22 @@ dataset:
 - **`resolution` must be a multiple of 16** (Krea 2's compression × patch
   grid). An unaligned value is a config error, not a panic.
 
+#### Captions
+
+A trait you describe in the captions tends to attach to those words; a trait you
+leave out is learned as part of the trigger. To keep a hairstyle from becoming
+part of a person, describe it in the photos that have it and include photos
+without it: `a photo of sks woman with tight braids, outdoors`.
+
+```sh
+loractl captions check path/to/my-images --trigger-word "sks woman"
+```
+
+This reports missing and empty captions, captions without the trigger, image
+files that training skips, caption files with no image, and phrases that at least
+80% of the captions share. A shared phrase is a trait the captions cannot
+separate well, so it needs more varied photos. The command changes nothing.
+
 #### Bucketing knobs
 
 Two opt-in knobs change *which* box an image is fitted to. Both are

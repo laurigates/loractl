@@ -127,6 +127,10 @@ enum Command {
     /// Train a LoRA adapter from a YAML config.
     Train(TrainCmd),
 
+    /// Inspect a dataset's caption files.
+    #[command(subcommand)]
+    Captions(CaptionsCommand),
+
     /// Run one deterministic sample forward pass from a trained adapter.
     Sample(SampleCmd),
 
@@ -353,6 +357,22 @@ struct TrainCmd {
     resume_unfinished: bool,
 }
 
+#[derive(Subcommand)]
+enum CaptionsCommand {
+    /// Report missing or empty captions, captions without the trigger, files
+    /// training skips, and phrases that nearly every caption shares. Changes
+    /// nothing, and exits 0 whatever it finds.
+    Check {
+        /// The dataset folder (`dataset.path`).
+        dataset: PathBuf,
+
+        /// A trigger word or phrase each caption should contain. Repeatable;
+        /// a caption passes if it contains any of them.
+        #[arg(long = "trigger-word", value_name = "WORD")]
+        trigger_words: Vec<String>,
+    },
+}
+
 #[derive(Args)]
 struct InspectCmd {
     /// Path to the `.safetensors` file to read metadata from.
@@ -434,6 +454,10 @@ pub fn parse() -> Cli {
 pub fn run(cli: Cli) -> Result<()> {
     match cli.command {
         Command::Train(cmd) => train(cmd),
+        Command::Captions(CaptionsCommand::Check {
+            dataset,
+            trigger_words,
+        }) => captions_check(&dataset, &trigger_words),
         Command::Sample(cmd) => sample(cmd),
         Command::Inspect(cmd) => inspect(cmd),
         Command::Init(cmd) => init(cmd),
@@ -444,6 +468,33 @@ pub fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
     }
+}
+
+fn captions_check(dataset: &Path, trigger_words: &[String]) -> Result<()> {
+    let report = loractl_core::captions::check_captions(dataset, trigger_words)?;
+    println!("{} images, {} captioned", report.images, report.captioned);
+    let sections = [
+        ("no caption file (trains unconditioned)", &report.missing),
+        ("empty caption (trains unconditioned)", &report.empty),
+        ("caption without a trigger word", &report.without_trigger),
+        ("image format training skips", &report.skipped),
+        ("caption file with no image", &report.orphaned),
+    ];
+    for (title, paths) in sections {
+        if !paths.is_empty() {
+            println!("\n{title}: {}", paths.len());
+            for path in paths {
+                println!("  {}", path.display());
+            }
+        }
+    }
+    if !report.shared.is_empty() {
+        println!("\nin nearly every caption, so hard to separate from the subject:");
+        for (phrase, count) in &report.shared {
+            println!("  {count}/{}  {phrase}", report.captioned);
+        }
+    }
+    Ok(())
 }
 
 /// Load a [`TrainConfig`], layering sources lowest-to-highest precedence:
