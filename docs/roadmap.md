@@ -535,7 +535,13 @@ alternatives they were chosen over — are
   resumed with `steps: 500` runs 201..=500 — which matches what
   `ss_max_train_steps` already meant, and what `Started.total_steps` (emitted
   before the resume source is opened) already reported. Re-running an
-  already-complete config therefore trains **zero** further steps.
+  already-complete config therefore trains **zero** further steps, and leaves
+  the artifact as it was.
+- **The `auto` source must be this run's.** It is found by file name, so its
+  recorded base model version, dataset folder name and trained sites are
+  compared with the config, and a mismatch is refused before the encode phase
+  (`check_same_run`). `import_adapters` refuses LoRA sites the config does not
+  build on the `resume.from` path too.
 - **Provenance is read, not assumed.** The `__metadata__` header this repo
   already writes has three states, not two: finished (`ss_training_finished_at`
   present), unfinished (every mid-run checkpoint, by construction), and

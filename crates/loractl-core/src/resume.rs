@@ -44,9 +44,10 @@
 
 use crate::adapters::LoraAdapters;
 use crate::atomic_file::write_atomically;
-use crate::config::{OutputConfig, ResumeConfig, ScheduleConfig, ScheduleKind};
-use crate::export::{OwnedF32Tensor, to_owned_f32};
-use crate::metadata::{LoraMetadata, read_metadata};
+use crate::config::{OutputConfig, ResumeConfig, ScheduleConfig, ScheduleKind, TrainConfig};
+use crate::export::{ExportFormat, OwnedF32Tensor, site_mismatch, to_owned_f32};
+use crate::metadata::{LoraMetadata, base_model_version, dataset_name, read_metadata};
+use crate::mmdit::MmditConfig;
 use anyhow::{Context, Result, bail, ensure};
 use burn::module::ParamId;
 use burn::optim::adaptor::OptimizerAdaptor;
@@ -54,6 +55,7 @@ use burn::optim::record::AdaptorRecord;
 use burn::optim::{AdamW, AdamWState, AdaptiveMomentumState, Optimizer};
 use burn::tensor::backend::AutodiffBackend;
 use burn::tensor::{Tensor, TensorData};
+use regex::Regex;
 use safetensors::tensor::Dtype;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -200,6 +202,14 @@ impl ResumePlan {
     pub fn start_step(&self) -> u64 {
         self.provenance.steps_done() + 1
     }
+
+    /// Whether the run's final artifact would replace the file it resumes from.
+    pub(crate) fn source_is(&self, destination: &Path) -> bool {
+        match (self.source.canonicalize(), destination.canonicalize()) {
+            (Ok(source), Ok(destination)) => source == destination,
+            _ => false,
+        }
+    }
 }
 
 /// Resolve `resume` + `output` into a plan, or `None` for a fresh run.
@@ -287,6 +297,116 @@ pub fn plan_resume(resume: &ResumeConfig, output: &OutputConfig) -> Result<Optio
         optim_state,
         stale_optim,
     }))
+}
+
+/// Refuse an automatic resume whose source was trained by a different run.
+///
+/// `resume.auto` picks its source by file name alone, and `output.dir` and
+/// `output.name` both have defaults, so two unrelated configs can name the same
+/// file. The final export would then overwrite the first run's adapter with
+/// this one's header. The base model version, the dataset folder name and the
+/// set of trained sites must therefore match what the source records. The image
+/// count is not compared, so a dataset that grew still resumes.
+///
+/// Each part is compared only when the header recorded it. A source with no
+/// header (`metadata.embed: false`) and one named by `resume.from` are not
+/// checked here; [`crate::export::import_adapters`] still refuses a different
+/// site set.
+///
+/// Returns a warning when the denoiser *file* differs. That is not refused,
+/// because two precisions of one model have different file names.
+pub(crate) fn check_same_run(
+    plan: &ResumePlan,
+    config: &TrainConfig,
+    denoiser_file: Option<&str>,
+) -> Result<Option<String>> {
+    if plan.explicit {
+        return Ok(None);
+    }
+    let meta = read_metadata(&plan.source)?;
+    if meta.is_empty() {
+        return Ok(None);
+    }
+
+    let mut differences = Vec::new();
+    let version = base_model_version(config.model.variant);
+    if let Some(recorded) = meta.get("ss_base_model_version")
+        && recorded != version
+    {
+        differences.push(format!(
+            "it was trained on {recorded} and this run uses {version}"
+        ));
+    }
+    let dataset = dataset_name(&config.dataset.path);
+    if let Some(serde_json::Value::Object(dirs)) = meta
+        .get("ss_dataset_dirs")
+        .and_then(|s| serde_json::from_str(s).ok())
+        && dirs.keys().ne([&dataset])
+    {
+        let recorded: Vec<&str> = dirs.keys().map(String::as_str).collect();
+        differences.push(format!(
+            "its dataset is {} and this run's is {dataset}",
+            recorded.join(", ")
+        ));
+    }
+    let bytes = std::fs::read(&plan.source)
+        .with_context(|| format!("reading adapter export {}", plan.source.display()))?;
+    let file = safetensors::SafeTensors::deserialize(&bytes)
+        .with_context(|| format!("parsing adapter export {}", plan.source.display()))?;
+    let (missing, extra) = site_mismatch(
+        file.names(),
+        ExportFormat::Krea2Diffusers,
+        &configured_sites(config)?,
+    );
+    if !missing.is_empty() || !extra.is_empty() {
+        differences.push(format!(
+            "it trains {} sites that lora.targets here does not match, and lacks \
+             {} that it does",
+            extra.len(),
+            missing.len()
+        ));
+    }
+
+    let source = plan.source.display();
+    if !differences.is_empty() {
+        bail!(
+            "{source} belongs to a different run: {}. resume.auto picked it only \
+             because of its name, and the final export would overwrite it. \
+             Change output.name or output.dir to keep both, pass --no-resume \
+             (`resume.auto: false`) to start fresh and replace it, or pass \
+             `--resume {source}` (`resume.from`) to continue it with the same \
+             lora.targets.",
+            differences.join("; ")
+        );
+    }
+    Ok(match (meta.get("ss_sd_model_name"), denoiser_file) {
+        (Some(recorded), Some(current)) if recorded != current => Some(format!(
+            "{source} was trained against {recorded} and this run continues it \
+             against {current}. That is fine for two precisions of one model; \
+             pass --no-resume to start fresh if they are different models."
+        )),
+        _ => None,
+    })
+}
+
+/// The site paths `lora.targets` selects on the configured architecture, with
+/// the same any-pattern match [`crate::adapters::build_adapters`] applies.
+fn configured_sites(config: &TrainConfig) -> Result<Vec<String>> {
+    let patterns = config
+        .lora
+        .targets
+        .iter()
+        .map(|t| {
+            Regex::new(&t.pattern)
+                .with_context(|| format!("invalid LoRA target pattern {:?}", t.pattern))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(MmditConfig::for_variant(config.model.variant)
+        .injectable_sites()
+        .into_iter()
+        .map(|site| site.path)
+        .filter(|path| patterns.iter().any(|re| re.is_match(path)))
+        .collect())
 }
 
 /// Does the sidecar beside a resume source actually belong to it?
@@ -719,12 +839,21 @@ pub fn resume_message(
         },
     }
 
-    msg.push_str(&format!(
+    msg.push_str(
         " NOT restored: the RNG stream (timestep and noise draws), so this is a \
          continuation and not a bit-identical replay. `steps` is a total, not a \
-         remainder: this run executes steps {}..={total}.",
-        plan.start_step()
-    ));
+         remainder: ",
+    );
+    if plan.start_step() > total {
+        msg.push_str(&format!(
+            "the source already reaches steps: {total}, so this run trains nothing."
+        ));
+    } else {
+        msg.push_str(&format!(
+            "this run executes steps {}..={total}.",
+            plan.start_step()
+        ));
+    }
     msg
 }
 

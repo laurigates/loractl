@@ -37,6 +37,7 @@ use burn::tensor::{Tensor, TensorData};
 use safetensors::tensor::{Dtype, View};
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
+use std::collections::BTreeSet;
 use std::path::Path;
 
 /// Maps a burn module path (e.g. `transformer.h.0.attn.c_attn`) to an export
@@ -359,6 +360,27 @@ pub fn export_adapters<B: Backend>(
     .with_context(|| format!("writing adapter export to {}", path.display()))
 }
 
+/// Compare the LoRA sites in an export (`names` are its tensor keys) with the
+/// sites `targets` builds. Returns the down-factor keys the file lacks and the
+/// ones it has beyond `targets`, both sorted.
+pub(crate) fn site_mismatch<'a>(
+    names: impl IntoIterator<Item = &'a str>,
+    fmt: ExportFormat,
+    targets: &[String],
+) -> (Vec<String>, Vec<String>) {
+    let mapper = fmt.mapper();
+    let in_file: BTreeSet<String> = names
+        .into_iter()
+        .filter(|name| name.ends_with(".lora_down.weight"))
+        .map(str::to_string)
+        .collect();
+    let built: BTreeSet<String> = targets.iter().map(|t| mapper.down_key(t)).collect();
+    (
+        built.difference(&in_file).cloned().collect(),
+        in_file.difference(&built).cloned().collect(),
+    )
+}
+
 /// Load a previously [`export_adapters`]-written file back into a freshly
 /// built [`LoraAdapters`] set — the resume path: A/B round-trip through the
 /// export's transposed layout, and each site's `.alpha` is checked against
@@ -370,8 +392,10 @@ pub fn export_adapters<B: Backend>(
 /// interop consumer, so it round-trips through the separate sidecar
 /// [`crate::resume`] writes beside this file (#180).
 ///
-/// Every target in `set` must be present in the file with matching shapes;
-/// extra tensors in the file are ignored.
+/// Every target in `set` must be present in the file with matching shapes, and
+/// the file must hold no LoRA site beyond them: the next export writes only
+/// `set`, so an extra site would be dropped from the adapter. Tensors that are
+/// not LoRA factors are ignored.
 pub fn import_adapters<B: Backend>(
     set: &mut LoraAdapters<B>,
     fmt: ExportFormat,
@@ -382,6 +406,16 @@ pub fn import_adapters<B: Backend>(
         .with_context(|| format!("reading adapter export {}", path.display()))?;
     let st = safetensors::SafeTensors::deserialize(&bytes)
         .with_context(|| format!("parsing adapter export {}", path.display()))?;
+    let (_, extra) = site_mismatch(st.names(), fmt, &set.targets);
+    if let Some(first) = extra.first() {
+        bail!(
+            "{} holds {} LoRA sites this config does not build (first: {first}), \
+             and resuming would drop them from the adapter — did lora.targets \
+             change?",
+            path.display(),
+            extra.len()
+        );
+    }
 
     let read_matrix = |key: &str| -> Result<Tensor<B, 2>> {
         let view = st

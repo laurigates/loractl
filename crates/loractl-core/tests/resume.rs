@@ -524,6 +524,124 @@ fn a_rewrite_never_touches_the_previous_artifacts_in_place() {
     assert!(message.contains("parsing optimizer state"), "{message}");
 }
 
+/// `resume.auto` finds its source by name, so a second, unrelated config with
+/// the same (often default) output would continue and overwrite the first run's
+/// adapter. It is refused, and the file is left as it was.
+///
+/// The controls share the one trained adapter: a dataset that only grew still
+/// resumes, a run with nothing left to train rewrites nothing, and naming the
+/// file explicitly is a statement of intent.
+#[test]
+fn auto_resume_refuses_an_adapter_from_another_run() {
+    const BASE: u64 = 2;
+    let _lock = TRAIN_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let out = TempDir::new("resume-foreign");
+    let dataset = staged_dataset(&out);
+    let dir = out.0.join("out");
+    let own = config(dir.clone(), dataset.clone(), BASE);
+    let (_, _, adapter) = run(&own);
+    let trained = std::fs::read(&adapter).unwrap();
+
+    let refuse = |cfg: &TrainConfig, needle: &str| {
+        let mut events = 0;
+        let err = DiffusionTrainer
+            .train(cfg, &mut |_| events += 1)
+            .expect_err("another run's adapter must be refused");
+        let message = format!("{err:#}");
+        assert!(message.contains(needle), "{needle}: {message}");
+        assert_eq!(events, 0, "refused before the encode phase");
+        assert_eq!(std::fs::read(&adapter).unwrap(), trained, "{needle}");
+        message
+    };
+
+    let cats = out.0.join("cats");
+    fork_state(&dataset, &cats);
+    let message = refuse(
+        &config(dir.clone(), cats, BASE),
+        "its dataset is dataset and this run's is cats",
+    );
+    assert!(message.contains("--no-resume"), "{message}");
+    assert!(
+        message.contains(&format!("--resume {}", adapter.display())),
+        "{message}"
+    );
+
+    let mut turbo = own.clone();
+    turbo.model.variant = ModelVariant::Krea2Turbo;
+    refuse(
+        &turbo,
+        "trained on tiny-krea2 and this run uses krea-2-turbo",
+    );
+
+    let mut narrower = own.clone();
+    narrower.lora.targets[0].pattern = r"blocks\.0\.attn\.wq$".into();
+    refuse(
+        &narrower,
+        "it trains 13 sites that lora.targets here does not match",
+    );
+
+    // Naming the file skips the provenance check, but a narrower site set would
+    // still drop trained weights, so the import refuses it.
+    narrower.resume.from = Some(adapter.clone());
+    narrower.output.dir = out.0.join("narrower");
+    let err = DiffusionTrainer
+        .train(&narrower, &mut |_| {})
+        .expect_err("dropping trained sites must be refused");
+    let message = format!("{err:#}");
+    assert!(message.contains("holds 13 LoRA sites"), "{message}");
+
+    // Control: one more image in the same folder, and the same model under
+    // another file name. Both continue; nothing is left to train, so the file
+    // stays byte-identical instead of being restamped by this config.
+    let first_image = std::fs::read_dir(&dataset)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.extension().is_some_and(|e| e == "png"))
+        .expect("a fixture image");
+    std::fs::copy(&first_image, dataset.join("added.png")).unwrap();
+    std::fs::write(dataset.join("added.txt"), "an added image").unwrap();
+    let renamed = out.0.join("raw-fp8.safetensors");
+    std::fs::copy(Path::new(BUNDLE).join("raw.safetensors"), &renamed).unwrap();
+    let mut grown = own.clone();
+    grown.model.denoiser = Some(renamed);
+    let mut warnings = Vec::new();
+    let mut steps = 0;
+    DiffusionTrainer
+        .train(&grown, &mut |event| match event {
+            TrainEvent::Warning { message } => warnings.push(message),
+            TrainEvent::Step { .. } => steps += 1,
+            _ => {}
+        })
+        .expect("a grown dataset still resumes");
+    assert_eq!(steps, 0);
+    assert_eq!(std::fs::read(&adapter).unwrap(), trained);
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.contains("raw.safetensors") && w.contains("raw-fp8.safetensors")),
+        "{warnings:?}"
+    );
+    assert!(
+        warnings.iter().any(|w| w.contains("trains nothing")),
+        "{warnings:?}"
+    );
+
+    // An explicit source into another directory has an output to write even
+    // when there is nothing to train.
+    let mut copy = own.clone();
+    copy.resume.from = Some(adapter);
+    copy.output.dir = out.0.join("copy");
+    let (steps, _, copied) = run(&copy);
+    assert!(steps.is_empty());
+    assert_eq!(
+        read_metadata(&copied).unwrap().get("ss_steps"),
+        Some("2"),
+        "the destination is written"
+    );
+}
+
 /// `resume.auto: false` (`--no-resume`) forces a fresh start into a directory
 /// that already holds an adapter — the surprise the implicit trigger used to
 /// have no answer for.

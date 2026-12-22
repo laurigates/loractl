@@ -358,8 +358,15 @@ impl Trainer for DiffusionTrainer {
         // is discarded. Without it a typo'd `resume.from`, or an unfinished
         // artifact at the auto path, would not surface until after the dataset
         // encode and a multi-gigabyte MMDiT load — minutes on the real model,
-        // for an error that is a config read and two file stats.
-        crate::resume::plan_resume(&config.resume, &config.output)?;
+        // for an error that is a config read and one small file.
+        let resume_note = match crate::resume::plan_resume(&config.resume, &config.output)? {
+            Some(plan) => {
+                let denoiser = denoiser_path(&config.model, Path::new(&config.model.base));
+                let file = denoiser.file_name().map(|n| n.to_string_lossy());
+                crate::resume::check_same_run(&plan, config, file.as_deref())?
+            }
+            None => None,
+        };
 
         // Started frames the whole run, encode phase included, so SSE/bar
         // consumers see the run begin before the (potentially long) one-time
@@ -367,6 +374,9 @@ impl Trainer for DiffusionTrainer {
         sink(TrainEvent::Started {
             total_steps: config.steps.max(1),
         });
+        if let Some(message) = resume_note {
+            sink(TrainEvent::Warning { message });
+        }
         std::fs::create_dir_all(&config.output.dir)
             .with_context(|| format!("creating output dir {}", config.output.dir.display()))?;
 
@@ -1603,12 +1613,7 @@ where
     // (slow) model load, so it times the training loop rather than the setup.
     let started_at = crate::metadata::unix_now();
     let dataset_facts = crate::metadata::DatasetFacts {
-        name: config
-            .dataset
-            .path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "dataset".to_string()),
+        name: crate::metadata::dataset_name(&config.dataset.path),
         entries: &prepared.entries,
         buckets: &prepared.buckets,
         batches_per_epoch: plans.len(),
@@ -1873,24 +1878,30 @@ where
     // zero steps executed) must not rewrite the header to claim FEWER steps
     // than the file it resumed from.
     let steps_done = total.max(start_step - 1);
-    export_adapters(
-        &set,
-        ExportFormat::Krea2Diffusers,
-        Some(&metadata_for(steps_done, true)),
-        &adapter_path,
-    )
-    .context("writing the final adapter export")?;
-    crate::resume::save_optimizer_state(
-        &optim,
-        &set,
-        crate::resume::OptimProgress {
-            steps_done,
-            loss_scale,
-            clean_streak,
-        },
-        &crate::resume::optim_sidecar_path(&adapter_path),
-    )
-    .context("writing the final optimizer state")?;
+    // A run that trained nothing has nothing to add to the file it resumed
+    // from, so that file keeps the header of the run that did train it. A
+    // `resume.from` into another path still writes its output.
+    let unchanged = start_step > total && plan.is_some_and(|p| p.source_is(&adapter_path));
+    if !unchanged {
+        export_adapters(
+            &set,
+            ExportFormat::Krea2Diffusers,
+            Some(&metadata_for(steps_done, true)),
+            &adapter_path,
+        )
+        .context("writing the final adapter export")?;
+        crate::resume::save_optimizer_state(
+            &optim,
+            &set,
+            crate::resume::OptimProgress {
+                steps_done,
+                loss_scale,
+                clean_streak,
+            },
+            &crate::resume::optim_sidecar_path(&adapter_path),
+        )
+        .context("writing the final optimizer state")?;
+    }
     sink(TrainEvent::Finished {
         adapter_path: adapter_path.clone(),
     });

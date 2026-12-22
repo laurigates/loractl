@@ -150,7 +150,9 @@ separate, CPU-only binary: `cargo install --path crates/loractl-api`.
   bit-identical replay, and the run says so. `--resume <file>` names a source
   explicitly (any `checkpoint-N.safetensors` works), `--no-resume` forces a
   fresh start, and an artifact whose `__metadata__` says its run did not finish
-  is refused by name unless `--resume-unfinished` is passed.
+  is refused by name unless `--resume-unfinished` is passed. An existing adapter
+  trained on another dataset folder, base model or set of sites is also refused
+  rather than continued.
 - **Learning-rate schedules** (#212). `optim.lr` is the peak rate; an optional
   `optim.schedule` block adds linear warmup and a `linear` / `cosine` /
   `exponential` / `step` decay (`constant` is the default, so existing configs

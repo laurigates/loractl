@@ -243,6 +243,8 @@ skipped rather than paired with these weights; never the RNG stream, so a
 resumed run is a continuation and not a bit-identical replay). It carries no
 machine-readable fields by design — a client that needs the step number reads
 it from the `step` events, whose numbering continues rather than restarting.
+An automatic resume (`resume.auto`) against a denoiser file with a different
+name than the source records adds one more `warning`, right after `started`.
 Note the consequence for progress: `started.total_steps` is the run's **total**
 target, so a resumed run emits fewer `step` events than that number.
 
@@ -298,7 +300,8 @@ data: {"type":"finished","adapter_path":"output/lora.safetensors"}
    checkpoints *and each other's `.optim.safetensors` resume sidecars*, and
    with `resume.auto` on (the default) the second will **continue** the first
    rather than start over (a pre-existing `TrainConfig` property, not an API
-   one). `resume.from` is confined under the output base exactly as
+   one), or fail if the first used another dataset folder, base model or set
+   of LoRA sites. `resume.from` is confined under the output base exactly as
    `output.dir` is, so a request cannot name a file outside it.
 7. A run's history is **not retained forever** — see [Run retention](#run-retention).
 

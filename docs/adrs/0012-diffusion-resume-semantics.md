@@ -237,3 +237,20 @@ from. All three now write a temporary sibling, sync it and rename it
 interrupted" as a source of an unfinished file at the final path; that was
 wrong before this change as well, because a short safetensors file does not
 parse. The one remaining source is a copied checkpoint.
+
+**The `auto` path checks that the source is this run's (Decisions 2 and 3).**
+Decision 3 kept the implicit trigger on the grounds that its surprise is
+recoverable with `--no-resume`. It is not when the source belongs to another
+run: `output.dir` and `output.name` have defaults, so a second config can name
+the first one's adapter, and the final export then replaced it, header and
+all, even when the second run trained zero steps. The `auto` path now refuses a
+source whose recorded base model version, dataset folder name or set of trained
+sites differs from the config, and names `--no-resume` and `--resume`. The
+denoiser file name only warns, because a bf16 and an fp8 file of one model
+differ in it. A source without a header is not checked.
+
+Decision 2's zero-step re-run no longer re-writes the export when the source is
+also the destination. `resume.from` into a different path still writes one.
+`import_adapters` refuses a file with LoRA sites the config does not build, on
+both paths: they used to be ignored on read and were then missing from the next
+export.

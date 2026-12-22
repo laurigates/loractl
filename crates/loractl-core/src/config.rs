@@ -696,6 +696,10 @@ pub struct ResumeConfig {
     /// that relies on re-running a config to extend an adapter. Set `false`
     /// (or pass `--no-resume`) to force a fresh start into a directory that
     /// already holds an adapter.
+    ///
+    /// The file is found by name only, so its metadata must agree with this
+    /// config: a different base model version, dataset folder name or set of
+    /// trained sites is refused rather than continued and overwritten.
     pub auto: bool,
 
     /// Let the `auto` path accept an artifact whose `__metadata__` says the
