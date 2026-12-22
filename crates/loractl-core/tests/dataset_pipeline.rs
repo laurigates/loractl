@@ -31,8 +31,8 @@
 //! #178 then made the host-side decode parallel. Its tests are at the bottom
 //! of this file and are about what must **not** have changed: the decoded
 //! buffer is bit-identical to the pre-#178 loader (kept verbatim as
-//! [`decode_serial_reference`], because cache keys are name/bucket/fingerprint
-//! and never content — a shifted value would invalidate nothing on disk), the
+//! [`decode_serial_reference`], because cache keys cover the source bytes and
+//! never the decoded values — a shifted value would invalidate nothing on disk), the
 //! encoders still see scan order, a warm cache still decodes nothing, and
 //! nothing observable depends on the machine's core count.
 
@@ -41,7 +41,7 @@ use burn::tensor::{Int, Tensor, TensorData};
 use loractl_core::config::{BucketMode, DatasetConfig};
 use loractl_core::dataset::{
     BUCKET_ALIGN, Bucket, PreparedDataset, PreparedItem, assign_bucket, bucket_set, fit_bucket,
-    generate_buckets, generate_grid_buckets, plan_dataset, prepare_dataset,
+    generate_buckets, generate_grid_buckets, plan_dataset, prepare_dataset, stale_cache_files,
 };
 use std::cell::Cell;
 use std::path::PathBuf;
@@ -955,9 +955,9 @@ fn bucket_set_default_matches_generate_buckets() {
     }
 }
 
-/// The on-disk cache naming — `{file_name}.{w}x{h}.{fingerprint}.latent.…`
-/// and `{stem}.{fingerprint}.cond.…` — is an **external contract**:
-/// `reference/krea2_lora_train.py::load_cache` globs exactly these shapes, and
+/// The on-disk cache naming — `{file_name}.{w}x{h}.{hash}.{fingerprint}.latent.…`
+/// and `{stem}.{hash}.{fingerprint}.cond.…` — is an **external contract**:
+/// `reference/krea2_lora_train.py::load_cache` rebuilds exactly these names, and
 /// nothing in the tree pinned them. Freezing the full default file set pins
 /// the naming scheme, the fingerprint's sanitize+FNV-1a suffix, AND the
 /// default bucket geometry each latent name carries, in one snapshot.
@@ -979,19 +979,30 @@ fn default_cache_filenames_are_frozen() {
     // "mock-v1" sanitizes to itself; the suffix is FNV-1a(64) of the RAW
     // fingerprint, so a change to either half shows up here.
     const FP: &str = "mock-v1-98a68dc3451e9947";
-    assert_eq!(
-        cache_names(&dir),
-        vec![
-            format!("a.{FP}.cond.safetensors"),
-            format!("a.png.64x64.{FP}.latent.safetensors"),
-            format!("b.{FP}.cond.safetensors"),
-            format!("b.png.64x64.{FP}.latent.safetensors"),
-            format!("c.{FP}.cond.safetensors"),
-            format!("c.png.80x48.{FP}.latent.safetensors"),
-            format!("d.JPG.64x64.{FP}.latent.safetensors"),
-            format!("d.{FP}.cond.safetensors"),
+    let mut expected: Vec<String> = [
+        ("a.png", "64x64"),
+        ("b.png", "64x64"),
+        ("c.png", "80x48"),
+        ("d.JPG", "64x64"),
+    ]
+    .iter()
+    .flat_map(|(image, bucket)| {
+        let path = dir.join(image);
+        let caption = std::fs::read_to_string(path.with_extension("txt")).unwrap_or_default();
+        let image_hash = content_hash(&std::fs::read(&path).unwrap());
+        let caption_hash = content_hash(caption.trim().as_bytes());
+        let stem = path.file_stem().unwrap().to_str().unwrap().to_string();
+        [
+            format!("{image}.{bucket}.{image_hash}.{FP}.latent.safetensors"),
+            format!("{stem}.{caption_hash}.{FP}.cond.safetensors"),
         ]
-    );
+    })
+    .collect();
+    expected.sort();
+    assert_eq!(cache_names(&dir), expected);
+    // One literal, so the hash itself cannot drift along with the helper:
+    // SHA-256 of the empty caption starts e3b0c44298fc1c14.
+    assert!(expected.contains(&format!("b.e3b0c44298fc1c14.{FP}.cond.safetensors")));
 
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -1218,7 +1229,11 @@ fn no_upscale_reuses_the_unaffected_latents_and_leaves_conditioning_alone() {
         .iter()
         .filter(|n| !before.iter().any(|(old, _)| old == *n))
         .collect();
-    assert_eq!(new, vec![&format!("b.png.32x32.{FP}.latent.safetensors")]);
+    let hash = content_hash(&std::fs::read(dir.join("b.png")).unwrap());
+    assert_eq!(
+        new,
+        vec![&format!("b.png.32x32.{hash}.{FP}.latent.safetensors")]
+    );
 
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -1573,8 +1588,8 @@ fn no_upscale_composes_with_grid() {
 /// allocation + copy #178 removes) → a per-pixel
 /// `data[c * bh * bw + y * bw + x]` write.
 ///
-/// This oracle exists because the cache keys are name/bucket/fingerprint and
-/// **never content**: a resize or transpose change invalidates nothing on
+/// This oracle exists because the cache keys cover the source bytes and
+/// **never the decoded values**: a resize or transpose change invalidates nothing on
 /// disk, so an optimization that shifted a value would silently mix
 /// old-algorithm and new-algorithm latents inside one adapter, with no error
 /// anywhere. "Bit-identical to the serial path" is therefore the acceptance
@@ -1792,8 +1807,23 @@ fn a_warm_cache_never_decodes_the_image() {
     )
     .expect("cold pass");
 
+    // The cache is keyed by the image's bytes, so its entry is renamed to the
+    // truncated file's hash to stay a hit.
     for name in ["a.png", "b.png"] {
-        truncate_to_header_only(&dir.join(name));
+        let image = dir.join(name);
+        let before = content_hash(&std::fs::read(&image).unwrap());
+        truncate_to_header_only(&image);
+        let after = content_hash(&std::fs::read(&image).unwrap());
+        let entry = cache_names(&dir)
+            .into_iter()
+            .find(|n| n.contains(&before))
+            .expect("the latent is keyed by the image's hash");
+        let cache = dir.join(".loractl-cache");
+        std::fs::rename(
+            cache.join(&entry),
+            cache.join(entry.replace(&before, &after)),
+        )
+        .unwrap();
     }
 
     prepare_dataset::<B>(
@@ -1896,4 +1926,168 @@ fn the_decode_window_size_changes_nothing_observable() {
     );
     // Anti-vacuity: the run really did encode 12 distinct images in scan order.
     assert_eq!(par_seen, (0..12u32).map(|i| i * 20).collect::<Vec<_>>());
+}
+
+/// The content part of a cache file name, computed independently of the crate.
+fn content_hash(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(bytes))[..16].to_string()
+}
+
+/// Run `prepare_dataset` with the mocks; returns `(image encodes, captions
+/// encoded)`.
+fn count_encodes(config: &DatasetConfig) -> (usize, Vec<String>) {
+    let mut images = 0;
+    let mut captions = Vec::new();
+    prepare_dataset::<B>(
+        config,
+        "mock-v1",
+        &Default::default(),
+        |x| {
+            images += 1;
+            mock_encode_image(x)
+        },
+        |c| {
+            captions.push(c.to_string());
+            mock_encode_caption(c)
+        },
+        |_| {},
+    )
+    .expect("prepare");
+    (images, captions)
+}
+
+#[test]
+fn a_caption_edited_in_place_re_encodes_only_that_caption_and_a_revert_hits() {
+    let dir = temp_dataset_dir("dataset-edit-caption");
+    write_four_image_fixture(&dir);
+    let config = config_for(&dir);
+    count_encodes(&config);
+    let original = std::fs::read_to_string(dir.join("a.txt")).unwrap();
+
+    std::fs::write(dir.join("a.txt"), "a fox with braids").unwrap();
+    assert!(
+        plan_dataset(&config, "mock-v1", |_| {}).is_err(),
+        "planning must not serve the old caption's conditioning"
+    );
+    assert_eq!(
+        count_encodes(&config),
+        (0, vec!["a fox with braids".to_string()])
+    );
+    let prepared = plan_dataset(&config, "mock-v1", |_| {}).expect("warm plan");
+    assert_eq!(
+        flat(&item(&prepared, 0).conditioning)[0],
+        "a fox with braids".len() as f32
+    );
+
+    // Whitespace around a caption is not part of it.
+    std::fs::write(dir.join("a.txt"), format!("  {}\n\n", original.trim())).unwrap();
+    assert_eq!(count_encodes(&config), (0, vec![]), "a revert is a hit");
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn an_image_replaced_in_place_re_encodes_only_that_image() {
+    let dir = temp_dataset_dir("dataset-edit-image");
+    write_four_image_fixture(&dir);
+    let config = config_for(&dir);
+    count_encodes(&config);
+
+    // Same name and dimensions, different pixels.
+    image::RgbImage::from_pixel(64, 64, image::Rgb([255, 255, 255]))
+        .save(dir.join("a.png"))
+        .unwrap();
+    assert_eq!(count_encodes(&config), (1, vec![]));
+    let prepared = plan_dataset(&config, "mock-v1", |_| {}).expect("warm plan");
+    assert!(
+        flat(&item(&prepared, 0).latent)
+            .iter()
+            .all(|&v| (v - 1.0).abs() < 1e-6)
+    );
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// New pixels must not be stored under the hash taken before the edit: a
+/// revert would then hit an entry encoded from the other version.
+#[test]
+fn an_image_edited_during_the_encode_phase_is_an_error() {
+    let dir = temp_dataset_dir("dataset-edit-race");
+    // More than one decode window (at most 16), so the last image is decoded
+    // after the first encode call.
+    for i in 0..17 {
+        write_png(&dir, &format!("{i:02}.png"), 64, 64);
+    }
+    let last = dir.join("16.png");
+    let err = err_of(
+        prepare_dataset::<B>(
+            &config_for(&dir),
+            "mock-v1",
+            &Default::default(),
+            |x| {
+                image::RgbImage::from_pixel(64, 64, image::Rgb([255, 255, 255]))
+                    .save(&last)
+                    .unwrap();
+                mock_encode_image(x)
+            },
+            mock_encode_caption,
+            |_| {},
+        ),
+        "an image that changed under the encode must error",
+    );
+    assert!(
+        err.contains("16.png") && err.contains("changed while"),
+        "{err}"
+    );
+    assert!(!cache_names(&dir).iter().any(|n| n.starts_with("16.png.")));
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn stale_cache_files_lists_superseded_removed_and_unhashed_entries_only() {
+    let dir = temp_dataset_dir("dataset-stale");
+    write_four_image_fixture(&dir);
+    // A dotted stem: only the parse from the right keeps it intact.
+    write_png(&dir, "e.v2.png", 64, 64);
+    let config = DatasetConfig {
+        caption_dropout_rate: 0.5,
+        ..config_for(&dir)
+    };
+    count_encodes(&config);
+    // A second geometry over the same content is live too.
+    count_encodes(&DatasetConfig {
+        resolution: 32,
+        ..config.clone()
+    });
+    assert_eq!(stale_cache_files(&dir).unwrap(), Vec::<PathBuf>::new());
+
+    let cache = dir.join(".loractl-cache");
+    let before = cache_names(&dir);
+    let mut expected: Vec<PathBuf> = before
+        .iter()
+        .filter(|n| n.starts_with("a.") && n.ends_with(".cond.safetensors"))
+        .chain(before.iter().filter(|n| n.starts_with("c.")))
+        .map(|n| cache.join(n))
+        .collect();
+    assert_eq!(
+        expected.len(),
+        4,
+        "a's caption; c's caption and two latents"
+    );
+    std::fs::write(dir.join("a.txt"), "edited").unwrap();
+    std::fs::remove_file(dir.join("c.png")).unwrap();
+    for legacy in [
+        "a.png.64x64.mock-v1-98a68dc3451e9947.latent.safetensors",
+        "a.mock-v1-98a68dc3451e9947.cond.safetensors",
+    ] {
+        std::fs::write(cache.join(legacy), "").unwrap();
+        expected.push(cache.join(legacy));
+    }
+    std::fs::write(cache.join("notes.txt"), "").unwrap();
+    expected.sort();
+    assert_eq!(stale_cache_files(&dir).unwrap(), expected);
+
+    std::fs::remove_dir_all(&dir).ok();
 }
