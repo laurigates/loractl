@@ -677,6 +677,26 @@ warmup/decay curve; under the default constant schedule it is a flat line.
   samples on one timeline) and is deliberately not bundled — it is a far larger
   dependency that has to earn its place.
 
+## Content-keyed dataset cache
+
+Cache keys used to be name, bucket and encoder identity only, so a caption or
+image edited in place kept training on the old tensors until
+`.loractl-cache/` was deleted by hand. The names now also carry 16 hex digits of
+SHA-256: over the image file's bytes for a latent, over the trimmed caption for
+conditioning.
+
+- **An edit re-encodes only what changed, and a revert is a hit.** Superseded
+  files are left in place, because a concurrent run may be reading them;
+  `loractl cache prune <dataset>` deletes them.
+- **An image that changes during the encode phase is an error**, so new pixels
+  are never stored under the old hash.
+- **Older caches are not reused.** Nothing in them records which caption or
+  pixels they were encoded from, so the first run after upgrading re-encodes.
+- `reference/krea2_lora_train.py` computes the same hashes to select current
+  entries.
+- Proof: `tests/dataset_pipeline.rs` (in-place edits, revert, mid-encode edit,
+  stale listing) and `loractl-cli`'s `tests/cache_cmd.rs`.
+
 ## A note on the text side
 
 A smaller optional detour on the *text* side is **SmolLM2-135M** — a modern

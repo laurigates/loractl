@@ -140,10 +140,30 @@ enum Command {
     /// `krea2-comfyui` (scattered ComfyUI file paths).
     Init(InitCmd),
 
+    /// Manage a dataset's `.loractl-cache/` of encoded images and captions.
+    #[command(subcommand)]
+    Cache(CacheCommand),
+
     /// Print shell completions to stdout (e.g. `loractl completions zsh`).
     Completions {
         /// Shell to generate completions for.
         shell: Shell,
+    },
+}
+
+#[derive(Subcommand)]
+enum CacheCommand {
+    /// Delete cache entries that no current image or caption uses: leftovers
+    /// from edited or removed files, and from loractl versions that did not
+    /// key the cache by content. Do not run it while a training run is using
+    /// the dataset.
+    Prune {
+        /// The dataset folder (`dataset.path`), not the cache folder itself.
+        dataset: PathBuf,
+
+        /// List what would be deleted without deleting it.
+        #[arg(long)]
+        dry_run: bool,
     },
 }
 
@@ -437,6 +457,7 @@ pub fn run(cli: Cli) -> Result<()> {
         Command::Sample(cmd) => sample(cmd),
         Command::Inspect(cmd) => inspect(cmd),
         Command::Init(cmd) => init(cmd),
+        Command::Cache(CacheCommand::Prune { dataset, dry_run }) => cache_prune(&dataset, dry_run),
         Command::Completions { shell } => {
             let mut cmd = Cli::command();
             let name = cmd.get_name().to_string();
@@ -555,6 +576,27 @@ const GROUPS: [(&str, &str); 3] = [
 /// Core reads it ([`loractl_core::read_metadata`] — header bytes only, no
 /// tensors); this function only decides how it looks, which is the
 /// core-emits/CLI-renders split the workspace is built around.
+fn cache_prune(dataset: &Path, dry_run: bool) -> Result<()> {
+    let stale = loractl_core::dataset::stale_cache_files(dataset)?;
+    let mut bytes = 0u64;
+    for path in &stale {
+        bytes += std::fs::metadata(path)
+            .with_context(|| format!("reading {}", path.display()))?
+            .len();
+        if !dry_run {
+            std::fs::remove_file(path).with_context(|| format!("deleting {}", path.display()))?;
+        }
+        println!("{}", path.display());
+    }
+    println!(
+        "{} {} stale cache file(s), {:.1} MiB",
+        if dry_run { "would delete" } else { "deleted" },
+        stale.len(),
+        bytes as f64 / (1024.0 * 1024.0)
+    );
+    Ok(())
+}
+
 fn inspect(cmd: InspectCmd) -> Result<()> {
     let meta = loractl_core::read_metadata(&cmd.file)
         .with_context(|| format!("reading metadata from {}", cmd.file.display()))?;

@@ -37,6 +37,7 @@ Usage:
 
 import argparse
 import glob
+import hashlib
 import math
 import os
 import sys
@@ -90,17 +91,32 @@ def load_mmdit_module(mmdit_py: Path):
     return mod
 
 
+def content_hash(data: bytes) -> str:
+    """dataset.rs `short_hash`: the content part of a cache file name."""
+    return hashlib.sha256(data).hexdigest()[:16]
+
+
 def load_cache(dataset: Path, device, dtype):
-    """Read loractl's .loractl-cache: (latent [16,h,w], cond [512,12,2560], mask [512]) per example."""
+    """Read loractl's .loractl-cache: (latent [16,h,w], cond [512,12,2560], mask [512]) per example.
+
+    Names carry a content hash, so entries superseded by an edit are skipped.
+    """
     cache = dataset / ".loractl-cache"
     items = []
-    for lat_path in sorted(glob.glob(str(cache / "*.latent.safetensors"))):
-        name = Path(lat_path).name
-        stem = name.split(".")[0]
-        cond_glob = glob.glob(str(cache / f"{stem}.*.cond.safetensors"))
-        if not cond_glob:
+    images = [p for p in dataset.iterdir() if p.suffix.lower() in {".png", ".jpg", ".jpeg"}]
+    for image in sorted(images):
+        caption_path = image.with_suffix(".txt")
+        caption = caption_path.read_text("utf-8").strip() if caption_path.exists() else ""
+        name, stem = glob.escape(image.name), glob.escape(image.stem)
+        lat_glob = sorted(
+            glob.glob(str(cache / f"{name}.*.{content_hash(image.read_bytes())}.*.latent.safetensors"))
+        )
+        cond_glob = sorted(
+            glob.glob(str(cache / f"{stem}.{content_hash(caption.encode())}.*.cond.safetensors"))
+        )
+        if not lat_glob or not cond_glob:
             continue
-        with safe_open(lat_path, framework="pt") as f:
+        with safe_open(lat_glob[0], framework="pt") as f:
             latent = f.get_tensor("latent")[0]
         with safe_open(cond_glob[0], framework="pt") as f:
             cond = f.get_tensor("conditioning")[0]
