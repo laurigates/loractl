@@ -538,9 +538,13 @@ fn captions_draft(
         let caption = run_captioner(program, args, image)?;
         let caption = loractl_core::captions::with_trigger(&caption, trigger_word.as_deref());
         // `create_new`: a caption written by hand meanwhile is not replaced.
-        std::fs::File::create_new(&caption_path)
-            .and_then(|mut file| writeln!(file, "{caption}"))
-            .with_context(|| format!("writing {}", caption_path.display()))?;
+        let mut file = std::fs::File::create_new(&caption_path)
+            .with_context(|| format!("creating {}", caption_path.display()))?;
+        if let Err(e) = file.write_all(format!("{caption}\n").as_bytes()) {
+            // A leftover empty file would read as a finished caption.
+            let _ = std::fs::remove_file(&caption_path);
+            return Err(e).with_context(|| format!("writing {}", caption_path.display()));
+        }
         println!("{}: {caption}", caption_path.display());
     }
     if missing.is_empty() {
