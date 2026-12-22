@@ -14,7 +14,7 @@ use loractl_core::config::{
     BackendKind, BucketMode, ComputeConfig, DatasetConfig, LoraConfig, OptimConfig, OutputConfig,
     TaskKind,
 };
-use loractl_core::{BurnTrainer, TrainConfig, TrainEvent, Trainer};
+use loractl_core::{BurnTrainer, DiffusionTrainer, MockTrainer, TrainConfig, TrainEvent, Trainer};
 use std::path::PathBuf;
 
 struct TempDir(PathBuf);
@@ -149,4 +149,27 @@ fn zero_steps_is_clamped_to_at_least_one() {
         "steps=0 must be clamped to at least one real step"
     );
     assert!(finished, "the run must still finish");
+}
+
+/// Every trainer runs `TrainConfig::validate` before its first event.
+#[test]
+fn every_trainer_rejects_a_malformed_number_before_any_event() {
+    let out = TempDir::new("edge-invalid");
+    let mut cfg = config(&out, 2, 0.01, ComputeConfig::default());
+    cfg.lora.rank = 0;
+
+    let trainers: [(&str, Box<dyn Trainer>); 3] = [
+        ("burn", Box::new(BurnTrainer)),
+        ("mock", Box::new(MockTrainer)),
+        ("diffusion", Box::new(DiffusionTrainer)),
+    ];
+    for (name, mut trainer) in trainers {
+        let mut events = 0;
+        let err = trainer
+            .train(&cfg, &mut |_| events += 1)
+            .expect_err(&format!("{name}: rank 0 must be refused"));
+        assert!(err.to_string().contains("lora.rank"), "{name}: {err}");
+        assert_eq!(events, 0, "{name}: refused before any event");
+    }
+    assert!(!out.0.exists(), "nothing is written for a refused config");
 }

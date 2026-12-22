@@ -319,8 +319,7 @@ pub struct DiffusionTrainer;
 impl Trainer for DiffusionTrainer {
     fn train(&mut self, config: &TrainConfig, sink: &mut dyn FnMut(TrainEvent)) -> Result<PathBuf> {
         // Validate before any backend work, identically on every backend.
-        config.optim.validate(config.steps)?;
-        config.dataset.validate()?;
+        config.validate()?;
         if config.task != TaskKind::FlowMatching {
             bail!(
                 "the diffusion trainer trains the rectified-flow objective only; \

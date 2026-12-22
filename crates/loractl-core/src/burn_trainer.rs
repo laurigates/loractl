@@ -144,8 +144,7 @@ impl Trainer for BurnTrainer {
         // it is compiled once (not per backend arm) and an invalid combination
         // fails identically on every backend: before `B::seed`, before any
         // TrainEvent reaches the sink, before any filesystem I/O.
-        config.optim.validate(config.steps)?;
-        config.dataset.validate()?;
+        config.validate()?;
         // `config.rs` carries no `deny_unknown_fields`, so a knob this trainer
         // merely ignored would be the schema's quietest failure: the synthetic
         // and MNIST tasks have no captions, so there is nothing to drop.
