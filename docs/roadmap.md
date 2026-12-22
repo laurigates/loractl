@@ -677,6 +677,16 @@ warmup/decay curve; under the default constant schedule it is a flat line.
   render/write error; the fallible `write_to` is what the offline tests drive.
   Empty, single-point, all-NaN and out-of-order series produce a valid image
   rather than panicking; non-finite steps are omitted and counted in a warning.
+- **Covers a resumed training**
+  ([#250](https://github.com/laurigates/loractl/issues/250)).
+  `crates/loractl-cli/src/step_log.rs`, behind the same feature, appends the
+  `step`, `checkpoint` and `sample` events to `<output.name>.steps.jsonl`. The
+  first step's number decides what an earlier log contributes: the rows before
+  it, from the resume source's directory. A checkpoint's log is looked up by
+  the resuming run's `output.name`, so a rename loses the earlier steps, and the
+  run's warning names the path it tried. Nothing is written before that step,
+  so a run that dies in setup keeps the old log. A run with no step left to
+  train plots the logged ones; it used to overwrite the curve with empty axes.
 - **Gated.** `just lint-plot` (CI `feature-lints`) and `just test-plot` (CI
   `test` job) cover the feature.
 - **`rerun` is a separate, later evaluation** (live scalars plus validation

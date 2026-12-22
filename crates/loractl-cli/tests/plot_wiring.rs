@@ -60,3 +60,32 @@ fn train_writes_the_curve_beside_the_adapter_it_reports() {
     let png = std::fs::read(adapter.with_extension("curve.png")).expect("curve written");
     assert!(png.starts_with(PNG_MAGIC));
 }
+
+/// The step log gets every step, checkpoint and sample, and a second fresh run
+/// into the same directory replaces it.
+#[test]
+fn train_logs_its_events_and_a_fresh_run_starts_the_log_over() {
+    let out = OutDir::new("log");
+    for _ in 0..2 {
+        let adapter = train(&out.0);
+        let log = std::fs::read_to_string(adapter.with_extension("steps.jsonl")).expect("log");
+        let rows: Vec<(String, u64)> = log
+            .lines()
+            .map(|l| serde_json::from_str::<serde_json::Value>(l).expect("a JSON line"))
+            .map(|v| {
+                (
+                    v["type"].as_str().unwrap().to_string(),
+                    v["step"].as_u64().unwrap(),
+                )
+            })
+            .collect();
+        for (kind, want) in [
+            ("step", vec![1, 2, 3, 4]),
+            ("checkpoint", vec![2, 4]),
+            ("sample", vec![2, 4]),
+        ] {
+            let got: Vec<u64> = rows.iter().filter(|r| r.0 == kind).map(|r| r.1).collect();
+            assert_eq!(got, want, "{kind} rows in:\n{log}");
+        }
+    }
+}

@@ -1018,21 +1018,22 @@ fn run_with(trainer: &mut dyn Trainer, config: &TrainConfig, bar: &ProgressBar) 
     // writes `<adapter stem>.curve.png` beside the adapter. Its failures are
     // logged and swallowed — the adapter already exists by then.
     #[cfg(feature = "plot")]
-    let mut curve = crate::plot::CurveRecorder::new();
+    let mut curve = crate::plot::CurveRecorder::new(config);
 
-    let adapter = trainer.train(config, &mut |event| {
+    let result = trainer.train(config, &mut |event| {
         // Observe before `render_event` consumes the event.
         #[cfg(feature = "plot")]
         curve.observe(&event);
         render_event(bar, &mut phase_log, event);
-    })?;
+    });
 
     // After the trainer returns, not from the callback: the progress bar has
-    // finished, so the recorder's `tracing` lines cannot tear a live bar.
+    // finished, so the recorder's `tracing` lines cannot tear a live bar. Also
+    // on a failed run, which has no curve but may have step-log problems.
     #[cfg(feature = "plot")]
     curve.finish();
 
-    Ok(adapter)
+    result
 }
 
 fn sample(cmd: SampleCmd) -> Result<()> {
@@ -1966,6 +1967,14 @@ mod tests {
                 config.output.name = "run".into();
                 config
             }
+
+            fn logged_steps(&self) -> Vec<u64> {
+                let text = std::fs::read_to_string(self.0.join("run.steps.jsonl")).unwrap();
+                text.lines()
+                    .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+                    .map(|v| v["step"].as_u64().unwrap())
+                    .collect()
+            }
         }
 
         impl Drop for OutDir {
@@ -2022,6 +2031,17 @@ mod tests {
                 .expect_err("the trainer's error must propagate");
             assert!(err.to_string().contains("scripted failure"), "{err:#}");
             assert!(!out.0.join("run.curve.png").exists());
+            assert_eq!(out.logged_steps(), [1, 2]);
+        }
+
+        #[test]
+        fn a_resumed_run_extends_the_step_log() {
+            let out = OutDir::new("resumed");
+            for steps in [1..=4, 5..=6] {
+                let mut trainer = Scripted { steps, fail: false };
+                run_with(&mut trainer, &out.config(), &ProgressBar::hidden()).expect("run");
+            }
+            assert_eq!(out.logged_steps(), [1, 2, 3, 4, 5, 6]);
         }
     }
 }

@@ -5,6 +5,8 @@
 //! [`TrainEvent::Step`] and, on [`TrainEvent::Finished`], writes
 //! `<adapter stem>.curve.png` next to the adapter (the path comes from the
 //! `Finished` event, so it can never disagree with where the adapter went).
+//! The steps of the runs a resumed run continues come from
+//! [`step_log`](crate::step_log).
 //! `loractl-core` knows nothing about it — core emits events, front-ends render.
 //!
 //! The PNG is written by [`CurveRecorder::finish`], which the caller invokes
@@ -18,8 +20,9 @@
 //! and drawn through plotters' pure-Rust `ab_glyph` path, so the feature needs
 //! no system freetype/fontconfig.
 
+use crate::step_log::{Row, StepLog};
 use anyhow::{Result, anyhow};
-use loractl_core::TrainEvent;
+use loractl_core::{TrainConfig, TrainEvent};
 use plotters::prelude::*;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -71,20 +74,16 @@ pub struct CurveRecorder {
     /// aborted run (no `Finished`) writes no curve.
     adapter: Option<PathBuf>,
     points: Vec<Point>,
-}
-
-impl Default for CurveRecorder {
-    fn default() -> Self {
-        Self::new()
-    }
+    log: StepLog,
 }
 
 impl CurveRecorder {
-    /// An empty recorder.
-    pub fn new() -> Self {
+    /// An empty recorder for a run of `config`. Does no I/O.
+    pub fn new(config: &TrainConfig) -> Self {
         Self {
             adapter: None,
             points: Vec::new(),
+            log: StepLog::new(config),
         }
     }
 
@@ -94,9 +93,15 @@ impl CurveRecorder {
         self.points.len()
     }
 
-    /// Feed one event. `Step` is recorded and `Finished` remembers where the
-    /// adapter went; nothing is written until [`finish`](Self::finish).
+    /// Feed one event. `Step` is recorded, after any earlier runs' steps the
+    /// log restores, and `Finished` remembers where the adapter went. Only the
+    /// step log is written before [`finish`](Self::finish).
     pub fn observe(&mut self, event: &TrainEvent) {
+        for row in self.log.record(event) {
+            if let Row::Step { step, loss, lr } = row {
+                self.points.push(Point { step, loss, lr });
+            }
+        }
         match event {
             TrainEvent::Step { step, loss, lr } => self.points.push(Point {
                 step: *step,
@@ -118,13 +123,22 @@ impl CurveRecorder {
             .count()
     }
 
-    /// If the run reached `Finished`, write the curve beside the adapter. A
-    /// failure is logged and swallowed — the adapter already exists. Call this
-    /// after the trainer returns (the progress bar is done by then).
+    /// Report the step log's problems and, if the run reached `Finished`, write
+    /// the curve beside the adapter. A failure is logged and swallowed — the
+    /// adapter already exists. Call this after the trainer returns (the
+    /// progress bar is done by then).
     pub fn finish(&self) {
+        for note in self.log.notes() {
+            tracing::warn!("{note}");
+        }
         let Some(adapter) = &self.adapter else {
             return;
         };
+        // A run that had nothing left to train and no log to restore must not
+        // replace an existing curve with empty axes.
+        if self.points.is_empty() {
+            return;
+        }
         let path = curve_path(adapter);
         match self.write_to(&path) {
             Ok(()) => tracing::info!(path = %path.display(), "wrote loss/LR curve"),
@@ -288,6 +302,14 @@ mod tests {
         }
     }
 
+    /// A recorder for a run named `run` into `dir`.
+    fn recorder(dir: &Path) -> CurveRecorder {
+        let mut config = TrainConfig::default();
+        config.output.dir = dir.to_path_buf();
+        config.output.name = "run".into();
+        CurveRecorder::new(&config)
+    }
+
     fn tmp() -> tempdir::Dir {
         tempdir::Dir::new()
     }
@@ -339,7 +361,7 @@ mod tests {
     fn finish_after_finished_writes_a_valid_nonempty_png() {
         let dir = tmp();
         let adapter = dir.path().join("run.safetensors");
-        let mut rec = CurveRecorder::new();
+        let mut rec = recorder(dir.path());
         for i in 1..=50u64 {
             rec.observe(&step(i, 2.0 / i as f32, 1e-4 * (1.0 - i as f64 / 60.0)));
         }
@@ -355,7 +377,7 @@ mod tests {
     #[test]
     fn observe_alone_writes_nothing_and_unfinished_runs_write_no_curve() {
         let dir = tmp();
-        let mut rec = CurveRecorder::new();
+        let mut rec = recorder(dir.path());
         rec.observe(&TrainEvent::Started { total_steps: 3 });
         rec.observe(&TrainEvent::Warning {
             message: "w".into(),
@@ -369,11 +391,65 @@ mod tests {
         assert!(!dir.path().join("a.curve.png").exists());
     }
 
+    /// The curve of a resumed run covers the steps of the run it continues.
+    #[test]
+    fn a_resumed_run_plots_the_earlier_steps_too() {
+        let dir = tmp();
+        let mut first = recorder(dir.path());
+        for i in 1..=4 {
+            first.observe(&step(i, 1.0, 1e-4));
+        }
+        let mut resumed = recorder(dir.path());
+        for i in 5..=6 {
+            resumed.observe(&step(i, 1.0, 1e-4));
+        }
+        let steps: Vec<u64> = resumed.points.iter().map(|p| p.step).collect();
+        assert_eq!(steps, [1, 2, 3, 4, 5, 6]);
+    }
+
+    /// Re-running a completed config trains no step. It must plot the logged
+    /// ones, and without a log leave the existing curve alone.
+    #[test]
+    fn a_run_without_steps_does_not_blank_the_curve() {
+        let dir = tmp();
+        let finished = finished_at(&dir.path().join("run.safetensors"));
+        let curve = dir.path().join("run.curve.png");
+
+        std::fs::write(&curve, "earlier curve").unwrap();
+        let mut rerun = recorder(dir.path());
+        rerun.observe(&finished);
+        rerun.finish();
+        assert_eq!(png(&curve), b"earlier curve");
+
+        let mut first = recorder(dir.path());
+        for i in 1..=3 {
+            first.observe(&step(i, 1.0, 1e-4));
+        }
+        let mut rerun = recorder(dir.path());
+        rerun.observe(&finished);
+        assert_eq!(rerun.len(), 3);
+        rerun.finish();
+        assert_eq!(&png(&curve)[..8], PNG_MAGIC);
+    }
+
+    #[test]
+    fn an_unwritable_step_log_does_not_cost_the_curve() {
+        let dir = tmp();
+        let adapter = dir.path().join("run.safetensors");
+        let mut rec = recorder(&dir.path().join("missing"));
+        rec.observe(&step(1, 0.5, 1e-4));
+        rec.observe(&step(2, 0.4, 1e-4));
+        rec.observe(&finished_at(&adapter));
+        rec.finish();
+        assert_eq!(&png(&curve_path(&adapter))[..8], PNG_MAGIC);
+        assert_eq!(rec.log.notes().len(), 1);
+    }
+
     #[test]
     fn empty_series_does_not_panic_and_still_yields_a_png() {
         let dir = tmp();
         let path = dir.path().join("empty.curve.png");
-        CurveRecorder::new()
+        recorder(dir.path())
             .write_to(&path)
             .expect("empty series renders");
         assert_eq!(&png(&path)[..8], PNG_MAGIC);
@@ -383,7 +459,7 @@ mod tests {
     fn single_point_and_constant_series_do_not_panic() {
         let dir = tmp();
         let one = dir.path().join("one.curve.png");
-        let mut rec = CurveRecorder::new();
+        let mut rec = recorder(dir.path());
         rec.observe(&step(1, 0.5, 1e-4));
         rec.write_to(&one).expect("single point renders");
         assert_eq!(&png(&one)[..8], PNG_MAGIC);
@@ -391,7 +467,7 @@ mod tests {
         // Flat loss and flat LR: a degenerate y range must be padded, not
         // handed to plotters as an empty interval.
         let flat = dir.path().join("flat.curve.png");
-        let mut rec = CurveRecorder::new();
+        let mut rec = recorder(dir.path());
         for i in 1..=5 {
             rec.observe(&step(i, 1.0, 1e-4));
         }
@@ -403,7 +479,7 @@ mod tests {
     fn resumed_and_out_of_order_steps_render() {
         let dir = tmp();
         let path = dir.path().join("resume.curve.png");
-        let mut rec = CurveRecorder::new();
+        let mut rec = recorder(dir.path());
         // A resumed run starts mid-count; a (contract-legal) non-monotonic
         // sequence must not collapse the x range to first..last.
         for s in [501, 502, 503, 700, 650, 600] {
@@ -417,7 +493,7 @@ mod tests {
     fn extreme_losses_render() {
         let dir = tmp();
         let path = dir.path().join("extreme.curve.png");
-        let mut rec = CurveRecorder::new();
+        let mut rec = recorder(dir.path());
         rec.observe(&step(1, 1e-9, 1e-4));
         rec.observe(&step(2, 3.0e38, 1e-4));
         rec.write_to(&path).expect("extreme magnitudes render");
@@ -428,7 +504,7 @@ mod tests {
     fn non_finite_points_are_skipped_and_counted() {
         let dir = tmp();
         let path = dir.path().join("nan.curve.png");
-        let mut rec = CurveRecorder::new();
+        let mut rec = recorder(dir.path());
         rec.observe(&step(1, f32::NAN, 1e-4));
         rec.observe(&step(2, 0.4, 1e-4));
         rec.observe(&step(3, f32::INFINITY, 1e-4));
@@ -438,7 +514,7 @@ mod tests {
         assert_eq!(&png(&path)[..8], PNG_MAGIC);
 
         // Entirely non-finite (a run that diverged on step 1) still renders.
-        let mut all = CurveRecorder::new();
+        let mut all = recorder(dir.path());
         all.observe(&step(1, f32::NAN, 1e-4));
         all.write_to(&dir.path().join("all.curve.png"))
             .expect("all-NaN series renders axes only");
@@ -453,7 +529,7 @@ mod tests {
             .join("missing")
             .join("nested")
             .join("run.safetensors");
-        let mut rec = CurveRecorder::new();
+        let mut rec = recorder(dir.path());
         rec.observe(&step(1, 0.5, 1e-4));
         assert!(
             rec.write_to(&curve_path(&adapter)).is_err(),
