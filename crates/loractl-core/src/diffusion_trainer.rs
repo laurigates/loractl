@@ -576,21 +576,8 @@ fn encode_phase<B: burn::tensor::backend::Backend>(
     };
     // #179: the fit advisory goes out BEFORE the first Encode event, and so
     // before everything expensive behind it — the ~16 GB f32 text encoder, the
-    // VAE, every image decode, the MMDiT load, step 1. It needs the example
-    // count (the residency half), which is why the scan happens here instead
-    // of the count being read out of `prepare_dataset`'s progress callback:
-    // emitting from inside that closure put the advisory *after* the phase it
-    // warns about, and made its delivery depend on when another module's
-    // callback fires relative to its own per-entry work — an invariant nothing
-    // pinned. The cost is one extra scan (image headers and caption files, no
-    // decode) against a phase that costs minutes per cache miss.
-    let mut advisory_buckets = crate::dataset::bucket_set(&config.dataset)?;
-    let entries = crate::dataset::scan_dataset(
-        &config.dataset.path,
-        &mut advisory_buckets,
-        config.dataset.no_upscale,
-    )?;
-    if let Some(message) = crate::envelope::preflight_advisory(config, Some(entries.len())) {
+    // VAE, every image decode, the MMDiT load, step 1.
+    if let Some(message) = crate::envelope::preflight_advisory(config) {
         (sink.borrow_mut())(TrainEvent::Warning { message });
     }
 
@@ -2186,41 +2173,30 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// #179's *delivery*, not just its decision: the advisory has to reach the
-    /// sink, and it has to get there before the first `Encode` event — which is
-    /// what makes it precede the ~16 GB text-encoder load, the VAE, and every
-    /// image decode behind that phase.
-    ///
-    /// Driven through the real `encode_phase`, because the wiring is the part
-    /// no other test could see: `preflight_advisory` returns `None` for
-    /// `TinyKrea2` by design, and every test that drives this trainer uses
-    /// `TinyKrea2`, so the emit site was dead in the whole workspace — deleting
-    /// it failed nothing.
-    ///
-    /// The call then fails (there is no model under `model.base`), and that is
-    /// the assertion's point rather than a wart: the warning is already out
-    /// before anything tries to load a checkpoint.
-    #[test]
-    fn the_fit_advisory_reaches_the_sink_before_the_encode_phase() {
-        use crate::config::{ComputeConfig, DatasetConfig, Quant};
+    /// Drives the real `encode_phase` for the real `Krea2` variant at
+    /// `resolution`, int4 on a GPU backend, over a folder of `images` PNGs. There is no model under `model.base`, so the call
+    /// fails when it loads the VAE; returns the events emitted before that.
+    fn encode_events_without_a_model(resolution: u32, images: usize) -> Vec<TrainEvent> {
+        use crate::config::{BackendKind, ComputeConfig, DatasetConfig, Quant};
         use burn::backend::NdArray;
+        use std::sync::atomic::{AtomicU64, Ordering};
 
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir =
-            std::env::temp_dir().join(format!("loractl-advisory-{}-{nanos}", std::process::id()));
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "loractl-advisory-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
         std::fs::create_dir_all(&dir).unwrap();
-        image::RgbImage::from_fn(8, 8, |x, y| image::Rgb([(x * 8) as u8, (y * 8) as u8, 7]))
-            .save(dir.join("a.png"))
-            .unwrap();
-        std::fs::write(dir.join("a.txt"), "a tiny gradient").unwrap();
-        // #200: the tokenizer is now resolved BEFORE the VAE, and with none
-        // under the (absent) base the resolver would fetch from the network.
-        // An existing override file resolves offline (only its existence is
-        // checked here); the run then still fails on the missing VAE, which is
-        // what this test asserts.
+        for i in 0..images {
+            image::RgbImage::from_fn(8, 8, |x, y| image::Rgb([(x * 8) as u8, (y * 8) as u8, 7]))
+                .save(dir.join(format!("{i}.png")))
+                .unwrap();
+        }
+        // #200: the tokenizer is resolved BEFORE the VAE, and with none under
+        // the (absent) base the resolver would fetch from the network. An
+        // existing override file resolves offline (only its existence is
+        // checked here).
         let tokenizer = dir.join("stub-tokenizer.json");
         std::fs::write(&tokenizer, "{}").unwrap();
 
@@ -2234,11 +2210,12 @@ mod tests {
             },
             dataset: DatasetConfig {
                 path: dir.clone(),
-                resolution: 1024,
+                resolution,
                 batch_size: 1,
                 ..Default::default()
             },
             compute: ComputeConfig {
+                backend: BackendKind::Cuda,
                 quant: Quant::Int4,
                 grad_checkpointing: true,
                 ..Default::default()
@@ -2250,17 +2227,29 @@ mod tests {
         let err = encode_phase::<NdArray>(&config, Default::default(), &mut |e| events.push(e))
             .expect_err("there is no model to encode with");
         // Named so a future refactor that makes this Ok(()) — and quietly stops
-        // exercising the ordering below — fails here instead.
+        // exercising the callers' assertions — fails here instead.
         assert!(
             format!("{err:#}").contains("no-such-bundle/vae/"),
             "expected the missing VAE checkpoint to be what fails: {err:#}"
         );
+        std::fs::remove_dir_all(&dir).unwrap();
+        events
+    }
 
-        let warning = events
+    fn warnings(events: &[TrainEvent]) -> Vec<(usize, &str)> {
+        events
             .iter()
-            .position(|e| matches!(e, TrainEvent::Warning { .. }))
-            .expect("the 1024px int4 config must be warned about");
-        let encode = events
+            .enumerate()
+            .filter_map(|(i, e)| match e {
+                TrainEvent::Warning { message } => Some((i, message.as_str())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The index of the first `Encode` phase event.
+    fn first_encode(events: &[TrainEvent]) -> usize {
+        events
             .iter()
             .position(|e| {
                 matches!(
@@ -2271,17 +2260,39 @@ mod tests {
                     }
                 )
             })
-            .expect("the encode phase announces itself");
+            .expect("the encode phase announces itself")
+    }
+
+    /// #179's *delivery*, not just its decision: the advisory has to reach the
+    /// sink, and it has to get there before the first `Encode` event — which is
+    /// what makes it precede the ~16 GB text-encoder load, the VAE, and every
+    /// image decode behind that phase.
+    ///
+    /// Driven through the real `encode_phase`, because the wiring is the part
+    /// no other test could see: `preflight_advisory` returns `None` for
+    /// `TinyKrea2` by design, and every test that drives this trainer uses
+    /// `TinyKrea2`, so the emit site was dead in the whole workspace — deleting
+    /// it failed nothing.
+    #[test]
+    fn the_fit_advisory_reaches_the_sink_before_the_encode_phase() {
+        let events = encode_events_without_a_model(1024, 1);
+        let warnings = warnings(&events);
+        let [(at, message)] = warnings[..] else {
+            panic!("the 1024px int4 config must be warned about once: {events:#?}");
+        };
         assert!(
-            warning < encode,
+            at < first_encode(&events),
             "the advisory must precede the encode phase: {events:#?}"
         );
-        let TrainEvent::Warning { message } = &events[warning] else {
-            unreachable!()
-        };
         assert!(message.contains("4608"), "{message}");
+    }
 
-        std::fs::remove_dir_all(&dir).unwrap();
+    /// The step loop loads one batch at a time (#175), so the number of images
+    /// says nothing about the fit and a large dataset is not warned about.
+    #[test]
+    fn a_large_dataset_at_the_measured_resolution_is_not_warned_about() {
+        let events = encode_events_without_a_model(512, 49);
+        assert!(warnings(&events).is_empty(), "{events:#?}");
     }
 }
 

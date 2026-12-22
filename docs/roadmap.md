@@ -485,12 +485,10 @@ what changes and by how much, then handing over to `just step-probe`.
   anchor with its two still-open ambiguities (GB-vs-GiB, total-vs-above-
   baseline) attached. Restating an inference as a measurement is the thing
   ADR-0005's provenance sweep exists to prevent.
-- **The second half is dataset residency**, the fit finding ADR-0010 recorded
-  and the memory work had not accounted for: `prepare_dataset` keeps every
-  example's conditioning device-resident for the whole run at a fixed 60 MiB
-  (`[1, 512, 12, 2560]` f32 — derived from `select_layers`' 12 entries ×
-  2560 × 512 × 4 B, exactly ADR-0010 ledger #5), so 49 images pin 2.87 GiB
-  against ~4 GB of headroom.
+- **Dataset size is not part of it.** The advisory first shipped with a second
+  half about dataset residency (60 MiB of conditioning per example, held on the
+  device for the whole run). #175 made the step loop load one batch at a time,
+  so that half was false from then on and was removed on 2026-12-22.
 - **The token derivation is now shared, not copied.** `mmdit::token_geometry`
   plus `mmdit::SEQUENCE_PAD` are the single home of `resolution / compression /
   patch` and the pad-to-256; `bench::StepWork::for_config` was switched onto
@@ -503,12 +501,10 @@ what changes and by how much, then handing over to `just step-probe`.
   ahead of the first `encode` phase event, and so ahead of the ~16 GB text
   encoder, the VAE, every image decode, the MMDiT load and step 1
   (`diffusion_trainer.rs::encode_phase`, pinned by
-  `the_fit_advisory_reaches_the_sink_before_the_encode_phase`). It costs one
-  extra dataset scan — image headers and caption files, no decode — against a
-  phase that costs minutes per cache miss.
+  `the_fit_advisory_reaches_the_sink_before_the_encode_phase`).
 - **Not noise.** One message, never a list. It is gated on the real Krea 2
-  variants (the tiny fixture never fires), on `quant != none`, on `> 512` and
-  not `>=`, and the residency half additionally on a non-`ndarray` backend. A
+  variants (the tiny fixture never fires), on `quant != none`, and on `> 512`
+  and not `>=`. A
   test enumerates `config/examples/*.yaml` from the directory — rather than a
   hand-picked quiet subset — and asserts every shipped 512px example stays
   silent. There is deliberately **no knob to silence it**: a switch on an
@@ -517,10 +513,7 @@ what changes and by how much, then handing over to `just step-probe`.
 Consciously not done: the eight lines of emit glue are exercised by one
 integration test on the real `encode_phase`, but the pure function under it
 carries the rest of the coverage, and 12 kill-tests were run and reverted
-against it. `RESIDENCY_ADVISORY_MIB = 2048` is a **judgement call, not a
-measurement** — half the ~4 GB headroom read as GiB, tripping at ~35 examples
-against ADR-0010's ~65-example exhaustion — and it is pinned in both directions
-so it cannot drift unnoticed.
+against it.
 
 ## Explicit, lossless resume (#180, 2026-08-07)
 
