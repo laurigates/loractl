@@ -148,6 +148,10 @@ lint-plot:
 lint-actions:
     actionlint
 
+# Print the runner labels a release needs (#282; release-runners.yml starts each).
+release-runners:
+    python3 scripts/release_runner_labels.py
+
 # Lint the opt-in wgpu GPU-backend path (M7). Compiles the cubecl/wgpu/naga
 # subtree + the gated wgpu smoke test; no GPU is needed to COMPILE and nothing
 # runs. Kept out of the default `just lint` so that stays offline and fast.

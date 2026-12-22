@@ -49,3 +49,8 @@ toolchain pinned to `rust-version` 1.92.
   disabled. That is expected: the custom job replaces it.
 - Release artifacts are named after the package, `loractl-cli-<target>.tar.xz`;
   the installed binary and the formula are both `loractl`.
+- Build runners are pinned in `[dist.github-custom-runners]`. dist's built-in
+  default outlived the image it named: v1.0.0 was tagged after GitHub retired
+  `macos-14`, so its release has no binaries (#282). The labels are resolved
+  only when a tag builds, so `release-runners.yml` starts one empty job on each
+  label on every release-please PR and once a week.
