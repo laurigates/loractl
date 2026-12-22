@@ -699,7 +699,9 @@ pub struct ResumeConfig {
     ///
     /// The file is found by name only, so its metadata must agree with this
     /// config: a different base model version, dataset folder name or set of
-    /// trained sites is refused rather than continued and overwritten.
+    /// trained sites is refused rather than continued and overwritten. A
+    /// `checkpoint-N` file further along than it, left by a later interrupted
+    /// run, is refused as well, because starting behind it would overwrite it.
     pub auto: bool,
 
     /// Let the `auto` path accept an artifact whose `__metadata__` says the

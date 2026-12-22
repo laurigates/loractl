@@ -642,6 +642,43 @@ fn auto_resume_refuses_an_adapter_from_another_run() {
     );
 }
 
+/// A crash leaves checkpoints and no final artifact. Re-running the same
+/// command used to train from step 1 in silence and overwrite them.
+#[test]
+fn rerunning_an_interrupted_run_is_refused_before_it_overwrites_its_checkpoints() {
+    let _lock = TRAIN_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let out = TempDir::new("resume-interrupted");
+    let dataset = staged_dataset(&out);
+    let dir = out.0.join("out");
+    let mut cfg = config(dir.clone(), dataset, 3);
+    cfg.output.checkpoint_every = 1;
+    run(&cfg);
+    // What a kill during step 3 leaves behind.
+    std::fs::remove_file(dir.join("krea2-lora.safetensors")).unwrap();
+    std::fs::remove_file(dir.join("krea2-lora.optim.safetensors")).unwrap();
+    let checkpoint = dir.join("checkpoint-2.safetensors");
+    let before = std::fs::read(&checkpoint).unwrap();
+
+    let mut events = 0;
+    let err = DiffusionTrainer
+        .train(&cfg, &mut |_| events += 1)
+        .expect_err("starting over would overwrite the checkpoints");
+    let message = format!("{err:#}");
+    assert!(
+        message.contains(&format!("--resume {}", checkpoint.display())),
+        "{message}"
+    );
+    assert_eq!(events, 0, "refused before the encode phase");
+    assert_eq!(std::fs::read(&checkpoint).unwrap(), before);
+
+    // The command the message names finishes the run.
+    cfg.resume.from = Some(checkpoint);
+    let (steps, _, _) = run(&cfg);
+    assert_eq!(steps, vec![3]);
+}
+
 /// `resume.auto: false` (`--no-resume`) forces a fresh start into a directory
 /// that already holds an adapter — the surprise the implicit trigger used to
 /// have no answer for.

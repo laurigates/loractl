@@ -550,6 +550,12 @@ alternatives they were chosen over — are
   on a completed run, so one there means a checkpoint was copied into place —
   and `resume.allow_unfinished` is the documented way through. `resume.from` is
   explicit and never subject to that check.
+- **An interrupted run is not restarted over its own checkpoints.** The `auto`
+  path stops when `output.dir` holds a `checkpoint-N` of this `output.name`
+  ahead of the final artifact, or without one, and names the `--resume` command
+  for the newest (`refuse_newer_checkpoint`). Checkpoints of a run that started
+  before the final artifact was finished do not count, and one trained on
+  another dataset, base model or set of sites is refused without that hint.
 - **Optimizer state round-trips through a sidecar** (`{name}.optim.safetensors`,
   `crates/loractl-core/src/resume.rs`), keyed by **site path** rather than
   `ParamId` — burn's ids are random per construction, so a `ParamId`-keyed dump

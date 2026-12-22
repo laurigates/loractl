@@ -366,7 +366,8 @@ struct TrainCmd {
     resume: Option<PathBuf>,
 
     /// Override `resume.auto: false`: start fresh even though `output.dir`
-    /// already holds an adapter, instead of continuing it.
+    /// already holds an adapter or the checkpoints of an interrupted run,
+    /// instead of continuing the adapter or refusing to overwrite them.
     #[arg(long, conflicts_with = "resume")]
     no_resume: bool,
 

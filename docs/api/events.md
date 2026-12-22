@@ -301,7 +301,8 @@ data: {"type":"finished","adapter_path":"output/lora.safetensors"}
    with `resume.auto` on (the default) the second will **continue** the first
    rather than start over (a pre-existing `TrainConfig` property, not an API
    one), or fail if the first used another dataset folder, base model or set
-   of LoRA sites. `resume.from` is confined under the output base exactly as
+   of LoRA sites or was interrupted and left checkpoints ahead of its final
+   adapter. `resume.from` is confined under the output base exactly as
    `output.dir` is, so a request cannot name a file outside it.
 7. A run's history is **not retained forever** — see [Run retention](#run-retention).
 

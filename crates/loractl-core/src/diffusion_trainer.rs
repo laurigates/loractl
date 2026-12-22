@@ -359,14 +359,16 @@ impl Trainer for DiffusionTrainer {
         // artifact at the auto path, would not surface until after the dataset
         // encode and a multi-gigabyte MMDiT load — minutes on the real model,
         // for an error that is a config read and one small file.
-        let resume_note = match crate::resume::plan_resume(&config.resume, &config.output)? {
+        let plan = crate::resume::plan_resume(&config.resume, &config.output)?;
+        let resume_note = match &plan {
             Some(plan) => {
                 let denoiser = denoiser_path(&config.model, Path::new(&config.model.base));
                 let file = denoiser.file_name().map(|n| n.to_string_lossy());
-                crate::resume::check_same_run(&plan, config, file.as_deref())?
+                crate::resume::check_same_run(plan, config, file.as_deref())?
             }
             None => None,
         };
+        crate::resume::refuse_newer_checkpoint(config, plan.as_ref())?;
 
         // Started frames the whole run, encode phase included, so SSE/bar
         // consumers see the run begin before the (potentially long) one-time

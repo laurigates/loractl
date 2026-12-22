@@ -68,7 +68,10 @@ output:
 
 # Resume (#180). Optional — omitting this block keeps the historical
 # behaviour: if `{output.dir}/{output.name}.safetensors` already exists it is
-# loaded and training CONTINUES from it.
+# loaded and training CONTINUES from it. The run stops instead when that file
+# was trained on another dataset folder, base model or set of sites, or when an
+# interrupted run left newer checkpoints in `output.dir`; the error names the
+# flags to continue or start over.
 #
 # `steps` above is a TOTAL, not a remainder: resuming an artifact that records
 # 200 steps with `steps: 500` executes steps 201..=500. Re-running an

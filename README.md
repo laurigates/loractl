@@ -152,7 +152,10 @@ separate, CPU-only binary: `cargo install --path crates/loractl-api`.
   fresh start, and an artifact whose `__metadata__` says its run did not finish
   is refused by name unless `--resume-unfinished` is passed. An existing adapter
   trained on another dataset folder, base model or set of sites is also refused
-  rather than continued.
+  rather than continued. After an interrupted run the output dir holds
+  checkpoints ahead of the final adapter: re-running the config stops and prints
+  the `--resume` command for the newest one instead of overwriting it.
+  Checkpoints left by a run older than the final adapter do not stop it.
 - **Learning-rate schedules** (#212). `optim.lr` is the peak rate; an optional
   `optim.schedule` block adds linear warmup and a `linear` / `cosine` /
   `exponential` / `step` decay (`constant` is the default, so existing configs

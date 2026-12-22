@@ -254,3 +254,35 @@ also the destination. `resume.from` into a different path still writes one.
 `import_adapters` refuses a file with LoRA sites the config does not build, on
 both paths: they used to be ignored on read and were then missing from the next
 export.
+
+**The `auto` path does not start behind a checkpoint (Decision 3).** The final
+artifact exists only after a completed run, so after a crash `auto` found
+nothing, trained from step 1 and overwrote the `checkpoint-N` files that were
+the recovery. A finished run that was extended and then interrupted had the same
+problem from the final artifact's step. When `output.dir` holds a checkpoint of
+this `output.name` with a higher step than the final artifact, or there is no
+final artifact, the run now stops before the encode phase and names the
+`--resume` command for the newest one, and `--no-resume`. Resuming that
+checkpoint automatically was not chosen: it is unfinished by construction, and
+Decision 4 already refuses to pick an unfinished file on the `auto` path. It is
+an error rather than a warning for the reason Decision 4 gives.
+
+Ownership is read from `ss_output_name`. A checkpoint without a header is
+refused only when there is no final artifact.
+
+A higher step number is not enough on its own. `--no-resume` does not delete the
+older run's checkpoints, so after a shorter restart they stay ahead of a finished
+artifact and would block every later run. A checkpoint whose run started
+(`ss_training_started_at`) before the final artifact was finished
+(`ss_training_finished_at`) therefore does not count. The headers are compared
+rather than the file times, which a copied directory does not keep; when either
+is missing the step numbers decide alone. A run with no steps left to train is
+let through, since it writes nothing.
+
+The error names the last checkpoint of the run that started last, not the
+highest-numbered one, and says when the higher-numbered ones are leftovers. That
+checkpoint is also compared with the config the way the final artifact is. When
+it was trained on another dataset folder, base model or set of sites, the error
+does not offer `--resume`, which would relabel those weights, and names
+`output.dir` and `--no-resume` instead. Another `output.name` would not help:
+checkpoint file names do not carry it.
