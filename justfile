@@ -17,6 +17,7 @@ build:
 # list (`just install cuda`) or `just install cpu` for the ndarray-only build.
 # Runtime backend selection stays in config (`compute.backend`) — the feature
 # only compiles the backend in. Feature matrix: README § Install.
+# Also rewrites ~/.zfunc/_loractl from the new binary when ~/.zfunc exists.
 install features="detect":
     #!/usr/bin/env bash
     set -euo pipefail
@@ -32,6 +33,12 @@ install features="detect":
         cargo install --path crates/loractl-cli
     else
         cargo install --path crates/loractl-cli --features "$features"
+    fi
+    if [ -d "$HOME/.zfunc" ]; then
+        bin="${CARGO_INSTALL_ROOT:-${CARGO_HOME:-$HOME/.cargo}}/bin/loractl"
+        completions="$("$bin" completions zsh)"
+        printf '%s\n' "$completions" > "$HOME/.zfunc/_loractl"
+        echo "install: refreshed ~/.zfunc/_loractl (open shells need: exec zsh)"
     fi
 
 # Install the NVIDIA CUDA toolkit (nvcc — what the `cuda` build feature needs)

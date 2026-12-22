@@ -115,6 +115,9 @@ with `just install <features>` or `just install cpu`. On a Linux/NVIDIA host
 that lacks the CUDA toolkit, `just install-cuda` installs it from NVIDIA's
 official apt repo (toolkit only, never the driver).
 
+When `~/.zfunc` exists, `just install` also rewrites `~/.zfunc/_loractl` from the
+new binary, so zsh completions match it. A plain `cargo install` does not.
+
 Beyond the backends, one opt-in CLI feature exists: `plot` (see [Loss / LR
 curve](#loss--lr-curve-opt-in-plot-feature)).
 
