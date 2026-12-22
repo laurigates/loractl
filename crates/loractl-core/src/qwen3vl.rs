@@ -419,22 +419,61 @@ impl<B: Backend> Qwen3VlEncoder<B> {
         attention_mask: Tensor<B, 2, Int>,
         prefix_idx: usize,
     ) -> Qwen3VlTrace<B> {
-        let [b, s] = ids.dims();
+        let [_, s] = ids.dims();
         let device = ids.device();
-        let config = &self.config;
 
         // Combined additive mask: causal + key-padding, [b, 1, s, s].
         let mask = attention_masks::<B>(attention_mask, &device);
 
         // Position ids are a plain arange (text-only M-RoPE collapse).
-        let rope = rope_tables::<B>(s, config.head_dim, config.rope_theta, &device);
+        let rope = rope_tables::<B>(s, self.config.head_dim, self.config.rope_theta, &device);
+        self.trace_with(ids, &rope, mask, prefix_idx)
+    }
+
+    /// Forward one sequence whose padding has been left out: `ids` is
+    /// `[b, n]`, live tokens only, and `positions[i]` is the index token `i`
+    /// had in the padded row. Returns the conditioning stack
+    /// `[b, n - prefix_idx, n_select, hidden]`, equal up to float rounding to
+    /// the live positions of [`forward_conditioning`](Self::forward_conditioning)
+    /// on the padded row: there every padded key is masked out for every
+    /// query, so padding reaches live tokens only through their positions.
+    pub fn forward_live(
+        &self,
+        ids: Tensor<B, 2, Int>,
+        positions: &[usize],
+        prefix_idx: usize,
+    ) -> Tensor<B, 4> {
+        let [_, n] = ids.dims();
+        assert_eq!(positions.len(), n, "one position per live token");
+        let device = ids.device();
+        let rope = rope_tables_at::<B>(
+            positions,
+            self.config.head_dim,
+            self.config.rope_theta,
+            &device,
+        );
+        self.trace_with(ids, &rope, causal_mask(n, &device), prefix_idx)
+            .conditioning
+    }
+
+    /// The layer loop, given prepared RoPE tables and an additive mask that
+    /// broadcasts to `[b, 1, s, s]`.
+    fn trace_with(
+        &self,
+        ids: Tensor<B, 2, Int>,
+        rope: &(Tensor<B, 2>, Tensor<B, 2>),
+        mask: Tensor<B, 4>,
+        prefix_idx: usize,
+    ) -> Qwen3VlTrace<B> {
+        let [b, s] = ids.dims();
+        let config = &self.config;
 
         let mut h = self.language_model.embed_tokens.forward(ids);
         let after_embed = h.clone();
 
         let mut selected: Vec<Tensor<B, 3>> = Vec::with_capacity(config.select_layers.len());
         for (i, layer) in self.language_model.layers.iter().enumerate() {
-            h = layer.forward(h, &rope, mask.clone(), config);
+            h = layer.forward(h, rope, mask.clone(), config);
             // hidden_states[i + 1] is this layer's output.
             if config.select_layers.contains(&(i + 1)) {
                 selected.push(h.clone());
@@ -477,16 +516,6 @@ fn attention_masks<B: Backend>(
 ) -> Tensor<B, 4> {
     let [b, s] = attention_mask.dims();
 
-    // Causal part [1, 1, s, s].
-    let mut causal = vec![0.0f32; s * s];
-    for i in 0..s {
-        for j in (i + 1)..s {
-            causal[i * s + j] = MASK_NEG;
-        }
-    }
-    let causal =
-        Tensor::<B, 2>::from_data(TensorData::new(causal, [s, s]), device).reshape([1, 1, s, s]);
-
     // Key-padding part [b, 1, 1, s]: (1 - mask) * MASK_NEG.
     let pad = attention_mask
         .float()
@@ -495,21 +524,45 @@ fn attention_masks<B: Backend>(
         .mul_scalar(MASK_NEG)
         .reshape([b, 1, 1, s]);
 
-    causal + pad
+    causal_mask(s, device) + pad
 }
 
-/// Half-split RoPE tables for positions `0..seq`: `(cos, sin)` each
-/// `[seq, head_dim]`, with `emb = cat(freqs, freqs)` — HF's convention (the
-/// reference's `apply_rotary_pos_emb`), *not* burn's interleaved layout.
+/// The additive causal mask `[1, 1, s, s]`: [`MASK_NEG`] above the diagonal.
+fn causal_mask<B: Backend>(s: usize, device: &B::Device) -> Tensor<B, 4> {
+    let mut causal = vec![0.0f32; s * s];
+    for i in 0..s {
+        for j in (i + 1)..s {
+            causal[i * s + j] = MASK_NEG;
+        }
+    }
+    Tensor::<B, 2>::from_data(TensorData::new(causal, [s, s]), device).reshape([1, 1, s, s])
+}
+
+/// [`rope_tables_at`] for the plain positions `0..seq`.
 fn rope_tables<B: Backend>(
     seq: usize,
     head_dim: usize,
     theta: f64,
     device: &B::Device,
 ) -> (Tensor<B, 2>, Tensor<B, 2>) {
+    let positions: Vec<usize> = (0..seq).collect();
+    rope_tables_at(&positions, head_dim, theta, device)
+}
+
+/// Half-split RoPE tables for the given positions: `(cos, sin)` each
+/// `[positions.len(), head_dim]`, with `emb = cat(freqs, freqs)` — HF's
+/// convention (the reference's `apply_rotary_pos_emb`), *not* burn's
+/// interleaved layout.
+fn rope_tables_at<B: Backend>(
+    positions: &[usize],
+    head_dim: usize,
+    theta: f64,
+    device: &B::Device,
+) -> (Tensor<B, 2>, Tensor<B, 2>) {
+    let seq = positions.len();
     let half = head_dim / 2;
     let mut freqs = Vec::with_capacity(seq * half);
-    for p in 0..seq {
+    for &p in positions {
         for i in 0..half {
             let inv = theta.powf(-2.0 * i as f64 / head_dim as f64);
             freqs.push((p as f64 * inv) as f32);
@@ -715,5 +768,52 @@ impl<B: Backend> Qwen3VlConditioner<B> {
             .forward_conditioning(ids, mask.clone(), self.prefix_len);
         let mask_sliced = mask.narrow(1, self.prefix_len, s - self.prefix_len);
         Ok((conditioning, mask_sliced))
+    }
+
+    /// [`encode_captions`](Self::encode_captions) for one caption, running the
+    /// trunk on its live tokens only ([`Qwen3VlEncoder::forward_live`]).
+    ///
+    /// Same shapes and same mask. Live positions agree up to float rounding;
+    /// padded positions hold zeros where `encode_captions` holds the trunk's
+    /// output for a pad token. The MMDiT masks those positions out, so the two
+    /// are interchangeable as conditioning (`tests/qwen3vl_packed.rs`).
+    pub fn encode_caption_packed(
+        &self,
+        caption: &str,
+        device: &B::Device,
+    ) -> anyhow::Result<(Tensor<B, 4>, Tensor<B, 2, Int>)> {
+        let (ids, mask, [_, s]) = self.tokenize(&[caption])?;
+        let positions: Vec<usize> = (0..s).filter(|&i| mask[i] == 1).collect();
+        let n = positions.len();
+        if n == s {
+            return self.encode_captions(&[caption], device);
+        }
+        let live_ids: Vec<i64> = positions.iter().map(|&i| ids[i]).collect();
+        let live_ids = Tensor::<B, 2, Int>::from_data(TensorData::new(live_ids, [1, n]), device);
+        let live = self
+            .encoder
+            .forward_live(live_ids, &positions, self.prefix_len);
+
+        // Put the padding back between the caption and the suffix.
+        let [_, live_len, n_select, hidden] = live.dims();
+        let suffix_len = self.suffix_ids.len();
+        let caption_len = live_len - suffix_len;
+        let mut parts = Vec::with_capacity(3);
+        if caption_len > 0 {
+            parts.push(live.clone().narrow(1, 0, caption_len));
+        }
+        parts.push(Tensor::zeros(
+            [1, s - n, n_select, hidden],
+            (device, live.dtype()),
+        ));
+        parts.push(live.narrow(1, caption_len, suffix_len));
+        let conditioning = Tensor::cat(parts, 1);
+
+        let mask = Tensor::<B, 2, Int>::from_data(TensorData::new(mask, [1, s]), device).narrow(
+            1,
+            self.prefix_len,
+            s - self.prefix_len,
+        );
+        Ok((conditioning, mask))
     }
 }

@@ -305,6 +305,11 @@ const SCALE_GROWTH_INTERVAL: u32 = 50;
 /// is not a reason to keep a cache that may be misaligned. The cost is one
 /// re-encode; a half-warm cache mixing two alignments inside one run has no
 /// cost the operator can see at all.
+///
+/// Encoding only live tokens
+/// ([`Qwen3VlConditioner::encode_caption_packed`]) did not bump it: entries
+/// written before and after differ at padded positions, which the MMDiT masks
+/// out, and at live positions by float rounding (`tests/qwen3vl_packed.rs`).
 pub fn encoder_fingerprint(variant: ModelVariant, max_length: usize) -> String {
     let arch = match variant {
         ModelVariant::Krea2 | ModelVariant::Krea2Turbo => "krea2",
@@ -677,7 +682,7 @@ fn encode_phase<B: burn::tensor::backend::Backend>(
             conditioner
                 .as_ref()
                 .expect("just initialized")
-                .encode_captions(&[caption], &device)
+                .encode_caption_packed(caption, &device)
         },
         |p| {
             seen = p.total as u64;

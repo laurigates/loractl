@@ -1552,7 +1552,8 @@ fn decode_window() -> usize {
 /// - `encode_image` maps a `[1, 3, h, w]` image in `[-1, 1]` to its latent
 ///   `[1, z, h', w']` (M14 wires [`QwenVae::encode`](crate::QwenVae::encode)).
 /// - `encode_caption` maps a caption to its conditioning stack + mask (M14
-///   wires [`Qwen3VlConditioner::encode_captions`](crate::Qwen3VlConditioner::encode_captions)).
+///   wires
+///   [`Qwen3VlConditioner::encode_caption_packed`](crate::Qwen3VlConditioner::encode_caption_packed)).
 /// - `progress` is called once per entry, before that entry is processed —
 ///   see [`DatasetProgress`]. Pass `|_| {}` when nothing surfaces it.
 ///

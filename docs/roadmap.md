@@ -107,7 +107,12 @@ VAE, and text encoder were all greenfield in burn.
   ([#163](https://github.com/laurigates/loractl/issues/163)).
   Proven by staged parity vs transformers on a checked-in tiny fixture
   (including a right-padded row) plus an opt-in real-weights + tokenizer-parity
-  proof.
+  proof. The encode phase runs the trunk on each caption's live tokens only
+  (`encode_caption_packed`), at their positions in the padded row, and writes
+  zeros for the padding. The MMDiT masks padded positions out, so entries cached
+  before and after this are interchangeable (`tests/qwen3vl_packed.rs`). The
+  per-caption encode time on the real 4B encoder has not been measured in either
+  form.
 - **M11 — Krea 2 MMDiT denoiser** ([#22](https://github.com/laurigates/loractl/issues/22)).
   `Mmdit` (`src/mmdit.rs`) ports `krea-ai/krea-2`'s ~12B **single-stream**
   `SingleStreamDiT` (text + image tokens concatenated through 28 identical
