@@ -1,0 +1,65 @@
+name: Release runners
+
+# Starts one empty job on every runner label a release uses (#282). release.yml
+# builds only on a tag, so a label GitHub has retired is otherwise found after
+# the release is already public. The manifest path makes this run on every
+# release-please PR.
+
+on:
+  pull_request:
+    paths:
+      - ".release-please-manifest.json"
+      - "dist-workspace.toml"
+      - "scripts/release_runner_labels.py"
+      - ".github/workflows/publish-homebrew.yml"
+      - ".github/workflows/release-runners.yml"
+      - ".github/workflows/release.yml"
+  schedule:
+    - cron: "23 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-runners-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  labels:
+    runs-on: ubuntu-latest
+    outputs:
+      labels: ${{ steps.labels.outputs.labels }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - id: labels
+        run: |
+          labels=$(python3 scripts/release_runner_labels.py)
+          echo "labels=$labels" | tee -a "$GITHUB_OUTPUT"
+
+  start:
+    name: start (${{ matrix.runner }})
+    needs: labels
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: ${{ fromJSON(needs.labels.outputs.labels) }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    steps:
+      - run: uname -a
+
+  # A job on an unsupported label ends as `cancelled`, which does not fail the
+  # run by itself.
+  verdict:
+    name: every release runner starts
+    needs: [labels, start]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          LABELS: ${{ needs.labels.result }}
+          START: ${{ needs.start.result }}
+        run: |
+          echo "labels=$LABELS start=$START"
+          [ "$LABELS" = success ] && [ "$START" = success ]
