@@ -36,8 +36,12 @@
 //! encoders still see scan order, a warm cache still decodes nothing, and
 //! nothing observable depends on the machine's core count.
 
+#[path = "common/decode_serial_reference.rs"]
+mod decode_serial_reference;
+
 use burn::backend::NdArray;
 use burn::tensor::{Int, Tensor, TensorData};
+use decode_serial_reference::decode_serial_reference;
 use loractl_core::config::{BucketMode, DatasetConfig};
 use loractl_core::dataset::{
     BUCKET_ALIGN, Bucket, PreparedDataset, PreparedItem, assign_bucket, bucket_set, fit_bucket,
@@ -1583,41 +1587,6 @@ fn no_upscale_composes_with_grid() {
 // #178 — parallel decode, and the bit-identity it must not buy at the cost of.
 // ---------------------------------------------------------------------------
 
-/// The **pre-#178 image loader, verbatim**: `image::open` → `to_rgb8` →
-/// Lanczos3 cover-resize → `crop_imm` → `to_image()` (the second full-frame
-/// allocation + copy #178 removes) → a per-pixel
-/// `data[c * bh * bw + y * bw + x]` write.
-///
-/// This oracle exists because the cache keys cover the source bytes and
-/// **never the decoded values**: a resize or transpose change invalidates nothing on
-/// disk, so an optimization that shifted a value would silently mix
-/// old-algorithm and new-algorithm latents inside one adapter, with no error
-/// anywhere. "Bit-identical to the serial path" is therefore the acceptance
-/// criterion, and this function is what it is measured against — so it is
-/// copied here rather than deleted, and must not be "tidied" to track the
-/// implementation.
-fn decode_serial_reference(path: &std::path::Path, bucket: Bucket) -> Vec<f32> {
-    let img = image::open(path).expect("decode").to_rgb8();
-    let (w, h) = (img.width(), img.height());
-    let (bw, bh) = (bucket.width, bucket.height);
-
-    let scale = f64::max(bw as f64 / w as f64, bh as f64 / h as f64);
-    let rw = (w as f64 * scale).ceil() as u32;
-    let rh = (h as f64 * scale).ceil() as u32;
-    let resized = image::imageops::resize(&img, rw, rh, image::imageops::FilterType::Lanczos3);
-    let cropped = image::imageops::crop_imm(&resized, (rw - bw) / 2, (rh - bh) / 2, bw, bh);
-
-    let (bw, bh) = (bw as usize, bh as usize);
-    let mut data = vec![0.0f32; 3 * bh * bw];
-    for (x, y, pixel) in cropped.to_image().enumerate_pixels() {
-        let (x, y) = (x as usize, y as usize);
-        for c in 0..3 {
-            data[c * bh * bw + y * bw + x] = pixel.0[c] as f32 / 127.5 - 1.0;
-        }
-    }
-    data
-}
-
 /// Compare two decodes **bit pattern by bit pattern**, not within a
 /// tolerance: the claim under test is exact equality, and `1e-6` would pass
 /// for a resize that quietly changed filter or crop origin.
@@ -1666,7 +1635,7 @@ fn decode_is_bit_identical_to_the_serial_reference() {
     ] {
         for bucket in buckets {
             let path = dir.join(name);
-            let want = decode_serial_reference(&path, bucket);
+            let want = decode_serial_reference(&path, bucket).expect("decode");
             let got = decode_image_for_bucket(&path, bucket).expect("decode");
             assert_bit_identical(&got, &want, &format!("{name} into {bucket:?}"));
         }
@@ -1692,7 +1661,7 @@ fn the_tensor_loader_still_matches_the_serial_reference() {
     assert_eq!(t.dims(), [1, 3, 48, 80]);
     assert_bit_identical(
         &flat(&t),
-        &decode_serial_reference(&dir.join("wide.png"), bucket),
+        &decode_serial_reference(&dir.join("wide.png"), bucket).expect("decode"),
         "load_image_for_bucket",
     );
 

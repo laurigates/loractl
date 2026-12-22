@@ -1513,13 +1513,16 @@ enum LatentSource {
     Decoded(Vec<f32>),
 }
 
+/// Upper bound of [`decode_window`], whatever the machine's core count.
+pub const MAX_DECODE_WINDOW: usize = 16;
+
 /// How many entries [`prepare_dataset`]'s pre-pass holds in flight.
 ///
 /// Bounded on purpose. A whole-dataset pre-pass would be the #175 residency
 /// bug reintroduced in *host* memory: the CHW buffer the pre-pass **retains**
 /// per entry is `3 · bucket.width · bucket.height · 4` bytes (~3 MiB at
 /// 512px, ~12.6 MiB at 1024px), so 5000 of them is 15–63 GB. One window per
-/// `rayon::current_num_threads()` (capped at 16) keeps every core fed while
+/// `rayon::current_num_threads()` (capped at [`MAX_DECODE_WINDOW`]) keeps every core fed while
 /// the serial encode drains it. Pinned by
 /// `dataset_residency.rs::the_cold_encode_pre_pass_is_bounded_by_the_decode_window`,
 /// because a comment is not a bound.
@@ -1540,8 +1543,8 @@ enum LatentSource {
 /// pre-#178 decode/encode interleaving — a free escape hatch if a decode ever
 /// needs bisecting, and the reason nothing observable may depend on the
 /// window size.
-fn decode_window() -> usize {
-    rayon::current_num_threads().clamp(1, 16)
+pub fn decode_window() -> usize {
+    rayon::current_num_threads().clamp(1, MAX_DECODE_WINDOW)
 }
 
 /// Scan, bucket, and encode-into-the-cache every example of the dataset at

@@ -154,10 +154,11 @@ VAE, and text encoder were all greenfield in burn.
   phase of 68.6 s/image, so a phase-level delta cannot resolve it
   ([#217](https://github.com/laurigates/loractl/issues/217)). `just
   decode-probe` (`examples/decode_probe.rs`) prices the decode **in
-  isolation** instead — CPU-only, the real `decode_image_for_bucket` serial
-  versus a bounded rayon window mirroring `prepare_dataset`, an
-  identical-output gate, and the absolute per-image delta in the
-  `loractl-bench` `RESULT` schema. Its offline arm (generated synthetic images)
+  isolation** instead — CPU-only, with an identical-output gate. Three arms: the
+  loader from before the rewrite, the current `decode_image_for_bucket` serial,
+  and the same in `prepare_dataset`'s bounded rayon window. The absolute
+  per-image deltas, in the `loractl-bench` `RESULT` schema, separate the rewrite
+  from the pool. Its offline arm (generated synthetic images)
   keeps the harness runnable anywhere; the figure over the pinned Tuxemon set
   (`just dataset-fetch`) is still to be recorded here.
 - **M13 — Single-GPU 12B fit** ([#24](https://github.com/laurigates/loractl/issues/24)).
