@@ -679,6 +679,71 @@ fn rerunning_an_interrupted_run_is_refused_before_it_overwrites_its_checkpoints(
     assert_eq!(steps, vec![3]);
 }
 
+/// A run trained in sessions is the run trained in one go: same losses at the
+/// same steps, same final weights.
+///
+/// Every start used to reseed one RNG, so each resumed segment repeated the
+/// timesteps and noise of the one before it. The draws are now a function of
+/// the global step, and with the moments restored nothing else differs.
+#[test]
+fn a_run_resumed_twice_matches_the_uninterrupted_run() {
+    let _lock = TRAIN_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let out = TempDir::new("resume-exact");
+    let dataset = staged_dataset(&out);
+    let losses = |dir: &str, steps: u64| {
+        let mut losses = Vec::new();
+        let adapter = DiffusionTrainer
+            .train(
+                &config(out.0.join(dir), dataset.clone(), steps),
+                &mut |event| {
+                    if let TrainEvent::Step { step, loss, .. } = event {
+                        losses.push((step, loss));
+                    }
+                },
+            )
+            .expect("the run completes");
+        (losses, adapter)
+    };
+
+    let (whole, whole_adapter) = losses("whole", 6);
+    let first = losses("sessions", 2).0;
+    let second = losses("sessions", 4).0;
+    let (third, sessions_adapter) = losses("sessions", 6);
+
+    assert_eq!([first, second, third].concat(), whole);
+    assert_eq!(
+        tensor_f32(&sessions_adapter, PROBE),
+        tensor_f32(&whole_adapter, PROBE)
+    );
+}
+
+/// The other half of the test above, which a trainer that drew the same values
+/// at every step would also pass. A learning rate too small to move the weights
+/// leaves the draws as the only difference between two steps on one batch.
+#[test]
+fn each_step_on_the_same_batch_gets_its_own_draws() {
+    let _lock = TRAIN_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let out = TempDir::new("resume-fresh-draws");
+    let dataset = staged_dataset(&out);
+    let mut cfg = config(out.0.join("out"), dataset, 4);
+    cfg.optim.lr = 1e-30;
+    let mut losses = Vec::new();
+    DiffusionTrainer
+        .train(&cfg, &mut |event| {
+            if let TrainEvent::Step { loss, .. } = event {
+                losses.push(loss);
+            }
+        })
+        .expect("the run completes");
+    // Four images at batch 2: steps 1 and 3 train one batch, 2 and 4 the other.
+    assert_ne!(losses[0], losses[2], "{losses:?}");
+    assert_ne!(losses[1], losses[3], "{losses:?}");
+}
+
 /// `resume.auto: false` (`--no-resume`) forces a fresh start into a directory
 /// that already holds an adapter — the surprise the implicit trigger used to
 /// have no answer for.

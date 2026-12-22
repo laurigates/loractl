@@ -82,8 +82,9 @@ pub fn shift_timesteps<B: Backend>(t: Tensor<B, 1>, shift: f64) -> Tensor<B, 1> 
 /// logit_mean), shift)`.
 ///
 /// This single pure unit is the production transform — [`sample_timesteps`]
-/// is nothing but this function fed fresh RNG draws — so the golden fixture
-/// pins the composition end to end (including burn's sigmoid numerics, which
+/// is nothing but this function fed fresh RNG draws, and the diffusion trainer
+/// feeds it draws keyed by the step — so the golden fixture pins the
+/// composition end to end (including burn's sigmoid numerics, which
 /// differ from torch's by ~1e-7).
 pub fn logit_to_t<B: Backend>(u: Tensor<B, 1>, cfg: FlowConfig) -> Tensor<B, 1> {
     let t = sigmoid(u.mul_scalar(cfg.logit_std).add_scalar(cfg.logit_mean));

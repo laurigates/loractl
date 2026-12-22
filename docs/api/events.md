@@ -239,8 +239,8 @@ naming the source it continued, the step it continues *from*, and explicitly
 what was and was **not** restored (AdamW's moments and the loss scale, when a
 `.optim.safetensors` sidecar sits beside the source *and records the same step
 count the source does* — a sidecar left behind by a different run is named and
-skipped rather than paired with these weights; never the RNG stream, so a
-resumed run is a continuation and not a bit-identical replay). It carries no
+skipped rather than paired with these weights; never the LoRA dropout masks,
+which are named when `lora.dropout` is set). It carries no
 machine-readable fields by design — a client that needs the step number reads
 it from the `step` events, whose numbering continues rather than restarting.
 An automatic resume (`resume.auto`) against a denoiser file with a different

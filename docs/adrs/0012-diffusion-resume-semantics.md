@@ -286,3 +286,25 @@ it was trained on another dataset folder, base model or set of sites, the error
 does not offer `--resume`, which would relabel those weights, and names
 `output.dir` and `--no-resume` instead. Another `output.name` would not help:
 checkpoint file names do not carry it.
+
+**Timestep and noise draws follow the step (Decision 7).** Decision 7 lists the
+RNG stream as not restored and waits for burn to add RNG save/restore. It did
+not say what that meant in practice: `AB::seed(config.seed)` ran at every start,
+so every resumed segment drew the same timesteps and noise as the one before
+it, and an adapter trained in several sessions saw far fewer distinct draws than
+steps. burn's RNG is also process-global, so concurrent runs in `loractl-api`
+perturbed each other's draws.
+
+RNG save/restore is not needed. The draws are now a pure function of
+`(seed, global step, row)` (`crates/loractl-core/src/draws.rs`), the way caption
+dropout already worked. With the sidecar restored and `lora.dropout: 0`, a
+resumed run on ndarray reproduces the uninterrupted one exactly, and
+`tests/resume.rs::a_run_resumed_twice_matches_the_uninterrupted_run` asserts it.
+The first entry under "What would revive this" is therefore done, except for
+LoRA dropout masks, which still come from burn's RNG; the resume `Warning` names
+them when `lora.dropout` is set. A source without a recorded step count restarts
+the draws along with the numbering.
+
+The loss values of a given seed changed once with this. The objective and the
+timestep distribution did not: the draws go through the same `flow::logit_to_t`
+that the golden pins.

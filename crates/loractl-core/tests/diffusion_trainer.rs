@@ -385,10 +385,9 @@ fn tiny_krea2_lora_trains_end_to_end_and_exports_kohya() {
         })
         .expect("the resume run completes");
     let note = resume_note.expect("the resume path must announce itself");
-    // The event must name what was and was not restored — a resumed run is a
-    // continuation, not a bit-identical replay.
+    // The event must name what was restored and where the draws continue.
     assert!(note.contains("AdamW moments"), "{note}");
-    assert!(note.contains("RNG stream"), "{note}");
+    assert!(note.contains("noise draws"), "{note}");
     assert_eq!(
         steps3,
         (STEPS + 1..=STEPS * 2).collect::<Vec<_>>(),
@@ -524,7 +523,7 @@ fn tiny_krea2_fp8_checkpoint_override_trains_e2e() {
 /// mold: two reseeded runs, identical except for `shift_mode`, must produce
 /// DIFFERENT loss trajectories. The tiny buckets carry 6 image tokens, so
 /// resolution mode resolves to `exp(μ(6)) ≈ 1.606` while constant mode uses
-/// `shift = 3.0` — same seed, same RNG draw order, different `t` mapping. If
+/// `shift = 3.0` — same seed, same draws, different `t` mapping. If
 /// the per-batch `resolve_shift` call is ever dropped, both runs become
 /// bit-identical and the inequality fails. (The resolved-shift *values* are
 /// golden-pinned in `flow_reference.rs`; the run contract is pinned by the
@@ -703,7 +702,7 @@ fn block_checkpointing_rejects_dropout() {
 /// #134 e2e: the block-checkpointed step trains the tiny fixture end to end,
 /// emits its warning, and — because the per-step gradients are bit-identical
 /// to the monolithic path's (tests/block_ckpt.rs) and both runs share the
-/// seed and RNG stream — reproduces the monolithic loss trajectory.
+/// seed, and so its timestep and noise draws — reproduces the monolithic loss trajectory.
 #[test]
 fn tiny_krea2_trains_with_block_checkpointing() {
     let _rng = TRAIN_LOCK

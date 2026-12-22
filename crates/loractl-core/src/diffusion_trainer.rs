@@ -77,7 +77,7 @@ use crate::config::{
 use crate::dataset::{CaptionDropout, plan_dataset, plan_for_step, prepare_dataset};
 use crate::event::{PhaseCounters, PhaseName, TrainEvent};
 use crate::export::{ExportFormat, export_adapters, import_adapters};
-use crate::flow::{interpolate, resolve_shift, sample_timesteps, velocity_target};
+use crate::flow::{interpolate, resolve_shift, velocity_target};
 use crate::mmdit::{BaseLinear, Mmdit, MmditConfig, krea2_positions, patchify};
 use crate::quant::{QuantBackend, quant_value, quantize_linear_weight_chunked};
 use crate::qwen_vae::{QwenVae, QwenVaeConfig};
@@ -89,7 +89,7 @@ use burn::module::{AutodiffModule, Module, Param};
 use burn::optim::{AdamWConfig, GradientsParams, Optimizer};
 use burn::tensor::backend::AutodiffBackend;
 use burn::tensor::quantization::QuantValue;
-use burn::tensor::{DType, Distribution, Element, ElementConversion, Tensor};
+use burn::tensor::{DType, Element, ElementConversion, Tensor};
 use burn_store::{
     KeyRemapper, ModuleAdapter, ModuleSnapshot, PyTorchToBurnAdapter, SafetensorsStore,
     TensorSnapshot,
@@ -1388,6 +1388,8 @@ fn run_diffusion<AB: AutodiffBackend + QuantBackend>(
 where
     AB::InnerBackend: QuantBackend,
 {
+    // Seeds the adapter init and LoRA dropout. Timesteps and noise come from
+    // `crate::draws`, which is keyed by the step.
     AB::seed(&device, config.seed);
 
     let total = config.steps.max(1);
@@ -1665,7 +1667,13 @@ where
             None => None,
         };
         sink(TrainEvent::Warning {
-            message: crate::resume::resume_message(plan, resume_deltas, restored.as_ref(), total),
+            message: crate::resume::resume_message(
+                plan,
+                resume_deltas,
+                restored.as_ref(),
+                config.lora.dropout,
+                total,
+            ),
         });
         if let Some(message) =
             crate::resume::schedule_horizon_warning(plan, &config.optim.schedule, total)
@@ -1706,8 +1714,15 @@ where
         // The M8 objective over the cached latents. Under `flow.shift_mode:
         // resolution` the sampler's shift follows this batch's bucket —
         // `exp(μ(gh·gw))`, ai-toolkit's Krea 2 dynamic shifting (#84).
-        let t = sample_timesteps::<AB>(b, resolve_shift(config.flow, gh * gw), &device);
-        let eps = Tensor::<AB, 4>::random([b, z, h, w], Distribution::Normal(0.0, 1.0), &device);
+        // Both draws are keyed by the GLOBAL step, so a resumed run gets the
+        // ones the uninterrupted run would have used.
+        let (t, eps) = crate::draws::step_draws::<AB>(
+            config.seed,
+            step,
+            [b, z, h, w],
+            resolve_shift(config.flow, gh * gw),
+            &device,
+        );
         let x0 = batch.latents.clone();
         let xt = interpolate(
             x0.clone().reshape([b, flat]),

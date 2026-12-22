@@ -581,9 +581,12 @@ alternatives they were chosen over — are
   (`crates/loractl-core/src/atomic_file.rs`), so an interrupted write leaves the
   previous artifact intact. The adapter and its sidecar are still two renames;
   the step-count check above covers a kill between them.
-- **Not restored: the RNG stream.** burn 0.21 exposes no save/restore, so a
-  resumed run is a continuation and not a bit-identical replay. The single
-  resume `Warning` says so.
+- **Timestep and noise draws continue with the step counter.** They are a pure
+  function of `(seed, global step, row)` (`crates/loractl-core/src/draws.rs`),
+  not burn's RNG, which cannot be saved and used to be reseeded at every start,
+  so each resumed segment repeated the same draws. On ndarray a run resumed with
+  its sidecar and `lora.dropout: 0` matches the uninterrupted one exactly. Not
+  restored: LoRA dropout masks, which the resume `Warning` names.
 - **The synthetic/`BurnTrainer` path has no resume, deliberately** — see the
   comment in its training loop for the three reasons, pinned by
   `tests/resume.rs::the_synthetic_trainer_does_not_resume`.

@@ -64,8 +64,8 @@ output:
 # `{name}.optim.safetensors` sidecar written beside every checkpoint. It is
 # ours alone — no LoRA loader keys on it — and it is looked for beside the
 # SOURCE, so recovering into a clean output dir still restores the optimizer.
-# The RNG stream is NOT restored, so a resumed run is a continuation and not a
-# bit-identical replay of an uninterrupted one.
+# Timestep and noise draws follow the global step, so a resumed run continues
+# them. LoRA dropout masks (`lora.dropout`) are NOT restored.
 # resume:
 #   from: output/krea2-dog/checkpoint-400.safetensors      # explicit source; skips `auto`
 #   auto: true            # false (or --no-resume) forces a fresh start

@@ -28,15 +28,17 @@
 //! keys that deliberately cannot collide with `.lora_down.weight` /
 //! `.lora_up.weight` / `.alpha`.
 //!
-//! ## What resume does *not* restore
+//! ## What a resumed run reproduces
 //!
-//! The RNG stream. `AB::seed(&device, config.seed)` reseeds at run start
-//! (`diffusion_trainer.rs`), and a resumed run then draws its timesteps and
-//! noise from a stream that has **not** consumed the draws of the steps it is
-//! skipping; burn 0.21 exposes no RNG save/restore. A resumed run is therefore
-//! a *continuation*, not a bit-identical replay of an uninterrupted one, and
-//! [`resume_message`] says so in the operator-visible event rather than
-//! leaving it to be discovered.
+//! Timesteps, noise and caption dropout are pure functions of the seed and the
+//! global step (`draws.rs`, [`crate::dataset::CaptionDropout`]), so they
+//! continue with the step counter. With the sidecar restored and
+//! `lora.dropout: 0`, a resumed run on the CPU backend follows the
+//! uninterrupted one exactly (`tests/resume.rs`).
+//!
+//! LoRA dropout masks are the exception: burn's `Dropout` draws them from the
+//! backend's RNG, which burn 0.21 cannot save or restore. [`resume_message`]
+//! says so when `lora.dropout` is set.
 //!
 //! Per the crate invariant this module renders nothing: it returns `Result`s
 //! and builds `String`s for the caller to put on the [`TrainEvent`
@@ -909,12 +911,13 @@ pub fn schedule_horizon_warning(
 ///
 /// One message rather than several: a resume advisory that arrives in three
 /// pieces is three things to scroll past. The "not restored" half is not
-/// optional — without it a reader reasonably assumes a resumed run is a
-/// bit-identical continuation, and it is not (see the module docs).
+/// optional: it is what separates an exact continuation from an approximate
+/// one (see the module docs).
 pub fn resume_message(
     plan: &ResumePlan,
     deltas: usize,
     optim: Option<&OptimRestored>,
+    lora_dropout: f32,
     total: u64,
 ) -> String {
     let trigger = if plan.explicit {
@@ -989,11 +992,23 @@ pub fn resume_message(
         },
     }
 
-    msg.push_str(
-        " NOT restored: the RNG stream (timestep and noise draws), so this is a \
-         continuation and not a bit-identical replay. `steps` is a total, not a \
-         remainder: ",
-    );
+    msg.push_str(match plan.provenance {
+        ResumeProvenance::Unrecorded => {
+            " Timestep and noise draws follow the step number, so they start \
+             over with it."
+        }
+        _ => {
+            " Timestep and noise draws follow the step number, so they continue \
+             from it."
+        }
+    });
+    if lora_dropout > 0.0 {
+        msg.push_str(
+            " NOT restored: the LoRA dropout masks, which come from the \
+             backend's RNG stream.",
+        );
+    }
+    msg.push_str(" `steps` is a total, not a remainder: ");
     if plan.start_step() > total {
         msg.push_str(&format!(
             "the source already reaches steps: {total}, so this run trains nothing."
@@ -1440,7 +1455,7 @@ mod tests {
                 source_steps_done: 2,
             })
         );
-        let msg = resume_message(&plan, 42, None, 6);
+        let msg = resume_message(&plan, 42, None, 0.0, 6);
         assert!(msg.contains("NOT restored: AdamW's moments"), "{msg}");
         assert!(msg.contains("lora.optim.safetensors"), "{msg}");
         assert!(msg.contains("records 4 steps"), "{msg}");
@@ -1469,7 +1484,7 @@ mod tests {
     }
 
     #[test]
-    fn the_resume_message_never_implies_bit_exactness() {
+    fn the_resume_message_names_what_was_and_was_not_restored() {
         let plan = ResumePlan {
             source: PathBuf::from("/out/lora.safetensors"),
             explicit: false,
@@ -1478,12 +1493,13 @@ mod tests {
             optim_state: None,
             stale_optim: None,
         };
-        let without = resume_message(&plan, 42, None, 12);
+        let without = resume_message(&plan, 42, None, 0.0, 12);
         assert!(
             without.contains("NOT restored: AdamW's moments"),
             "{without}"
         );
-        assert!(without.contains("RNG stream"), "{without}");
+        assert!(without.contains("they continue from it"), "{without}");
+        assert!(!without.contains("dropout masks"), "{without}");
         assert!(without.contains("steps 7..=12"), "{without}");
 
         let with = resume_message(
@@ -1495,21 +1511,25 @@ mod tests {
                 loss_scale: 1024.0,
                 clean_streak: 3,
             }),
+            0.1,
             12,
         );
         assert!(with.contains("AdamW moments for 84 parameters"), "{with}");
-        assert!(with.contains("RNG stream"), "{with}");
+        assert!(
+            with.contains("NOT restored: the LoRA dropout masks"),
+            "{with}"
+        );
 
         // `Unrecorded` says the step count was NOT restored — so the same
         // sentence must not then claim the step counter was. (It did: the
-        // clause was appended unconditionally, and the `--no-metadata` test's
-        // `contains("NOT")` was satisfied by the RNG clause, so nothing saw
-        // the contradiction.)
+        // clause was appended unconditionally.) The draws follow the step
+        // number, so they start over too.
         let unrecorded = ResumePlan {
             provenance: ResumeProvenance::Unrecorded,
             ..plan.clone()
         };
-        let note = resume_message(&unrecorded, 42, None, 12);
+        let note = resume_message(&unrecorded, 42, None, 0.0, 12);
+        assert!(note.contains("they start over with it"), "{note}");
         assert!(note.contains("was NOT restored"), "{note}");
         assert!(!note.contains("the step counter"), "{note}");
         assert!(note.contains("steps 1..=12"), "{note}");

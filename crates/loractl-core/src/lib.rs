@@ -78,6 +78,7 @@ pub mod captions;
 pub mod config;
 pub mod dataset;
 pub mod diffusion_trainer;
+mod draws;
 pub mod envelope;
 pub mod event;
 pub mod export;
