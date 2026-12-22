@@ -35,8 +35,7 @@ fn main() -> anyhow::Result<()> {
 #[cfg(feature = "cuda")]
 mod run {
     use anyhow::{Context, Result, anyhow, bail};
-    use burn::backend::{Cuda, cuda::CudaDevice};
-    use burn::tensor::backend::Backend;
+    use burn::tensor::Device;
     use loractl_core::TrainEvent;
     use loractl_core::bench::resident_vram_mib;
     use loractl_core::config::Quant;

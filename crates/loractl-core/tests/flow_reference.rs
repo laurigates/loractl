@@ -19,19 +19,13 @@
 //! so this test compares burn tensors to the golden with zero transposing.
 //! Time convention: t = 0 is DATA, t = 1 is NOISE (SD3/diffusers/kohya), and the
 //! v-prediction target is `ε − x_0` (noise minus data).
-
-use burn::backend::{Autodiff, NdArray};
 use burn::module::Param;
 use burn::nn::{DropoutConfig, Linear};
 use burn::optim::{GradientsParams, Optimizer, SgdConfig};
 use burn::tensor::{Tensor, TensorData, Tolerance};
 use loractl_core::config::{FlowConfig, ShiftMode};
+use loractl_core::cpu_device;
 use loractl_core::{LoraLinear, LoraMlp, flow};
-
-/// Plain CPU backend for the pure-math (sampler/interp) sections.
-type TB = NdArray;
-/// Autodiff-wrapped CPU backend for the training-loop section.
-type AB = Autodiff<NdArray>;
 
 // FIXED constants (burn `[d_in, d_out]`, row-major). These MUST match
 // `reference/flow_reference.py` verbatim — the golden fixture is derived from
@@ -181,11 +175,11 @@ fn tol() -> Tolerance<f32> {
 #[test]
 fn timestep_sampler_matches_reference() {
     let g = golden();
-    let device = Default::default();
+    let device = cpu_device();
 
     // (a) `shift_timesteps` in isolation, fed the golden's INTERMEDIATE
     // sigmoid output — localizes a shift-transform bug away from the sigmoid.
-    let t_sigmoid = Tensor::<TB, 1>::from_data(
+    let t_sigmoid = Tensor::<1>::from_data(
         TensorData::new(g.sampler.symmetric.t_sigmoid.clone(), [8]),
         &device,
     );
@@ -198,7 +192,7 @@ fn timestep_sampler_matches_reference() {
 
     // (a) the FULL `logit_to_t` composition fed the raw normal draws — this is
     // the exact transform `sample_timesteps` feeds its RNG draws into.
-    let u = Tensor::<TB, 1>::from_data(TensorData::new(U.to_vec(), [8]), &device);
+    let u = Tensor::<1>::from_data(TensorData::new(U.to_vec(), [8]), &device);
     flow::logit_to_t(u.clone(), symmetric())
         .into_data()
         .assert_approx_eq::<f32>(&TensorData::new(g.sampler.symmetric.t_shifted, [8]), tol());
@@ -293,14 +287,14 @@ fn resolve_shift_dispatches_on_mode() {
 #[test]
 fn resolution_mode_composition_matches_reference() {
     let g = golden();
-    let device = Default::default();
+    let device = cpu_device();
 
     let cfg = FlowConfig {
         shift_mode: ShiftMode::Resolution,
         ..FlowConfig::default()
     };
     let resolved = flow::resolve_shift(cfg, g.sampler.resolution_mode.seq_len);
-    let u = Tensor::<TB, 1>::from_data(TensorData::new(U.to_vec(), [8]), &device);
+    let u = Tensor::<1>::from_data(TensorData::new(U.to_vec(), [8]), &device);
     flow::logit_to_t(u, resolved)
         .into_data()
         .assert_approx_eq::<f32>(
@@ -312,11 +306,11 @@ fn resolution_mode_composition_matches_reference() {
 #[test]
 fn interpolation_and_velocity_target_match_reference() {
     let g = golden();
-    let device = Default::default();
+    let device = cpu_device();
 
-    let x0 = Tensor::<TB, 2>::from_data(TensorData::new(X0.to_vec(), [4, 3]), &device);
-    let eps = Tensor::<TB, 2>::from_data(TensorData::new(EPS.to_vec(), [4, 3]), &device);
-    let t = Tensor::<TB, 1>::from_data(TensorData::new(T_INTERP.to_vec(), [4]), &device);
+    let x0 = Tensor::<2>::from_data(TensorData::new(X0.to_vec(), [4, 3]), &device);
+    let eps = Tensor::<2>::from_data(TensorData::new(EPS.to_vec(), [4, 3]), &device);
+    let t = Tensor::<1>::from_data(TensorData::new(T_INTERP.to_vec(), [4]), &device);
 
     // x_t = (1 − t)·x_0 + t·ε — t = 0 is DATA, t = 1 is NOISE.
     flow::interpolate(x0.clone(), eps.clone(), t)
@@ -332,29 +326,29 @@ fn interpolation_and_velocity_target_match_reference() {
 #[test]
 fn training_matches_pytorch_reference() {
     let g = golden();
-    let device = Default::default();
+    let device = cpu_device().autodiff();
 
     // Build the velocity net by struct literal so every weight is a fixed
     // constant (Param::from_data auto-marks require_grad; frozen layers are
     // then explicitly un-marked). The net IS a LoraMlp: frozen random-feature
     // projection + LoRA readout, input concat[x_t, t], output = predicted v.
-    let fc1 = Linear::<AB> {
+    let fc1 = Linear {
         weight: Param::from_data(TensorData::new(W1.to_vec(), [4, 4]), &device)
             .set_require_grad(false),
         bias: Some(
             Param::from_data(TensorData::new(B1.to_vec(), [4]), &device).set_require_grad(false),
         ),
     };
-    let base = Linear::<AB> {
+    let base = Linear {
         weight: Param::from_data(TensorData::new(W_BASE.to_vec(), [4, 3]), &device)
             .set_require_grad(false),
         bias: None,
     };
-    let lora_a = Linear::<AB> {
+    let lora_a = Linear {
         weight: Param::from_data(TensorData::new(A_INIT.to_vec(), [4, 2]), &device),
         bias: None,
     };
-    let lora_b = Linear::<AB> {
+    let lora_b = Linear {
         weight: Param::from_data(TensorData::new(vec![0.0f32; 6], [2, 3]), &device),
         bias: None,
     };
@@ -372,19 +366,19 @@ fn training_matches_pytorch_reference() {
     // Training data built through the SAME golden-pinned helpers the trainer
     // routes through — never inline (1−t)/ε−x₀ arithmetic. The t column of the
     // input is the same tensor fed to `interpolate`.
-    let x0 = Tensor::<AB, 2>::from_data(TensorData::new(X0.to_vec(), [4, 3]), &device);
-    let eps = Tensor::<AB, 2>::from_data(TensorData::new(EPS.to_vec(), [4, 3]), &device);
-    let t = Tensor::<AB, 1>::from_data(TensorData::new(T_INTERP.to_vec(), [4]), &device);
+    let x0 = Tensor::<2>::from_data(TensorData::new(X0.to_vec(), [4, 3]), &device);
+    let eps = Tensor::<2>::from_data(TensorData::new(EPS.to_vec(), [4, 3]), &device);
+    let t = Tensor::<1>::from_data(TensorData::new(T_INTERP.to_vec(), [4]), &device);
     let x_t = flow::interpolate(x0.clone(), eps.clone(), t.clone());
     let v_target = flow::velocity_target(x0, eps);
-    let t_col: Tensor<AB, 2> = t.unsqueeze_dim(1);
+    let t_col: Tensor<2> = t.unsqueeze_dim(1);
     let input = Tensor::cat(vec![x_t, t_col], 1); // [4,4] = concat[x_t, t]
 
     // Plain SGD: all-None config => update is exactly `p - lr*grad`, byte-for-byte
     // the torch.optim.SGD(momentum=0, dampening=0, weight_decay=0) rule.
-    let mut optim = SgdConfig::new().init::<AB, LoraMlp<AB>>();
+    let mut optim = SgdConfig::new().init();
 
-    let mut losses = Vec::with_capacity(20);
+    let mut losses: Vec<f32> = Vec::with_capacity(20);
     for _ in 0..20 {
         let pred = model.forward(input.clone());
         let diff = pred - v_target.clone();

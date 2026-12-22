@@ -22,17 +22,14 @@
 #![cfg(feature = "qwen3vl-real")]
 
 mod common;
-
-use burn::backend::NdArray;
 use common::{cosine, max_abs_diff};
+use loractl_core::cpu_device;
 use loractl_core::qwen3vl::{
     Qwen3VlConditioner, Qwen3VlConfig, Qwen3VlEncoder, REAL_PROMPT_PREFIX_LEN,
     REAL_PROMPT_SUFFIX_LEN,
 };
 use serde::Deserialize;
 use std::path::Path;
-
-type B = NdArray;
 
 const SAFETENSORS: &str = "tests/fixtures/qwen3vl-real/model.safetensors";
 const TOKENIZER: &str = "tests/fixtures/qwen3vl-real/tokenizer/tokenizer.json";
@@ -140,10 +137,10 @@ fn real_qwen3vl_conditioning_matches_transformers_golden() {
     let config = Qwen3VlConfig::krea2_4b();
     assert_eq!(golden.select_layers, config.select_layers);
 
-    let device = Default::default();
-    let mut model = Qwen3VlEncoder::<B>::init(config.clone(), &device);
+    let device = cpu_device();
+    let mut model = Qwen3VlEncoder::init(config.clone(), &device);
     let mut store = SafetensorsStore::from_file(SAFETENSORS)
-        .with_regex(Qwen3VlEncoder::<B>::load_filter())
+        .with_regex(Qwen3VlEncoder::load_filter())
         .with_from_adapter(PyTorchToBurnAdapter)
         .allow_partial(true); // visual.*, layer 35, and the final norm are unloaded by design
     let result = model.load_from(&mut store).expect("safetensors load");

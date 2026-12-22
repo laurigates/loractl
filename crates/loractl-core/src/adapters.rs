@@ -32,7 +32,7 @@
 use crate::config::LoraConfig;
 use crate::lora::LoraDelta;
 use burn::module::Module;
-use burn::tensor::{Tensor, backend::Backend};
+use burn::tensor::{Device, Tensor};
 use regex::Regex;
 
 /// A dynamic, name-keyed set of LoRA deltas injected across a base module tree.
@@ -44,22 +44,22 @@ use regex::Regex;
 /// model's [injectable sites](crate::gpt2::Gpt2::injectable_sites), or by struct
 /// literal in tests.
 #[derive(Module, Debug)]
-pub struct LoraAdapters<B: Backend> {
+pub struct LoraAdapters {
     /// The low-rank updates, one per registered target, in registration order.
     /// A burn param container so every delta is trainable.
-    pub deltas: Vec<LoraDelta<B>>,
+    pub deltas: Vec<LoraDelta>,
     /// The module path each `deltas[i]` adapts (e.g.
     /// `transformer.h.0.attn.c_attn`). Skipped: paths are metadata, not tensors.
     #[module(skip)]
     pub targets: Vec<String>,
 }
 
-impl<B: Backend> LoraAdapters<B> {
+impl LoraAdapters {
     /// The delta registered for `path`, or `None` if no adapter targets it.
     ///
     /// A linear scan over `targets` (see the [module docs](self) for why a
     /// `Vec`, not a map).
-    pub fn get(&self, path: &str) -> Option<&LoraDelta<B>> {
+    pub fn get(&self, path: &str) -> Option<&LoraDelta> {
         self.targets
             .iter()
             .position(|t| t == path)
@@ -75,9 +75,9 @@ impl<B: Backend> LoraAdapters<B> {
     pub fn apply<const D: usize>(
         &self,
         path: &str,
-        x: Tensor<B, D>,
-        base_out: Tensor<B, D>,
-    ) -> Tensor<B, D> {
+        x: Tensor<D>,
+        base_out: Tensor<D>,
+    ) -> Tensor<D> {
         match self.get(path) {
             Some(delta) => base_out + delta.forward(x),
             None => base_out,
@@ -113,11 +113,7 @@ pub struct LoraSite {
 ///
 /// Panics if a target pattern is not a valid regex — an invalid pattern is a
 /// config error that should surface immediately, not silently drop a target.
-pub fn build_adapters<B: Backend>(
-    sites: &[LoraSite],
-    cfg: &LoraConfig,
-    device: &B::Device,
-) -> LoraAdapters<B> {
+pub fn build_adapters(sites: &[LoraSite], cfg: &LoraConfig, device: &Device) -> LoraAdapters {
     let compiled: Vec<(Regex, &crate::config::TargetSpec)> = cfg
         .targets
         .iter()
@@ -148,9 +144,7 @@ pub fn build_adapters<B: Backend>(
 mod tests {
     use super::*;
     use crate::config::{LoraConfig, TargetSpec};
-    use burn::backend::NdArray;
-
-    type B = NdArray;
+    use crate::cpu_device;
 
     #[test]
     fn per_target_rank_and_alpha_overrides_win_over_globals() {
@@ -158,7 +152,7 @@ mod tests {
         // `spec.rank.unwrap_or(cfg.rank)` / `spec.alpha.unwrap_or(cfg.alpha)` are
         // never exercised with `Some`. A bug ignoring the overrides (always using
         // the globals) would pass. Pin both the override and the fallthrough.
-        let device = Default::default();
+        let device = cpu_device();
         let cfg = LoraConfig {
             rank: 4,
             alpha: 8.0,
@@ -189,7 +183,7 @@ mod tests {
             },
         ];
 
-        let set = build_adapters::<B>(&sites, &cfg, &device);
+        let set = build_adapters(&sites, &cfg, &device);
         assert_eq!(set.deltas.len(), 2);
         assert_eq!(set.targets, vec!["foo".to_string(), "bar".to_string()]);
 

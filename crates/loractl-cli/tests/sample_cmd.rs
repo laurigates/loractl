@@ -11,7 +11,7 @@
 //! be caught here, rather than compiling and passing `just test` untouched.
 
 use loractl_core::adapter;
-use loractl_core::{Device, LoraMlp, NdArray, TaskKind};
+use loractl_core::{LoraMlp, TaskKind, cpu_device};
 use std::process::Command;
 
 #[test]
@@ -28,8 +28,8 @@ fn sample_subcommand_prints_real_output() {
     // is about exercising the CLI's `sample` wiring end-to-end, not about
     // producing a "real" trained adapter — that round-trip is
     // `adapter_roundtrip.rs`'s job. `save_adapter` creates `dir` itself.
-    let device: Device<NdArray> = Default::default();
-    let model = LoraMlp::<NdArray>::new(8, 6, 4, 2, 8.0, 0.0, &device);
+    let device = cpu_device();
+    let model = LoraMlp::new(8, 6, 4, 2, 8.0, 0.0, &device);
     adapter::save_adapter(&model, &adapter_path, 99, TaskKind::Classification)
         .expect("save a tiny adapter for the CLI to load");
 
@@ -80,8 +80,8 @@ fn sample_output_is_deterministic_and_matches_in_process() {
     ));
     let adapter_path = dir.join("adapter.safetensors");
 
-    let device: Device<NdArray> = Default::default();
-    let model = LoraMlp::<NdArray>::new(8, 6, 4, 2, 8.0, 0.0, &device);
+    let device = cpu_device();
+    let model = LoraMlp::new(8, 6, 4, 2, 8.0, 0.0, &device);
     adapter::save_adapter(&model, &adapter_path, 99, TaskKind::Classification)
         .expect("save a tiny adapter for the CLI to load");
 
@@ -116,7 +116,7 @@ fn sample_output_is_deterministic_and_matches_in_process() {
     // does exactly the same on the same file, so their predicted class must
     // agree (not just "a class line exists").
     let seed = loractl_core::sample::seed_from_prompt(Some("hello world"));
-    let expected = loractl_core::sample::sample_adapter::<NdArray>(&adapter_path, seed, &device)
+    let expected = loractl_core::sample::sample_adapter(&adapter_path, seed, &device)
         .expect("in-process sample succeeds");
     let cli_class: usize = first
         .lines()

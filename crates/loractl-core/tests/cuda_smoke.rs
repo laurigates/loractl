@@ -23,6 +23,7 @@ mod common;
 use burn::backend::Cuda;
 use common::{run_smoke, smoke_config};
 use loractl_core::config::{BackendKind, ComputeConfig};
+use loractl_core::cpu_device;
 
 #[test]
 #[ignore = "requires an NVIDIA GPU (CUDA toolkit at build time); run via `just test-cuda`"]
@@ -39,7 +40,7 @@ fn cuda_training_smoke() {
     // Reload the adapter on the cuda device and forward once — the same
     // reseed -> reconstruct -> forward lazy-Param path the wgpu smoke pins
     // (see .claude/rules/burn-lazy-param-init.md), on the cuda backend.
-    let device = Default::default();
+    let device = cpu_device();
     let reloaded = loractl_core::adapter::load_adapter::<Cuda>(&adapter, &device)
         .expect("reload adapter on cuda");
     let out = loractl_core::sample::run_sample(&reloaded, 0, &device).expect("sample on cuda");

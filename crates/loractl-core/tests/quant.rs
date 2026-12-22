@@ -25,16 +25,14 @@
 //! The ndarray Q4 `quantize` path is gated behind burn-ndarray's `export_tests`
 //! feature (a dev-dependency here); `cargo test` feature-unifies it in.
 
-use burn::backend::autodiff::checkpoint::strategy::BalancedCheckpointing;
-use burn::backend::{Autodiff, NdArray};
+use burn::tensor::Device;
 use burn::tensor::quantization::QuantValue;
 use burn::tensor::{Tensor, TensorData};
+use loractl_core::cpu_device;
 use loractl_core::quant::{
-    QUANT_BLOCK, QuantBackend, dequant_chunk_rows, quantize_linear_weight,
+    QUANT_BLOCK, dequant_chunk_rows, quant_matmul_t, quantize_linear_weight,
     quantize_linear_weight_chunked,
 };
-
-type Cpu = NdArray;
 
 const INT8_GOLDEN: &str = "tests/fixtures/quant_int8_golden.json";
 const INT4_GOLDEN: &str = "tests/fixtures/quant_int4_golden.json";
@@ -75,14 +73,11 @@ fn golden(path: &str) -> Golden {
     }
 }
 
-fn tensor<B: burn::tensor::backend::Backend>(
-    (flat, shape): &(Vec<f32>, [usize; 2]),
-    device: &B::Device,
-) -> Tensor<B, 2> {
+fn tensor((flat, shape): &(Vec<f32>, [usize; 2]), device: &Device) -> Tensor<2> {
     Tensor::from_data(TensorData::new(flat.clone(), *shape), device)
 }
 
-fn max_abs_diff(a: Tensor<Cpu, 2>, b: Tensor<Cpu, 2>) -> f32 {
+fn max_abs_diff(a: Tensor<2>, b: Tensor<2>) -> f32 {
     (a - b)
         .abs()
         .max()
@@ -94,11 +89,11 @@ fn max_abs_diff(a: Tensor<Cpu, 2>, b: Tensor<Cpu, 2>) -> f32 {
 
 /// Claim 1a: dequantize(quantize(w)) reproduces the torch golden.
 fn dequantized_weights_match(path: &str, value: QuantValue) {
-    let device = Default::default();
+    let device = cpu_device();
     let g = golden(path);
-    let wq = quantize_linear_weight(tensor::<Cpu>(&g.w, &device), value);
+    let wq = quantize_linear_weight(tensor(&g.w, &device), value);
     let dq = wq.dequantize();
-    let diff = max_abs_diff(dq, tensor::<Cpu>(&g.dq, &device));
+    let diff = max_abs_diff(dq, tensor(&g.dq, &device));
     assert!(
         diff <= 1e-6,
         "dequantized weights drift from torch ({value:?}): {diff}"
@@ -117,11 +112,11 @@ fn int4_dequantized_weights_match_the_torch_golden() {
 
 /// Claim 1b: the forward `x · dequant(wq)ᵀ` reproduces the golden product.
 fn quant_matmul_matches(path: &str, value: QuantValue) {
-    let device = Default::default();
+    let device = cpu_device();
     let g = golden(path);
-    let wq = quantize_linear_weight(tensor::<Cpu>(&g.w, &device), value);
-    let y = Cpu::quant_matmul_t(tensor::<Cpu>(&g.x, &device), &wq);
-    let diff = max_abs_diff(y, tensor::<Cpu>(&g.y, &device));
+    let wq = quantize_linear_weight(tensor(&g.w, &device), value);
+    let y = quant_matmul_t(tensor(&g.x, &device), &wq);
+    let diff = max_abs_diff(y, tensor(&g.y, &device));
     assert!(
         diff <= 1e-5,
         "quant_matmul_t drifts from torch ({value:?}): {diff}"
@@ -189,8 +184,8 @@ const ROUNDING_ULPS: f32 = 4.0;
 /// [`ROUNDING_ULPS`] for why it is relative to the block magnitude and not a
 /// fixed absolute epsilon.
 fn roundtrip_error_bounded(value: QuantValue, qmax: f32) {
-    let device = Default::default();
-    let w = Tensor::<Cpu, 2>::random(
+    let device = cpu_device();
+    let w = Tensor::<2>::random(
         [16, 96],
         burn::tensor::Distribution::Uniform(-3.0, 3.0),
         &device,
@@ -233,54 +228,59 @@ fn int4_roundtrip_error_is_bounded_by_half_a_scale_step() {
 /// and the quantized weight receives no gradient.
 #[test]
 fn int8_custom_op_matches_stock_matmul_with_predequantized_weights() {
-    grad_equivalence::<Autodiff<Cpu>>(INT8_GOLDEN, QuantValue::Q8S);
+    grad_equivalence(cpu_device().autodiff(), INT8_GOLDEN, QuantValue::Q8S);
 }
 
 /// Same contract under BalancedCheckpointing — the strategy the trainer
 /// actually uses with `compute.grad_checkpointing: true`.
 #[test]
 fn int8_custom_op_grads_survive_balanced_checkpointing() {
-    grad_equivalence::<Autodiff<Cpu, BalancedCheckpointing>>(INT8_GOLDEN, QuantValue::Q8S);
+    grad_equivalence(
+        cpu_device().autodiff().gradient_checkpointing(),
+        INT8_GOLDEN,
+        QuantValue::Q8S,
+    );
 }
 
 /// The custom op reads the QFloat's own scheme, so the gradient-exactness
 /// contract holds unchanged for int4 (`Q4S`).
 #[test]
 fn int4_custom_op_matches_stock_matmul_with_predequantized_weights() {
-    grad_equivalence::<Autodiff<Cpu>>(INT4_GOLDEN, QuantValue::Q4S);
+    grad_equivalence(cpu_device().autodiff(), INT4_GOLDEN, QuantValue::Q4S);
 }
 
 #[test]
 fn int4_custom_op_grads_survive_balanced_checkpointing() {
-    grad_equivalence::<Autodiff<Cpu, BalancedCheckpointing>>(INT4_GOLDEN, QuantValue::Q4S);
+    grad_equivalence(
+        cpu_device().autodiff().gradient_checkpointing(),
+        INT4_GOLDEN,
+        QuantValue::Q4S,
+    );
 }
 
-fn grad_equivalence<AD>(path: &str, value: QuantValue)
-where
-    AD: burn::tensor::backend::AutodiffBackend<InnerBackend = Cpu> + QuantBackend,
-{
-    let device = Default::default();
+fn grad_equivalence(ad: Device, path: &str, value: QuantValue) {
+    let device = ad.clone().without_autodiff();
     let g = golden(path);
 
-    let wq_inner = quantize_linear_weight(tensor::<Cpu>(&g.w, &device), value);
+    let wq_inner = quantize_linear_weight(tensor(&g.w, &device), value);
     let w_dq_inner = wq_inner.clone().dequantize();
-    let x_inner = tensor::<Cpu>(&g.x, &device);
+    let x_inner = tensor(&g.x, &device);
 
     // Everything is built on the inner backend and lifted with `from_inner`
     // — the same path the trainer uses — so no generic-device plumbing.
 
     // Path 1: the custom op over the still-quantized weight.
-    let x1: Tensor<AD, 2> = Tensor::from_inner(x_inner.clone()).require_grad();
-    let wq: Tensor<AD, 2> = Tensor::from_inner(wq_inner);
-    let y1 = AD::quant_matmul_t(x1.clone(), &wq);
+    let x1: Tensor<2> = Tensor::from_data(x_inner.clone().into_data(), &ad).require_grad();
+    let wq: Tensor<2> = wq_inner;
+    let y1 = quant_matmul_t(x1.clone(), &wq);
     // A non-trivial loss so the incoming gradient isn't all-ones.
     let loss1 = (y1.clone() * y1.clone()).sum();
     let grads1 = loss1.backward();
     let gx1 = x1.grad(&grads1).expect("x must receive a gradient");
 
     // Path 2: stock matmul over the pre-dequantized constant.
-    let x2: Tensor<AD, 2> = Tensor::from_inner(x_inner).require_grad();
-    let w_dq: Tensor<AD, 2> = Tensor::from_inner(w_dq_inner);
+    let x2: Tensor<2> = Tensor::from_data(x_inner.into_data(), &ad).require_grad();
+    let w_dq: Tensor<2> = w_dq_inner;
     let y2 = x2.clone().matmul(w_dq.transpose());
     let loss2 = (y2.clone() * y2.clone()).sum();
     let grads2 = loss2.backward();
@@ -315,8 +315,8 @@ where
 #[test]
 #[should_panic(expected = "multiple of the quant block")]
 fn non_divisible_input_dim_panics() {
-    let device = Default::default();
-    let w = Tensor::<Cpu, 2>::zeros([4, 33], &device);
+    let device = cpu_device();
+    let w = Tensor::<2>::zeros([4, 33], &device);
     let _ = quantize_linear_weight(w, QuantValue::Q8S);
 }
 
@@ -354,10 +354,10 @@ fn dequant_chunk_rows_layout_contract() {
 /// see exactly the same 32 values either way. This is the numerical premise
 /// the whole #128 design stands on.
 fn chunked_quantize_bit_identical(path: &str, value: QuantValue) {
-    let device = Default::default();
+    let device = cpu_device();
     let g = golden(path);
     let [d_out, d_in] = [g.w.1[0], g.w.1[1]];
-    let w = tensor::<Cpu>(&g.w, &device);
+    let w = tensor(&g.w, &device);
 
     let whole_dq = quantize_linear_weight(w.clone(), value).dequantize();
 
@@ -402,13 +402,13 @@ fn chunked_forward_exact(path: &str, value: QuantValue) {
     use burn::module::Param;
     use loractl_core::mmdit::{BaseLinear, QuantLinear};
 
-    let device = Default::default();
+    let device = cpu_device();
     let g = golden(path);
     let [d_out, d_in] = [g.w.1[0], g.w.1[1]];
-    let w = tensor::<Cpu>(&g.w, &device);
-    let x = tensor::<Cpu>(&g.x, &device);
+    let w = tensor(&g.w, &device);
+    let x = tensor(&g.x, &device);
     // A non-trivial bias so the bias path is exercised too.
-    let bias = Tensor::<Cpu, 1>::from_data(
+    let bias = Tensor::<1>::from_data(
         TensorData::new(
             (0..d_out).map(|i| i as f32 * 0.01 - 0.05).collect(),
             [d_out],
@@ -461,15 +461,12 @@ fn int4_chunked_forward_is_bit_identical_to_unchunked() {
 /// accumulates ACROSS chunk ops, so the summation association differs from the
 /// single `grad_out · dequant(wq)` — bit-equality is not the right assert here
 /// (unlike the forward), but the relative error stays at f32 rounding scale.
-fn chunked_grad_equivalence<AD>(path: &str, value: QuantValue)
-where
-    AD: burn::tensor::backend::AutodiffBackend<InnerBackend = Cpu> + QuantBackend,
-{
-    let device = Default::default();
+fn chunked_grad_equivalence(ad: Device, path: &str, value: QuantValue) {
+    let device = ad.clone().without_autodiff();
     let g = golden(path);
     let [d_out, d_in] = [g.w.1[0], g.w.1[1]];
-    let w = tensor::<Cpu>(&g.w, &device);
-    let x_inner = tensor::<Cpu>(&g.x, &device);
+    let w = tensor(&g.w, &device);
+    let x_inner = tensor(&g.x, &device);
 
     let chunk_bytes = (d_in * 4 * d_out.div_ceil(3)) as u64;
     let chunks = quantize_linear_weight_chunked(w.clone(), value, chunk_bytes);
@@ -477,9 +474,9 @@ where
     let wq_whole = quantize_linear_weight(w, value);
 
     // Path 1: single-op backward over the whole quantized weight.
-    let x1: Tensor<AD, 2> = Tensor::from_inner(x_inner.clone()).require_grad();
-    let wq: Tensor<AD, 2> = Tensor::from_inner(wq_whole);
-    let y1 = AD::quant_matmul_t(x1.clone(), &wq);
+    let x1: Tensor<2> = Tensor::from_data(x_inner.clone().into_data(), &ad).require_grad();
+    let wq: Tensor<2> = wq_whole;
+    let y1 = quant_matmul_t(x1.clone(), &wq);
     let loss1 = (y1.clone() * y1.clone()).sum();
     let gx1 = x1
         .grad(&loss1.backward())
@@ -487,12 +484,12 @@ where
 
     // Path 2: one op per chunk, concatenated — x's gradient accumulates
     // across the chunk ops.
-    let x2: Tensor<AD, 2> = Tensor::from_inner(x_inner).require_grad();
-    let ys: Vec<Tensor<AD, 2>> = chunks
+    let x2: Tensor<2> = Tensor::from_data(x_inner.into_data(), &ad).require_grad();
+    let ys: Vec<Tensor<2>> = chunks
         .into_iter()
         .map(|c| {
-            let wq_i: Tensor<AD, 2> = Tensor::from_inner(c);
-            AD::quant_matmul_t(x2.clone(), &wq_i)
+            let wq_i: Tensor<2> = c;
+            quant_matmul_t(x2.clone(), &wq_i)
         })
         .collect();
     let y2 = Tensor::cat(ys, 1);
@@ -501,6 +498,7 @@ where
         .grad(&loss2.backward())
         .expect("x must receive a gradient");
 
+    println!("PROBE chunk forward max abs diff {:e} peak {:e}", max_abs_diff(y1.clone().inner(), y2.clone().inner()), y1.clone().inner().abs().max().into_scalar::<f32>());
     // Forward: bit-identical (the same per-element dot products).
     assert_eq!(
         y1.inner().into_data(),
@@ -525,15 +523,19 @@ where
 
 #[test]
 fn int8_chunked_backward_matches_unchunked_within_tolerance() {
-    chunked_grad_equivalence::<Autodiff<Cpu>>(INT8_GOLDEN, QuantValue::Q8S);
+    chunked_grad_equivalence(cpu_device().autodiff(), INT8_GOLDEN, QuantValue::Q8S);
 }
 
 #[test]
 fn int8_chunked_backward_survives_balanced_checkpointing() {
-    chunked_grad_equivalence::<Autodiff<Cpu, BalancedCheckpointing>>(INT8_GOLDEN, QuantValue::Q8S);
+    chunked_grad_equivalence(
+        cpu_device().autodiff().gradient_checkpointing(),
+        INT8_GOLDEN,
+        QuantValue::Q8S,
+    );
 }
 
 #[test]
 fn int4_chunked_backward_matches_unchunked_within_tolerance() {
-    chunked_grad_equivalence::<Autodiff<Cpu>>(INT4_GOLDEN, QuantValue::Q4S);
+    chunked_grad_equivalence(cpu_device().autodiff(), INT4_GOLDEN, QuantValue::Q4S);
 }

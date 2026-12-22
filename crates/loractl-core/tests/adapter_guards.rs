@@ -16,7 +16,8 @@ use burn::module::Param;
 use burn::tensor::TensorData;
 use loractl_core::adapter::{load_adapter, save_adapter};
 use loractl_core::config::TaskKind;
-use loractl_core::{Device, LoraMlp, NdArray};
+use loractl_core::cpu_device;
+use loractl_core::{Device, LoraMlp};
 use std::path::{Path, PathBuf};
 
 struct TempDir(PathBuf);
@@ -67,7 +68,7 @@ fn poison_first_element(path: &Path, tensor: &str, poison: f32) {
 
 #[test]
 fn load_adapter_refuses_non_finite_weights() {
-    let device: Device<NdArray> = Default::default();
+    let device = cpu_device();
     let dir = TempDir::new("adapter-load-guard");
 
     // Both trainable tensors, both flavours of non-finite — the guard checks
@@ -77,18 +78,18 @@ fn load_adapter_refuses_non_finite_weights() {
         ("nan", "fc2.lora_a.weight", f32::NAN),
         ("inf", "fc2.lora_b.weight", f32::INFINITY),
     ] {
-        let model = LoraMlp::<NdArray>::new(8, 6, 4, 2, 8.0, 0.0, &device);
+        let model = LoraMlp::new(8, 6, 4, 2, 8.0, 0.0, &device);
         let path = dir.0.join(format!("{label}.safetensors"));
         save_adapter(&model, &path, 7, TaskKind::Classification).expect("the clean save succeeds");
 
         // Non-vacuity: the file loads fine BEFORE the patch, so the `Err` below
         // is the finite guard firing — not the byte patch having broken the
         // container out from under the loader.
-        load_adapter::<NdArray>(&path, &device).expect("the clean adapter loads");
+        load_adapter(&path, &device).expect("the clean adapter loads");
 
         poison_first_element(&path, tensor, poison);
 
-        let err = load_adapter::<NdArray>(&path, &device)
+        let err = load_adapter(&path, &device)
             .expect_err("load_adapter must refuse a non-finite LoRA weight");
         assert!(
             err.to_string().contains("non-finite"),
@@ -99,8 +100,8 @@ fn load_adapter_refuses_non_finite_weights() {
 
 #[test]
 fn save_adapter_refuses_non_finite_weights() {
-    let device: Device<NdArray> = Default::default();
-    let mut model = LoraMlp::<NdArray>::new(8, 6, 4, 2, 8.0, 0.0, &device);
+    let device = cpu_device();
+    let mut model = LoraMlp::new(8, 6, 4, 2, 8.0, 0.0, &device);
 
     // Simulate a diverged run: a NaN in a trainable LoRA factor.
     let [rank, out] = model.fc2.lora_b.weight.dims();

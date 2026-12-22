@@ -21,16 +21,12 @@
 //! missing params, zero unused file tensors, all 154 fixture tensors applied.
 
 mod common;
-
-use burn::backend::NdArray;
 use burn::tensor::{Tensor, TensorData};
 use burn_store::{ApplyResult, KeyRemapper, ModuleSnapshot, SafetensorsStore};
 use common::max_abs_diff;
+use loractl_core::cpu_device;
 use loractl_core::qwen_vae::{QwenVae, QwenVaeConfig};
 use serde::Deserialize;
-
-/// Plain (no-autodiff) CPU backend — a pure forward-parity check.
-type B = NdArray;
 
 const GOLDEN: &str = include_str!("fixtures/qwen_vae_tiny_golden.json");
 const DIFFUSERS: &str = "tests/fixtures/tiny-qwen-vae/diffusion_pytorch_model.safetensors";
@@ -46,9 +42,9 @@ struct Golden {
 
 /// Load the tiny VAE fixture at `path` through `remap`, returning the model and
 /// the load result so callers can assert completeness.
-fn load(path: &str, remap: Vec<(&str, &str)>) -> (QwenVae<B>, ApplyResult) {
-    let device = Default::default();
-    let mut model = QwenVae::<B>::init(QwenVaeConfig::tiny(), &device);
+fn load(path: &str, remap: Vec<(&str, &str)>) -> (QwenVae, ApplyResult) {
+    let device = cpu_device();
+    let mut model = QwenVae::init(QwenVaeConfig::tiny(), &device);
     let remapper = KeyRemapper::from_patterns(remap).expect("valid remap patterns");
     let mut store = SafetensorsStore::from_file(path).remap(remapper);
     let result = model.load_from(&mut store).expect("safetensors load");
@@ -56,17 +52,17 @@ fn load(path: &str, remap: Vec<(&str, &str)>) -> (QwenVae<B>, ApplyResult) {
 }
 
 /// Flatten a burn tensor to a row-major `Vec<f32>`.
-fn flatten<const D: usize>(t: Tensor<B, D>) -> Vec<f32> {
+fn flatten<const D: usize>(t: Tensor<D>) -> Vec<f32> {
     t.into_data().convert::<f32>().into_vec::<f32>().unwrap()
 }
 
 #[test]
 fn native_keyed_vae_matches_diffusers_keyed_vae() {
     let golden: Golden = serde_json::from_str(GOLDEN).expect("parse golden json");
-    let device = Default::default();
+    let device = cpu_device();
 
     // The diffusers-keyed load (the existing, byte-identical path).
-    let (diffusers_vae, diffusers_res) = load(DIFFUSERS, QwenVae::<B>::key_remap().to_vec());
+    let (diffusers_vae, diffusers_res) = load(DIFFUSERS, QwenVae::key_remap().to_vec());
     assert!(
         diffusers_res.errors.is_empty(),
         "diffusers load errors: {:?}",
@@ -75,7 +71,7 @@ fn native_keyed_vae_matches_diffusers_keyed_vae() {
 
     // The native-keyed load (the feature under test) — must be COMPLETE: no
     // errors, no missing params, no unused file tensors, every tensor applied.
-    let (native_vae, native_res) = load(NATIVE, QwenVae::<B>::native_key_remap());
+    let (native_vae, native_res) = load(NATIVE, QwenVae::native_key_remap());
     assert!(
         native_res.errors.is_empty(),
         "native load errors: {:?}",
@@ -102,7 +98,7 @@ fn native_keyed_vae_matches_diffusers_keyed_vae() {
     );
 
     // The shared seeded input image.
-    let input = Tensor::<B, 1>::from_data(
+    let input = Tensor::<1>::from_data(
         TensorData::new(golden.input.clone(), [golden.input.len()]),
         &device,
     )

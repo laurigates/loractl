@@ -26,16 +26,12 @@
 use burn::backend::autodiff::checkpoint::base::Checkpointer;
 use burn::backend::autodiff::grads::Gradients;
 use burn::backend::autodiff::ops::{Backward, Ops, OpsKind, unary};
-use burn::backend::{Autodiff, NdArray};
 use burn::tensor::{Tensor, TensorPrimitive};
-
-type Inner = NdArray;
-type Ad = Autodiff<Inner>;
 
 /// Forward = identity; backward runs a fully disjoint inner autodiff graph
 /// (the natural shape of op-level gradient checkpointing: recompute the
 /// region and backprop it inside the outer backward).
-fn nested_identity(x: Tensor<Ad, 1>) -> Tensor<Ad, 1> {
+fn nested_identity(x: Tensor<1>) -> Tensor<1> {
     #[derive(Debug)]
     struct NestedIdentity;
 
@@ -52,7 +48,7 @@ fn nested_identity(x: Tensor<Ad, 1>) -> Tensor<Ad, 1> {
                 eprintln!("entering nested inner backward…");
                 // A brand-new graph: fresh tensors, no connection to the
                 // outer graph whatsoever.
-                let a = Tensor::<Ad, 1>::ones([4], &Default::default()).require_grad();
+                let a = Tensor::<1>::ones([4], &Default::default()).require_grad();
                 let inner_loss = a.clone().sum();
                 let inner_grads = inner_loss.backward(); // ← never returns
                 let _ = a.grad(&inner_grads);
@@ -88,7 +84,7 @@ fn main() {
         std::process::exit(1);
     });
 
-    let x = Tensor::<Ad, 1>::ones([4], &Default::default()).require_grad();
+    let x = Tensor::<1>::ones([4], &Default::default()).require_grad();
     let y = nested_identity(x.clone());
     let loss = y.sum();
     eprintln!("starting outer backward…");

@@ -35,16 +35,13 @@
 //! a newline and both tokenizers here split on whitespace. For a real BPE it
 //! is near-certain but not guaranteed, which is why the real path is covered
 //! by the id-level comparison in `qwen3vl_real.rs` instead.
-
-use burn::backend::NdArray;
 use burn::tensor::Int;
 use burn::tensor::Tensor;
+use loractl_core::cpu_device;
 use loractl_core::qwen3vl::{
     PROMPT_PREFIX, PROMPT_SUFFIX, Qwen3VlConditioner, Qwen3VlConfig, Qwen3VlEncoder,
 };
 use std::path::{Path, PathBuf};
-
-type B = NdArray;
 
 /// The checked-in stub the whole offline tiny-krea2 path tokenizes with.
 const STUB_TOKENIZER: &str = "tests/fixtures/tiny-krea2/tokenizer/tokenizer.json";
@@ -99,9 +96,9 @@ const TWIN_VOCAB: &str = r#"{"<unk>":0,"<|endoftext|>":1,"a":2,"red":3,"fox":4}"
 
 /// A conditioner over a random-init tiny trunk: only shapes and the mask are
 /// under test, never the hidden values.
-fn conditioner(tokenizer: &Path, max_length: usize) -> anyhow::Result<Qwen3VlConditioner<B>> {
-    let device = Default::default();
-    let encoder = Qwen3VlEncoder::<B>::init(Qwen3VlConfig::tiny(), &device);
+fn conditioner(tokenizer: &Path, max_length: usize) -> anyhow::Result<Qwen3VlConditioner> {
+    let device = cpu_device();
+    let encoder = Qwen3VlEncoder::init(Qwen3VlConfig::tiny(), &device);
     Qwen3VlConditioner::new(encoder, tokenizer, max_length)
 }
 
@@ -114,7 +111,7 @@ fn build_error(tokenizer: &Path, max_length: usize, why: &str) -> String {
     }
 }
 
-fn row(mask: Tensor<B, 2, Int>) -> Vec<i64> {
+fn row(mask: Tensor<2, Int>) -> Vec<i64> {
     mask.into_data().convert::<i64>().into_vec::<i64>().unwrap()
 }
 
@@ -124,7 +121,7 @@ fn row(mask: Tensor<B, 2, Int>) -> Vec<i64> {
 fn emitted_conditioning_is_exactly_max_length() {
     let tmp = TempDir::new("qwen3vl-tmpl");
     let twin = tmp.whitespace_split_tokenizer("twin.json", TWIN_VOCAB);
-    let device = Default::default();
+    let device = cpu_device();
 
     for tokenizer in [Path::new(STUB_TOKENIZER), twin.as_path()] {
         // 8 is the smallest that clears the stub's 7-token suffix (see
@@ -159,7 +156,7 @@ fn emitted_conditioning_is_exactly_max_length() {
 fn prefix_and_suffix_lengths_are_the_tokenizers_own() {
     let tmp = TempDir::new("qwen3vl-twin");
     let twin = tmp.whitespace_split_tokenizer("twin.json", TWIN_VOCAB);
-    let device = Default::default();
+    let device = cpu_device();
     let max_length = 16;
     let c = conditioner(&twin, max_length).expect("build conditioner");
 
@@ -183,7 +180,7 @@ fn prefix_and_suffix_lengths_are_the_tokenizers_own() {
 /// a mystery loss change in the tiny-krea2 end-to-end tests.
 #[test]
 fn checked_in_stub_tokenizer_lengths_are_pinned() {
-    let device = Default::default();
+    let device = cpu_device();
     let max_length = 16; // TinyKrea2's `encoder_max_length`.
     let c = conditioner(Path::new(STUB_TOKENIZER), max_length).expect("build conditioner");
 

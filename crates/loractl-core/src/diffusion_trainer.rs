@@ -79,32 +79,25 @@ use crate::event::{PhaseCounters, PhaseName, TrainEvent};
 use crate::export::{ExportFormat, export_adapters, import_adapters};
 use crate::flow::{interpolate, resolve_shift, sample_timesteps, velocity_target};
 use crate::mmdit::{BaseLinear, Mmdit, MmditConfig, krea2_positions, patchify};
-use crate::quant::{QuantBackend, quant_value, quantize_linear_weight_chunked};
+use crate::quant::{quant_value, quantize_linear_weight_chunked};
 use crate::qwen_vae::{QwenVae, QwenVaeConfig};
 use crate::qwen3vl::{Qwen3VlConditioner, Qwen3VlConfig, Qwen3VlEncoder};
 use crate::train::Trainer;
 use anyhow::{Context, Result, anyhow, bail};
-use burn::backend::{Autodiff, NdArray};
-use burn::module::{AutodiffModule, Module, Param};
-use burn::optim::{AdamWConfig, GradientsParams, Optimizer};
-use burn::tensor::backend::AutodiffBackend;
+use burn::module::{Module, Param};
+use burn::optim::{AdamWConfig, GradientsParams};
+use burn::tensor::Device;
 use burn::tensor::quantization::QuantValue;
-use burn::tensor::{DType, Distribution, Element, ElementConversion, Tensor};
+use burn::tensor::{DType, Distribution, Tensor};
+use burn_store::burn_pack::Tensor as PackTensor;
 use burn_store::{
-    KeyRemapper, ModuleAdapter, ModuleSnapshot, PyTorchToBurnAdapter, SafetensorsStore,
-    TensorSnapshot,
+    FloatCastAdapter, KeyRemapper, ModuleAdapter, ModuleSnapshot, PyTorchToBurnAdapter,
+    SafetensorsStore, bridge,
 };
 use regex::Regex;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
-
-#[cfg(feature = "wgpu")]
-use burn::backend::Wgpu;
-
-#[cfg(feature = "cuda")]
-use burn::backend::{Cuda, cuda::CudaDevice};
 
 /// The per-variant architecture bundle: (MMDiT, encoder, VAE, caption budget).
 ///
@@ -472,52 +465,10 @@ impl Trainer for DiffusionTrainer {
         // kernels corrupted sequential encoder outputs progressively (clean
         // → ~1e32 magnitudes → NaN across identical calls). The cache makes
         // this a one-time cost per dataset.
-        encode_phase::<NdArray>(config, Default::default(), sink)?;
+        encode_phase(config, crate::compute::cpu_device(), sink)?;
 
-        match config.compute.backend {
-            BackendKind::Ndarray => {
-                dispatch_checkpointing::<NdArray>(config, Default::default(), sink)
-            }
-            #[cfg(feature = "wgpu")]
-            BackendKind::Wgpu => match config.compute.precision {
-                Precision::F32 => dispatch_checkpointing::<Wgpu>(config, Default::default(), sink),
-                Precision::F16 => dispatch_checkpointing::<Wgpu<burn::tensor::f16>>(
-                    config,
-                    Default::default(),
-                    sink,
-                ),
-                Precision::Bf16 => unreachable!("validated above"),
-            },
-            // burn deprecates burn-candle in favor of burn-cubecl — but
-            // cubecl's Metal kernels are precisely what produces the NaN
-            // gradients this arm exists to dodge (examples/grad_compare.rs:
-            // candle-metal bf16 matches CPU ground truth where both wgpu
-            // arms NaN). Revisit when a burn release fixes wgpu autodiff on
-            // Apple Silicon.
-            #[cfg(feature = "candle")]
-            #[allow(deprecated)]
-            BackendKind::Candle => {
-                let device = burn::backend::candle::CandleDevice::metal(config.compute.device);
-                match config.compute.precision {
-                    Precision::F32 => {
-                        dispatch_checkpointing::<burn::backend::Candle>(config, device, sink)
-                    }
-                    Precision::Bf16 => dispatch_checkpointing::<
-                        burn::backend::Candle<burn::tensor::bf16>,
-                    >(config, device, sink),
-                    Precision::F16 => unreachable!("validated above"),
-                }
-            }
-            // f32-only by the guard above (burn#5162); like candle, the
-            // device is constructed explicitly from the config's ordinal.
-            // The first fully-clean GPU configuration (grad ratio 1.00 vs
-            // ndarray at every adapter site — PR #94's 4090 validation).
-            #[cfg(feature = "cuda")]
-            BackendKind::Cuda => {
-                dispatch_checkpointing::<Cuda>(config, CudaDevice::new(config.compute.device), sink)
-            }
-            _ => unreachable!("backend validated above"),
-        }
+        let device = crate::compute::resolve_device(&config.compute)?;
+        dispatch_checkpointing(config, device.autodiff(), sink)
     }
 }
 
@@ -530,9 +481,9 @@ impl Trainer for DiffusionTrainer {
 /// cache miss. A fully warm cache therefore never loads the encoders at
 /// all (on the real model that skips a ~16 GB f32 text-encoder load per
 /// warm rerun), pinned by the e2e's encoders-deleted warm-rerun test.
-fn encode_phase<B: burn::tensor::backend::Backend>(
+fn encode_phase(
     config: &TrainConfig,
-    device: B::Device,
+    device: Device,
     sink: &mut dyn FnMut(TrainEvent),
 ) -> Result<()> {
     let base = PathBuf::from(&config.model.base);
@@ -580,8 +531,8 @@ fn encode_phase<B: burn::tensor::backend::Backend>(
 
     let mut seen = 0u64;
     let mut encoded = 0u64;
-    let mut vae: Option<QwenVae<B>> = None;
-    let mut conditioner: Option<Qwen3VlConditioner<B>> = None;
+    let mut vae: Option<QwenVae> = None;
+    let mut conditioner: Option<Qwen3VlConditioner> = None;
     // #200: the tokenizer is needed only by the caption closure, but resolved
     // by whichever closure runs FIRST on a cache miss — before any multi-GB
     // checkpoint is read. A ComfyUI layout ships none, so resolving means a
@@ -599,7 +550,7 @@ fn encode_phase<B: burn::tensor::backend::Backend>(
         }
         Ok(tokenizer.get().expect("just resolved").as_path())
     };
-    let prepared = prepare_dataset::<B>(
+    let prepared = prepare_dataset(
         &config.dataset,
         &fingerprint,
         &device,
@@ -617,18 +568,19 @@ fn encode_phase<B: burn::tensor::backend::Backend>(
                 let path = vae_path(&config.model, &base);
                 emit(PhaseName::Load, describe_checkpoint("VAE", &path), None);
                 let remap: Vec<(&str, &str)> = if vae_is_native_keyed(&path)? {
-                    QwenVae::<B>::native_key_remap()
+                    QwenVae::native_key_remap()
                 } else {
-                    QwenVae::<B>::key_remap().to_vec()
+                    QwenVae::key_remap().to_vec()
                 };
                 vae = Some(
                     load_module(
-                        QwenVae::<B>::init(vae_cfg.clone(), &device),
+                        QwenVae::init(vae_cfg.clone(), &device),
                         &path,
                         &remap,
                         false,
                         None,
                         "VAE",
+                        &device,
                     )?
                     .no_grad(),
                 );
@@ -653,18 +605,20 @@ fn encode_phase<B: burn::tensor::backend::Backend>(
                 );
                 let encoder = if crate::fp8::is_fp8_checkpoint(&enc_path)? {
                     load_fp8_encoder(
-                        Qwen3VlEncoder::<B>::init(enc_cfg.clone(), &device),
+                        Qwen3VlEncoder::init(enc_cfg.clone(), &device),
                         &enc_path,
                         "text encoder",
+                        &device,
                     )?
                 } else {
                     load_module(
-                        Qwen3VlEncoder::<B>::init(enc_cfg.clone(), &device),
+                        Qwen3VlEncoder::init(enc_cfg.clone(), &device),
                         &enc_path,
                         &[],
                         true,
-                        Some(Qwen3VlEncoder::<B>::load_filter()),
+                        Some(Qwen3VlEncoder::load_filter()),
                         "text encoder",
+                        &device,
                     )?
                 }
                 .no_grad();
@@ -815,12 +769,12 @@ fn emit_counted(
 /// recomputed in backward), not burn's `BalancedCheckpointing`: the #132
 /// attribution measured Balanced pinning the whole trunk interior anyway
 /// (67.9 GiB logical demand — ADR-0005 Addendum 2), so both arms now run
-/// plain `Autodiff<B>` and the knob selects the step implementation inside
+/// plain `Autodiff` and the knob selects the step implementation inside
 /// `run_diffusion`. (`BurnTrainer` keeps its Balanced split — synthetic
 /// models fit either way.)
-fn dispatch_checkpointing<B: burn::tensor::backend::Backend + QuantBackend>(
+fn dispatch_checkpointing(
     config: &TrainConfig,
-    device: B::Device,
+    device: Device,
     sink: &mut dyn FnMut(TrainEvent),
 ) -> Result<PathBuf> {
     if config.compute.grad_checkpointing {
@@ -830,64 +784,23 @@ fn dispatch_checkpointing<B: burn::tensor::backend::Backend + QuantBackend>(
                 .into(),
         });
     }
-    run_diffusion::<Autodiff<B>>(config, device, sink)
+    run_diffusion(config, device, sink)
 }
 
-/// A burn-store adapter that casts every float snapshot to `target` before
-/// it is applied.
-///
-/// burn-store's applier deliberately **preserves the file's dtype** on the
-/// created param tensor (`Tensor::from_data(data, (device, snapshot.dtype))`).
-/// On a backend whose working dtype differs — `Wgpu<f16>` loading a stock
-/// Krea-2-Raw checkpoint (174 F32 + 256 BF16 tensors) — that leaves params
-/// in dtypes the backend either doesn't support at all (burn-wgpu asserts
-/// `!supports_dtype(BF16)`) or mis-executes in mixed-dtype kernels: observed
-/// on the real model as `first.forward` saturating to f16-max from O(2.6)
-/// inputs and O(0.6) file weights, NaN'ing the whole forward. burn-store's
-/// own `HalfPrecisionAdapter` can't close this (it passes BF16 through and
-/// only covers a fixed module-type list), so this adapter converts every
-/// float tensor unconditionally.
-#[derive(Clone)]
-pub struct CastFloatsAdapter {
-    /// The dtype every float snapshot is converted to (the loading module's
-    /// working float dtype).
-    pub target: DType,
-}
-
-impl ModuleAdapter for CastFloatsAdapter {
-    fn adapt(&self, snapshot: &TensorSnapshot) -> TensorSnapshot {
-        let is_float = matches!(
-            snapshot.dtype,
-            DType::F64 | DType::F32 | DType::Flex32 | DType::F16 | DType::BF16
-        );
-        if !is_float || snapshot.dtype == self.target {
-            return snapshot.clone();
-        }
-        let original = snapshot.clone_data_fn();
-        let target = self.target;
-        TensorSnapshot::from_closure(
-            Rc::new(move || Ok(original()?.convert_dtype(target))),
-            target,
-            snapshot.shape.clone(),
-            snapshot.path_stack.clone().unwrap_or_default(),
-            snapshot.container_stack.clone().unwrap_or_default(),
-            snapshot.tensor_id.unwrap_or_default(),
-        )
-    }
-
-    fn clone_box(&self) -> Box<dyn ModuleAdapter> {
-        Box::new(self.clone())
-    }
+/// The float dtype every loaded param is cast to: the device's working dtype.
+fn float_cast(device: &Device) -> FloatCastAdapter {
+    FloatCastAdapter::to(device.settings().float_dtype.into())
 }
 
 /// Load a component checkpoint into a freshly-initialized module.
-fn load_module<B: burn::tensor::backend::Backend, M: ModuleSnapshot<B>>(
+fn load_module<M: ModuleSnapshot>(
     mut module: M,
     path: &Path,
     remap: &[(&str, &str)],
     transpose_linears: bool,
     filter: Option<&str>,
     what: &str,
+    device: &Device,
 ) -> Result<M> {
     let remapper = KeyRemapper::from_patterns(remap.to_vec())
         .unwrap_or_else(|e| panic!("invalid {what} remap patterns: {e}"));
@@ -906,9 +819,7 @@ fn load_module<B: burn::tensor::backend::Backend, M: ModuleSnapshot<B>>(
     // Every float tensor is cast to the backend's working float dtype — see
     // [`CastFloatsAdapter`]: a stock checkpoint's F32/BF16 tensors must not
     // survive as-is into an f16 module's params.
-    let cast = CastFloatsAdapter {
-        target: <B::FloatElem as Element>::dtype(),
-    };
+    let cast = float_cast(device);
     store = if transpose_linears {
         store.with_from_adapter(PyTorchToBurnAdapter.chain(cast))
     } else {
@@ -951,11 +862,12 @@ fn load_module<B: burn::tensor::backend::Backend, M: ModuleSnapshot<B>>(
 /// visited, so adopting those modules would land their keys in `unused` and
 /// false-positive this error. Mmdit's norms are custom `ZRmsNorm` with
 /// param `scale`, which loads by name.
-pub fn load_fp8_module<B: burn::tensor::backend::Backend, M: ModuleSnapshot<B>>(
+pub fn load_fp8_module<M: ModuleSnapshot>(
     mut module: M,
     path: &Path,
     remap: &[(&str, &str)],
     what: &str,
+    device: &Device,
 ) -> Result<M> {
     let snapshots = crate::fp8::load_fp8_snapshots(path)
         .with_context(|| format!("loading {what} (scaled fp8) from {}", path.display()))?;
@@ -963,9 +875,7 @@ pub fn load_fp8_module<B: burn::tensor::backend::Backend, M: ModuleSnapshot<B>>(
         .unwrap_or_else(|e| panic!("invalid {what} remap patterns: {e}"));
     let (snapshots, _) = remapper.remap(snapshots);
     // Same adapter chain as [`load_module`]'s transpose_linears=true arm.
-    let cast = CastFloatsAdapter {
-        target: <B::FloatElem as Element>::dtype(),
-    };
+    let cast = float_cast(device);
     let adapter: Box<dyn ModuleAdapter> = Box::new(PyTorchToBurnAdapter.chain(cast));
     // `skip_enum_variants = true`: `Mmdit`'s `BaseLinear` enum sites must not
     // inject a variant name into key paths — see [`load_module`].
@@ -1034,11 +944,12 @@ const COMFY_ENCODER_REMAP: [(&str, &str); 1] = [(r"^model\.", "language_model.")
 /// backend float dtype) is [`load_module`]'s `transpose_linears = true` path
 /// verbatim, so an fp8 repack and a stock bf16 checkpoint land byte-equivalent
 /// params.
-pub fn load_fp8_encoder<B: burn::tensor::backend::Backend>(
-    mut encoder: Qwen3VlEncoder<B>,
+pub fn load_fp8_encoder(
+    mut encoder: Qwen3VlEncoder,
     path: &Path,
     what: &str,
-) -> Result<Qwen3VlEncoder<B>> {
+    device: &Device,
+) -> Result<Qwen3VlEncoder> {
     let snapshots = crate::fp8::load_fp8_snapshots(path)
         .with_context(|| format!("loading {what} (scaled fp8) from {}", path.display()))?;
     let remapper = KeyRemapper::from_patterns(COMFY_ENCODER_REMAP.to_vec())
@@ -1048,17 +959,15 @@ pub fn load_fp8_encoder<B: burn::tensor::backend::Backend>(
     // key so the vision tower never reaches `unused`. The dead post-select
     // layers + final `norm` survive as `language_model.*` and are tolerated
     // below (as in load_module's filtered arm).
-    let filter = Regex::new(Qwen3VlEncoder::<B>::load_filter())
+    let filter = Regex::new(Qwen3VlEncoder::load_filter())
         .expect("the encoder load filter is a valid regex");
-    let snapshots: Vec<TensorSnapshot> = snapshots
+    let snapshots: Vec<PackTensor> = snapshots
         .into_iter()
-        .filter(|s| filter.is_match(&s.full_path()))
+        .filter(|s| filter.is_match(&s.name))
         .collect();
     // Same adapter chain as load_module's transpose_linears=true / the fp8
     // denoiser path: the encoder's projections are genuine PyTorch nn.Linear.
-    let cast = CastFloatsAdapter {
-        target: <B::FloatElem as Element>::dtype(),
-    };
+    let cast = float_cast(device);
     let adapter: Box<dyn ModuleAdapter> = Box::new(PyTorchToBurnAdapter.chain(cast));
     // `skip_enum_variants = true` is inert (the encoder tree has no enum sites)
     // but matches every other load path in this module.
@@ -1142,16 +1051,16 @@ pub fn load_fp8_encoder<B: burn::tensor::backend::Backend>(
 // signature is a two-caller internal seam (trainer + on-box probe), and a
 // one-off params struct would only move the same eight names one level down.
 #[allow(clippy::too_many_arguments)]
-pub fn load_quant_module<B: burn::tensor::backend::Backend>(
-    mut module: Mmdit<B>,
+pub fn load_quant_module(
+    mut module: Mmdit,
     path: &Path,
     remap: &[(&str, &str)],
     what: &str,
     value: QuantValue,
     chunk_bytes: u64,
-    device: &B::Device,
+    device: &Device,
     sink: &mut dyn FnMut(TrainEvent),
-) -> Result<Mmdit<B>> {
+) -> Result<Mmdit> {
     // 1. Lazy per-tensor snapshots (fp8 auto-detected from the header), remapped
     //    to module paths. Each materializes its tensor only when forced.
     let snapshots = if crate::fp8::is_fp8_checkpoint(path)? {
@@ -1164,8 +1073,8 @@ pub fn load_quant_module<B: burn::tensor::backend::Backend>(
     let remapper = KeyRemapper::from_patterns(remap.to_vec())
         .unwrap_or_else(|e| panic!("invalid {what} remap patterns: {e}"));
     let (snapshots, _) = remapper.remap(snapshots);
-    let mut by_key: HashMap<String, TensorSnapshot> =
-        snapshots.into_iter().map(|s| (s.full_path(), s)).collect();
+    let mut by_key: HashMap<String, PackTensor> =
+        snapshots.into_iter().map(|s| (s.name.clone(), s)).collect();
 
     // 2. Quant pass, ONE tensor at a time: overwrite each Quant site's
     //    quantized weight from the checkpoint. A site left Plain by
@@ -1203,11 +1112,10 @@ pub fn load_quant_module<B: burn::tensor::backend::Backend>(
                 })?;
                 // Force ONE transient f32 [d_out, d_in]; quantize (as row
                 // chunks under the #128 threshold); drop it.
-                let data = snapshot
-                    .to_data()
+                let data = bridge::into_data(snapshot)
                     .map_err(|e| anyhow!("forcing {weight_key} from {}: {e:?}", path.display()))?
                     .convert_dtype(DType::F32);
-                let w = Tensor::<B, 2>::from_data(data, device);
+                let w = Tensor::<2>::from_data(data, device);
                 let chunks = quantize_linear_weight_chunked(w, value, chunk_bytes);
                 if chunks.len() > 1 {
                     chunked_sites += 1;
@@ -1265,11 +1173,9 @@ pub fn load_quant_module<B: burn::tensor::backend::Backend>(
     //    biases, and any Plain base weight. Same adapter chain as load_module's
     //    transpose_linears=true / load_fp8_module path; `skip_enum_variants` so
     //    the BaseLinear enum sites don't inject `Plain`/`Quant` into key paths.
-    let cast = CastFloatsAdapter {
-        target: <B::FloatElem as Element>::dtype(),
-    };
+    let cast = float_cast(device);
     let adapter: Box<dyn ModuleAdapter> = Box::new(PyTorchToBurnAdapter.chain(cast));
-    let rest: Vec<TensorSnapshot> = by_key.into_values().collect();
+    let rest: Vec<PackTensor> = by_key.into_values().collect();
     let result = module.apply(rest, None, Some(adapter), true);
 
     if !result.errors.is_empty() {
@@ -1368,15 +1274,12 @@ fn check_step_loss(loss_value: f32, step: u64) -> Result<()> {
 /// [`BaseLinear`](crate::mmdit::BaseLinear) sites; every backend
 /// [`dispatch_checkpointing`] instantiates satisfies it via the blanket
 /// `Autodiff<B, C>: QuantBackend` impl.
-fn run_diffusion<AB: AutodiffBackend + QuantBackend>(
+fn run_diffusion(
     config: &TrainConfig,
-    device: AB::Device,
+    device: Device,
     sink: &mut dyn FnMut(TrainEvent),
-) -> Result<PathBuf>
-where
-    AB::InnerBackend: QuantBackend,
-{
-    AB::seed(&device, config.seed);
+) -> Result<PathBuf> {
+    device.seed(config.seed);
 
     let total = config.steps.max(1);
     let base = PathBuf::from(&config.model.base);
@@ -1448,6 +1351,9 @@ where
         PhaseName::Load,
         describe_checkpoint("MMDiT", &denoiser),
     );
+    // The frozen base stays off the autodiff device: its params join the graph
+    // as constants.
+    let base_device = device.clone().without_autodiff();
     let mut mmdit = if let Some(value) = quant_value(config.compute.quant) {
         // Quantized frozen base (int8/int4, #96). Build + load + quantize on the
         // NON-autodiff INNER backend, at the TARGET device directly — NOT
@@ -1468,22 +1374,22 @@ where
             PhaseName::Quantize,
             format!("building the int{} frozen-base skeleton", value.size_bits()),
         );
-        let inner = Mmdit::<AB::InnerBackend>::init(mmdit_cfg, &device).into_quantized_chunked(
+        let inner = Mmdit::init(mmdit_cfg, &base_device).into_quantized_chunked(
             value,
             chunk_bytes,
-            &device,
+            &base_device,
         );
         let inner = load_quant_module(
             inner,
             &denoiser,
-            &Mmdit::<AB::InnerBackend>::key_remap(),
+            &Mmdit::key_remap(),
             "MMDiT",
             value,
             chunk_bytes,
-            &device,
+            &base_device,
             sink,
         )?;
-        <Mmdit<AB> as AutodiffModule<AB>>::from_inner(inner).no_grad()
+        inner.no_grad()
     } else {
         // Non-quant path (unchanged): load on the backend's DEFAULT device, then
         // move to the target device. For ndarray/wgpu the default IS the target
@@ -1493,23 +1399,23 @@ where
         // observed as "Failed to create metal resource: Buffer"). `to_device`
         // then migrates tensor by tensor inside unified memory, so peak stays
         // ~one model.
-        let init = Mmdit::<AB>::init(mmdit_cfg, &AB::Device::default());
+        let init = Mmdit::init(mmdit_cfg, &base_device);
         // Scaled-fp8 repacks are auto-detected from the file header, never from
         // the variant or the filename — a bf16 official checkpoint and a local
         // fp8 repack both route to the right loader under any name.
         if crate::fp8::is_fp8_checkpoint(&denoiser)? {
-            load_fp8_module(init, &denoiser, &Mmdit::<AB>::key_remap(), "MMDiT")?
+            load_fp8_module(init, &denoiser, &Mmdit::key_remap(), "MMDiT", &base_device)?
         } else {
             load_module(
                 init,
                 &denoiser,
-                &Mmdit::<AB>::key_remap(),
+                &Mmdit::key_remap(),
                 true,
                 None,
                 "MMDiT",
+                &base_device,
             )?
         }
-        .to_device(&device)
         .no_grad()
     };
 
@@ -1527,7 +1433,7 @@ where
     }
 
     let sites = mmdit.injectable_sites();
-    let mut set = build_adapters::<AB>(&sites, &config.lora, &device);
+    let mut set = build_adapters(&sites, &config.lora, &device);
     emit_phase(
         sink,
         PhaseName::Inject,
@@ -1634,7 +1540,7 @@ where
 
     let mut optim = AdamWConfig::new()
         .with_weight_decay(config.optim.weight_decay as f32)
-        .init::<AB, LoraAdapters<AB>>();
+        .init();
     let mut loss_scale = INITIAL_LOSS_SCALE;
     let mut clean_streak = 0u32;
     let checkpoint_every = config.output.checkpoint_every.max(1);
@@ -1688,8 +1594,8 @@ where
             // The substitution is chosen per row from the GLOBAL step, so a
             // resumed run (which starts its counter at `start_step`) draws
             // exactly the pattern the uninterrupted run would have.
-            Some(dropout) => prepared.load_batch_with::<AB>(plan, step, dropout, &device),
-            None => prepared.load_batch::<AB>(plan, &device),
+            Some(dropout) => prepared.load_batch_with(plan, step, dropout, &device),
+            None => prepared.load_batch(plan, &device),
         }
         .with_context(|| format!("loading the batch for step {step}"))?;
         let [b, z, h, w] = batch.latents.dims();
@@ -1699,8 +1605,8 @@ where
         // The M8 objective over the cached latents. Under `flow.shift_mode:
         // resolution` the sampler's shift follows this batch's bucket —
         // `exp(μ(gh·gw))`, ai-toolkit's Krea 2 dynamic shifting (#84).
-        let t = sample_timesteps::<AB>(b, resolve_shift(config.flow, gh * gw), &device);
-        let eps = Tensor::<AB, 4>::random([b, z, h, w], Distribution::Normal(0.0, 1.0), &device);
+        let t = sample_timesteps(b, resolve_shift(config.flow, gh * gw), &device);
+        let eps = Tensor::<4>::random([b, z, h, w], Distribution::Normal(0.0, 1.0), &device);
         let x0 = batch.latents.clone();
         let xt = interpolate(
             x0.clone().reshape([b, flat]),
@@ -1716,7 +1622,7 @@ where
         // Token layout: text first, image tokens on the patch grid.
         let img_tokens = patchify(xt, patch);
         let txt_len = batch.conditioning.dims()[1];
-        let pos = krea2_positions::<AB>(txt_len, gh, gw, b, &device);
+        let pos = krea2_positions(txt_len, gh, gw, b, &device);
         let mask = Tensor::cat(
             vec![
                 batch.mask.clone().float(),
@@ -1734,7 +1640,7 @@ where
             // carries every adapter grad by ParamId, exactly what
             // from_grads produces.
             crate::probe::phase("FORWARD_START", step);
-            let (loss_value, grads) = crate::block_ckpt::checkpointed_step::<AB>(
+            let (loss_value, grads) = crate::block_ckpt::checkpointed_step(
                 mmdit_inner,
                 &set,
                 img_tokens.inner(),
@@ -1766,7 +1672,7 @@ where
 
             let diff = pred - target;
             let loss = diff.clone().mul(diff).mean();
-            let loss_value: f32 = loss.clone().into_scalar().elem();
+            let loss_value: f32 = loss.clone().into_scalar();
             // The into_scalar above synced the device, so the forward is truly
             // complete here — a meaningful ledger boundary.
             crate::probe::phase("FORWARD_END", step);
@@ -1802,10 +1708,10 @@ where
         let grads_finite = if std::env::var_os("LORACTL_SKIP_GRAD_CHECK").is_some() {
             true
         } else {
-            let mut acc: Option<Tensor<AB::InnerBackend, 1>> = None;
+            let mut acc: Option<Tensor<1>> = None;
             for delta in &set.deltas {
                 for id in [delta.lora_a.weight.id, delta.lora_b.weight.id] {
-                    if let Some(g) = grads.get::<AB::InnerBackend, 2>(id) {
+                    if let Some(g) = grads.get::<2>(id) {
                         let s = g.abs().sum();
                         acc = Some(match acc {
                             Some(a) => a + s,
@@ -1814,7 +1720,7 @@ where
                     }
                 }
             }
-            acc.map(|a| a.into_scalar().elem::<f32>().is_finite())
+            acc.map(|a| a.into_scalar::<f32>().is_finite())
                 .unwrap_or(true)
         };
 
@@ -2077,7 +1983,6 @@ mod tests {
     fn a_conditioning_cache_of_the_wrong_length_is_refused_by_the_encode_phase() {
         use crate::config::DatasetConfig;
         use crate::export::OwnedF32Tensor;
-        use burn::backend::NdArray;
 
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -2107,7 +2012,7 @@ mod tests {
             },
             ..Default::default()
         };
-        encode_phase::<NdArray>(&config, Default::default(), &mut |_| {})
+        encode_phase(&config, Default::default(), &mut |_| {})
             .expect("the tiny fixture encodes offline");
 
         // The pre-#163 shape: the template's two leading positions still in
@@ -2132,7 +2037,7 @@ mod tests {
         )
         .unwrap();
 
-        let err = encode_phase::<NdArray>(&config, Default::default(), &mut |_| {})
+        let err = encode_phase(&config, Default::default(), &mut |_| {})
             .expect_err("a 18-position stack cannot serve a 16-position run");
         let msg = format!("{err:#}");
         assert!(msg.contains("18 positions"), "{msg}");
@@ -2159,7 +2064,6 @@ mod tests {
     #[test]
     fn the_fit_advisory_reaches_the_sink_before_the_encode_phase() {
         use crate::config::{ComputeConfig, DatasetConfig, Quant};
-        use burn::backend::NdArray;
 
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -2203,7 +2107,7 @@ mod tests {
         };
 
         let mut events: Vec<TrainEvent> = Vec::new();
-        let err = encode_phase::<NdArray>(&config, Default::default(), &mut |e| events.push(e))
+        let err = encode_phase(&config, Default::default(), &mut |e| events.push(e))
             .expect_err("there is no model to encode with");
         // Named so a future refactor that makes this Ok(()) — and quietly stops
         // exercising the ordering below — fails here instead.

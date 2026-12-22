@@ -110,8 +110,7 @@
 //! [tracel-ai/burn#5332]: https://github.com/tracel-ai/burn/issues/5332
 
 use anyhow::{Result, bail};
-use burn::backend::NdArray;
-use burn::tensor::backend::Backend;
+use burn::tensor::Device;
 use burn::tensor::{Tensor, TensorData};
 use loractl_bench::{ModelLine, plausible};
 use loractl_core::bench::BurnOpBench;
@@ -159,18 +158,18 @@ impl Arm {
 /// The timed closure submits the matmul and nothing else — no readback, which
 /// would fence inside the timed region. The output is materialized once,
 /// afterwards, outside the measurement.
-fn run_arm<B: Backend>(label: &str, seq: usize, hidden: usize, bench: BurnOpBench) -> Result<Arm> {
-    let device = B::Device::default();
-    let a = Tensor::<B, 3>::from_data(
+fn run_arm(label: &str, seq: usize, hidden: usize, bench: BurnOpBench) -> Result<Arm> {
+    let device = Device::default();
+    let a = Tensor::<3>::from_data(
         TensorData::new(det_vals(seq * hidden, 0x5eed_1234), [1, seq, hidden]),
         &device,
     );
-    let b = Tensor::<B, 3>::from_data(
+    let b = Tensor::<3>::from_data(
         TensorData::new(det_vals(hidden * hidden, 0x0b16_b00b), [1, hidden, hidden]),
         &device,
     );
 
-    let result = bench.run::<B>(label, &device, || {
+    let result = bench.run(label, &device, || {
         let out = a.clone().matmul(b.clone());
         std::hint::black_box(&out);
     })?;

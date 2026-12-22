@@ -17,15 +17,11 @@
 //! a widened tolerance masking a real error.
 
 mod common;
-
-use burn::backend::NdArray;
 use burn::tensor::{Tensor, TensorData};
 use common::{assert_stage, cosine};
+use loractl_core::cpu_device;
 use loractl_core::qwen_vae::{QwenVae, QwenVaeConfig};
 use serde::Deserialize;
-
-/// Plain (no-autodiff) CPU backend — this is a pure forward-parity check.
-type B = NdArray;
 
 const GOLDEN: &str = include_str!("fixtures/qwen_vae_tiny_golden.json");
 const SAFETENSORS: &str = "tests/fixtures/tiny-qwen-vae/diffusion_pytorch_model.safetensors";
@@ -52,17 +48,17 @@ struct Golden {
 /// Load the tiny VAE fixture into a burn [`QwenVae`], asserting the state-dict
 /// mapping is clean: no load errors, no missing parameters, and every fixture
 /// tensor applied.
-fn load_tiny(expected_tensors: usize) -> QwenVae<B> {
+fn load_tiny(expected_tensors: usize) -> QwenVae {
     use burn_store::{KeyRemapper, ModuleSnapshot, SafetensorsStore};
 
-    let device = Default::default();
-    let mut model = QwenVae::<B>::init(QwenVaeConfig::tiny(), &device);
+    let device = cpu_device();
+    let mut model = QwenVae::init(QwenVaeConfig::tiny(), &device);
 
     // The ONLY remapping the VAE needs: flattening the reference's
     // `nn.Sequential` index on the resample convs (`resample.1` → `resample`).
     // Everything else — convs in PyTorch [out, in, k…] layout, RMS-norm
     // `gamma`s — loads by name with NO transpose.
-    let remapper = KeyRemapper::from_patterns(QwenVae::<B>::key_remap().to_vec())
+    let remapper = KeyRemapper::from_patterns(QwenVae::key_remap().to_vec())
         .expect("valid resample remap patterns");
     let mut store = SafetensorsStore::from_file(SAFETENSORS).remap(remapper);
 
@@ -87,7 +83,7 @@ fn load_tiny(expected_tensors: usize) -> QwenVae<B> {
 
 /// Flatten a burn tensor to a row-major `Vec<f32>`. The goldens' 5-D video
 /// shapes (`T = 1`) flatten identically to the port's squeezed 4-D shapes.
-fn flatten<const D: usize>(t: Tensor<B, D>) -> Vec<f32> {
+fn flatten<const D: usize>(t: Tensor<D>) -> Vec<f32> {
     t.into_data().convert::<f32>().into_vec::<f32>().unwrap()
 }
 
@@ -110,10 +106,10 @@ fn tiny_qwen_vae_encode_decode_matches_diffusers_golden() {
     assert_eq!(golden.latents_mean, config.latents_mean);
     assert_eq!(golden.latents_std, config.latents_std);
 
-    let device = Default::default();
+    let device = cpu_device();
     let model = load_tiny(golden.safetensors_keys.len());
 
-    let input = Tensor::<B, 1>::from_data(
+    let input = Tensor::<1>::from_data(
         TensorData::new(golden.input.clone(), [golden.input.len()]),
         &device,
     )
@@ -149,7 +145,7 @@ fn tiny_qwen_vae_encode_decode_matches_diffusers_golden() {
     assert_stage("latent_norm", &latent, &golden.latent_norm, tol);
 
     // ---- Decode, stage by stage, from the GOLDEN normalized latent. ----
-    let golden_latent = Tensor::<B, 1>::from_data(
+    let golden_latent = Tensor::<1>::from_data(
         TensorData::new(golden.latent_norm.clone(), [golden.latent_norm.len()]),
         &device,
     )

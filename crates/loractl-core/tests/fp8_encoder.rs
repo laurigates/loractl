@@ -13,9 +13,9 @@
 //! remap/filter/route composition, not the dequant numerics (already pinned
 //! in `fp8.rs`), so exact values are irrelevant; the forward-finite backstop
 //! is what proves the loaded module is usable.
-
-use burn::backend::NdArray;
-use burn_store::{KeyRemapper, TensorSnapshot};
+use burn_store::KeyRemapper;
+use burn_store::burn_pack::Tensor as PackTensor;
+use loractl_core::cpu_device;
 use loractl_core::diffusion_trainer::load_fp8_encoder;
 use loractl_core::fp8::{e4m3fn_lut, is_fp8_checkpoint, load_fp8_snapshots};
 use loractl_core::qwen3vl::{Qwen3VlConfig, Qwen3VlEncoder};
@@ -23,8 +23,6 @@ use regex::Regex;
 use safetensors::tensor::{Dtype, View};
 use std::borrow::Cow;
 use std::path::PathBuf;
-
-type B = NdArray;
 
 // --- minimal in-test safetensors synthesis (mirrors tests/fp8.rs) ----------
 
@@ -226,11 +224,12 @@ fn comfyui_fp8_encoder_loads_filters_and_forwards() {
         "the synthesized encoder must be detected as fp8"
     );
 
-    let device = Default::default();
+    let device = cpu_device();
     let encoder = load_fp8_encoder(
-        Qwen3VlEncoder::<B>::init(config.clone(), &device),
+        Qwen3VlEncoder::init(config.clone(), &device),
         &path,
         "text encoder",
+        &device,
     )
     .expect("the ComfyUI fp8 encoder loads (visual.* filtered, dead norm tolerated)");
 
@@ -252,8 +251,8 @@ fn comfyui_fp8_encoder_loads_filters_and_forwards() {
     // A forward on the loaded encoder is finite and non-degenerate — the proof
     // the fp8-dequanted, transposed linears actually landed in the module.
     let s = 4usize;
-    let ids = Tensor::<B, 2, Int>::from_data(TensorData::new(vec![1i64, 2, 3, 4], [1, s]), &device);
-    let mask = Tensor::<B, 2, Int>::from_data(TensorData::new(vec![1i64; s], [1, s]), &device);
+    let ids = Tensor::<2, Int>::from_data(TensorData::new(vec![1i64, 2, 3, 4], [1, s]), &device);
+    let mask = Tensor::<2, Int>::from_data(TensorData::new(vec![1i64; s], [1, s]), &device);
     let cond = encoder.forward_conditioning(ids, mask, 0);
     assert_eq!(cond.dims(), [1, s, 1, config.hidden_size]);
     let values: Vec<f32> = cond.into_data().convert::<f32>().into_vec().unwrap();
@@ -281,7 +280,7 @@ fn comfyui_fp8_encoder_remap_and_filter_select_language_model() {
     // `load_fp8_snapshots` already drops the `.comfy_quant`/`.input_scale`
     // markers and consumes the `weight_scale` sidecars (pinned in fp8.rs).
     let snaps = load_fp8_snapshots(&path).expect("the fp8 encoder file classifies cleanly");
-    let raw_keys: Vec<String> = snaps.iter().map(|s| s.full_path()).collect();
+    let raw_keys: Vec<String> = snaps.iter().map(|s| s.name.clone()).collect();
     assert!(
         raw_keys.iter().all(|k| !k.ends_with(".comfy_quant")),
         "comfy_quant markers are dropped by load_fp8_snapshots: {raw_keys:?}"
@@ -299,10 +298,10 @@ fn comfyui_fp8_encoder_remap_and_filter_select_language_model() {
     let remapper =
         KeyRemapper::from_patterns(vec![(r"^model\.", "language_model.")]).expect("valid remap");
     let (remapped, _) = remapper.remap(snaps);
-    let filter = Regex::new(Qwen3VlEncoder::<B>::load_filter()).expect("valid filter regex");
+    let filter = Regex::new(Qwen3VlEncoder::load_filter()).expect("valid filter regex");
     let kept: Vec<String> = remapped
         .into_iter()
-        .map(|s: TensorSnapshot| s.full_path())
+        .map(|s: PackTensor| s.name)
         .filter(|k| filter.is_match(k))
         .collect();
 

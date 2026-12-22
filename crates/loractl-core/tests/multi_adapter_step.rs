@@ -18,14 +18,13 @@
 //! Offline and always-run; reuses the checked-in parity fixture. Serialized on
 //! `RNG_LOCK` because each `LoraDelta`'s `A` draws from the process-global
 //! ndarray RNG.
-
-use burn::backend::{Autodiff, NdArray};
 use burn::module::Module;
 use burn::nn::loss::CrossEntropyLossConfig;
-use burn::optim::{AdamConfig, GradientsParams, Optimizer};
+use burn::optim::{AdamConfig, GradientsParams};
 use burn::tensor::{Int, Tensor, TensorData};
 use loractl_core::adapters::{LoraAdapters, build_adapters};
 use loractl_core::config::{LoraConfig, TargetSpec};
+use loractl_core::cpu_device;
 use loractl_core::gpt2::{Gpt2, Gpt2Config};
 use std::sync::Mutex;
 
@@ -33,19 +32,17 @@ use std::sync::Mutex;
 /// tests that draw from it serialize against each other.
 static RNG_LOCK: Mutex<()> = Mutex::new(());
 
-type AB = Autodiff<NdArray>;
-
 const SAFETENSORS: &str = "tests/fixtures/tiny-gpt2/model.safetensors";
 const INPUT_IDS: [i64; 8] = [5, 12, 7, 3, 42, 1, 0, 9];
 
 /// Load the tiny GPT-2 and freeze it — the base rides unmodified while only the
 /// injected deltas train (the standard LoRA setup).
-fn load_frozen_tiny() -> Gpt2<AB> {
+fn load_frozen_tiny() -> Gpt2 {
     use burn_store::{KeyRemapper, ModuleSnapshot, SafetensorsStore};
 
-    let device = Default::default();
-    let mut model = Gpt2::<AB>::init(Gpt2Config::tiny(), &device);
-    let remapper = KeyRemapper::from_patterns(Gpt2::<AB>::layernorm_key_remap().to_vec())
+    let device = cpu_device().autodiff();
+    let mut model = Gpt2::init(Gpt2Config::tiny(), &device);
+    let remapper = KeyRemapper::from_patterns(Gpt2::layernorm_key_remap().to_vec())
         .expect("valid remap patterns");
     let mut store = SafetensorsStore::from_file(SAFETENSORS)
         .allow_partial(true)
@@ -72,12 +69,12 @@ fn all_sites_config() -> LoraConfig {
 #[test]
 fn multi_site_step_routes_grads_to_every_delta_only() {
     let _guard = RNG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let device = Default::default();
+    let device = cpu_device().autodiff();
     let model = load_frozen_tiny();
 
     // Build adapters at every injectable site (4 per block × n_layer blocks).
     let sites = model.injectable_sites();
-    let mut set: LoraAdapters<AB> = build_adapters(&sites, &all_sites_config(), &device);
+    let mut set: LoraAdapters = build_adapters(&sites, &all_sites_config(), &device);
     let n = set.deltas.len();
     assert_eq!(
         n,
@@ -91,11 +88,11 @@ fn multi_site_step_routes_grads_to_every_delta_only() {
 
     let seq = INPUT_IDS.len();
     let vocab = model.config.vocab_size;
-    let ids = Tensor::<AB, 1, Int>::from_data(TensorData::new(INPUT_IDS.to_vec(), [seq]), &device)
+    let ids = Tensor::<1, Int>::from_data(TensorData::new(INPUT_IDS.to_vec(), [seq]), &device)
         .reshape([1, seq]);
 
     // One real step: cross-entropy against an arbitrary fixed target sequence.
-    let targets = Tensor::<AB, 1, Int>::from_data(
+    let targets = Tensor::<1, Int>::from_data(
         TensorData::new(vec![1i64, 2, 3, 4, 5, 6, 7, 8], [seq]),
         &device,
     );
@@ -103,7 +100,7 @@ fn multi_site_step_routes_grads_to_every_delta_only() {
     let logits2d = model.forward_with_adapters(ids, &set).reshape([seq, vocab]);
     let loss = loss_fn.forward(logits2d, targets);
     assert!(
-        loss.clone().into_scalar().is_finite(),
+        loss.clone().into_scalar::<f32>().is_finite(),
         "loss must be finite"
     );
 
@@ -148,7 +145,7 @@ fn multi_site_step_routes_grads_to_every_delta_only() {
     );
 
     // One Adam step; every delta's B moves off its zero init.
-    let mut optim = AdamConfig::new().init::<AB, LoraAdapters<AB>>();
+    let mut optim = AdamConfig::new().init();
     set = optim.step(1e-3, set, grad_params);
     for (i, delta) in set.deltas.iter().enumerate() {
         let b_sum: f32 = delta.lora_b.weight.val().abs().sum().into_scalar();

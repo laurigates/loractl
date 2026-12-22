@@ -57,36 +57,12 @@
 //! - Deleted with the burn 0.22 migration (#79), which makes QLoRA
 //!   first-class.
 
-use burn::backend::Autodiff;
-use burn::module::{AutodiffModule, Module, Param};
+use burn::module::Module;
 use burn::optim::GradientsParams;
-use burn::tensor::backend::AutodiffBackend;
-use burn::tensor::{ElementConversion, Tensor};
+use burn::tensor::Tensor;
 
 use crate::adapters::LoraAdapters;
 use crate::mmdit::{Mmdit, RopeTables};
-use crate::quant::QuantBackend;
-
-/// Re-mark every adapter param as a tracked leaf, **preserving its
-/// `ParamId`** (the key `GradientsParams` and the optimizer route by).
-///
-/// Necessary because burn 0.21's `Param::clone` on an *initialized* param
-/// rebuilds via `Param::initialized(id, val())`, which recomputes the
-/// `require_grad` flag from the tensor — unconditionally `false` on a plain
-/// backend — instead of copying the field. The per-block filtering below
-/// clones inner-backend params, so the flag `valid()` carefully preserved is
-/// silently gone by the time `from_inner` re-lifts them; without this, every
-/// replayed block computes ZERO adapter gradients (caught by the
-/// completeness assertions in `tests/block_ckpt.rs`).
-fn track_adapters<G: AutodiffBackend>(mut set: LoraAdapters<G>) -> LoraAdapters<G> {
-    for delta in &mut set.deltas {
-        for weight in [&mut delta.lora_a.weight, &mut delta.lora_b.weight] {
-            let tracked = weight.val().require_grad();
-            *weight = Param::initialized(weight.id, tracked);
-        }
-    }
-    set
-}
 
 /// One block-checkpointed training step: forward capture + head loss +
 /// reverse per-block sweep. Returns the (unscaled) loss value and the
@@ -100,23 +76,17 @@ fn track_adapters<G: AutodiffBackend>(mut set: LoraAdapters<G>) -> LoraAdapters<
 /// exactly like the monolithic path's `loss * loss_scale` (AdamW is
 /// scale-invariant; the scale exists to keep f16 gradients representable).
 #[allow(clippy::too_many_arguments)]
-pub fn checkpointed_step<AB>(
-    mmdit_inner: &Mmdit<AB::InnerBackend>,
-    set: &LoraAdapters<AB>,
-    img: Tensor<AB::InnerBackend, 3>,
-    context: Tensor<AB::InnerBackend, 4>,
-    t: Tensor<AB::InnerBackend, 1>,
-    pos: Tensor<AB::InnerBackend, 3>,
-    mask: Tensor<AB::InnerBackend, 2>,
-    target: Tensor<AB::InnerBackend, 3>,
+pub fn checkpointed_step(
+    mmdit_inner: &Mmdit,
+    set: &LoraAdapters,
+    img: Tensor<3>,
+    context: Tensor<4>,
+    t: Tensor<1>,
+    pos: Tensor<3>,
+    mask: Tensor<2>,
+    target: Tensor<3>,
     loss_scale: f32,
-) -> (f32, GradientsParams)
-where
-    AB: AutodiffBackend + QuantBackend,
-    AB::InnerBackend: QuantBackend,
-{
-    type G<IB> = Autodiff<IB>;
-
+) -> (f32, GradientsParams) {
     // Phase 1 — capture: pre-trunk + trunk on the plain backend, adapter
     // values included (their contribution is part of the forward), storing
     // each block's input. No graph, no pinning.
@@ -126,7 +96,7 @@ where
     // Per-block adapter subsets, filtered by dot-terminated prefix so
     // `blocks.1.` cannot match `blocks.10.attn.wq`. Parallel vecs keep the
     // site paths adapter-lookup-compatible inside the replayed block.
-    let per_block: Vec<LoraAdapters<AB::InnerBackend>> = (0..mmdit_inner.blocks.len())
+    let per_block: Vec<LoraAdapters> = (0..mmdit_inner.blocks.len())
         .map(|i| {
             let prefix = format!("blocks.{i}.");
             let (deltas, targets) = set_inner
@@ -143,15 +113,15 @@ where
     // Phase 2a — head graph: trunk output re-tracked, head lifted frozen,
     // the trainer's exact loss replicated, loss scale folded into the seed.
     let (loss_value, mut grad_x) = {
-        let x2: Tensor<G<AB::InnerBackend>, 3> = Tensor::from_inner(cap.x_final).require_grad();
-        let last2 = crate::mmdit::LastLayer::from_inner(mmdit_inner.last.clone()).no_grad();
+        let x2: Tensor<3> = Tensor::from_inner(cap.x_final).require_grad();
+        let last2 = mmdit_inner.last.clone().no_grad();
         let t2 = Tensor::from_inner(cap.t_embed.clone());
         let pred = last2
             .forward(x2.clone(), t2)
             .narrow(1, cap.txt_len, cap.img_len);
         let diff = pred - Tensor::from_inner(target);
         let loss = diff.clone().mul(diff).mean();
-        let loss_value: f32 = loss.clone().into_scalar().elem();
+        let loss_value: f32 = loss.clone().into_scalar();
         let mut grads = (loss * loss_scale).backward();
         let grad_x = x2
             .grad_remove(&mut grads)
@@ -163,12 +133,9 @@ where
     // extracts its gradients, and drops it before the next lift.
     let mut out = GradientsParams::new();
     for i in (0..mmdit_inner.blocks.len()).rev() {
-        let block2 =
-            crate::mmdit::SingleStreamBlock::from_inner(mmdit_inner.blocks[i].clone()).no_grad();
-        let adapters2: LoraAdapters<G<AB::InnerBackend>> =
-            track_adapters(LoraAdapters::from_inner(per_block[i].clone()));
-        let x2: Tensor<G<AB::InnerBackend>, 3> =
-            Tensor::from_inner(cap.block_inputs[i].clone()).require_grad();
+        let block2 = mmdit_inner.blocks[i].clone().no_grad();
+        let adapters2: LoraAdapters = per_block[i].clone().train();
+        let x2: Tensor<3> = Tensor::from_inner(cap.block_inputs[i].clone()).require_grad();
         let tvec2 = Tensor::from_inner(cap.tvec.clone());
         let rope2 = RopeTables {
             cos: Tensor::from_inner(cap.rope.cos.clone()),
@@ -195,7 +162,7 @@ where
                     "every filtered adapter site is applied inside its block — \
                      its gradient must exist",
                 );
-                out.register::<AB::InnerBackend, 2>(weight.id, grad);
+                out.register::<2>(weight.id, grad);
             }
         }
         grad_x = x2

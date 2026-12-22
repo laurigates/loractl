@@ -38,10 +38,9 @@ fn main() -> anyhow::Result<()> {
 #[cfg(feature = "wgpu")]
 mod run {
     use anyhow::{Context, Result, bail};
-    use burn::backend::{Autodiff, NdArray, Wgpu};
     use burn::module::{AutodiffModule, Module};
     use burn::optim::GradientsParams;
-    use burn::tensor::backend::{AutodiffBackend, Backend};
+    use burn::tensor::Device;
     use burn::tensor::quantization::QuantValue;
     use burn::tensor::{Element, Tensor, TensorData};
     use burn_store::{
@@ -72,20 +71,15 @@ mod run {
     /// One forward+backward on backend `AB`. `quantize` picks the base op path:
     /// `false` → plain `Linear` (generic burn autodiff, the burn#5162 case),
     /// `true` → int8 `QuantMatmulT` (via `into_quantized` + `from_inner`).
-    fn one_step_on<AB: AutodiffBackend + QuantBackend>(
-        base: &Path,
-        device: AB::Device,
-        quantize: bool,
-    ) -> Result<(f32, SiteGrads)> {
+    fn one_step_on(base: &Path, device: Device, quantize: bool) -> Result<(f32, SiteGrads)> {
         let cfg = MmditConfig::tiny_krea2();
         let patch = cfg.patch;
 
         // Quantization (and the int8 op) needs a non-autodiff backend — burn
         // 0.21's Autodiff has no quantize op (todo!()) — so build+load on the
         // INNER backend, optionally quantize, then lift with `from_inner`.
-        let mut inner = Mmdit::<AB::InnerBackend>::init(cfg, &device);
-        let remapper =
-            KeyRemapper::from_patterns(Mmdit::<AB::InnerBackend>::key_remap().to_vec()).unwrap();
+        let mut inner = Mmdit::init(cfg, &device);
+        let remapper = KeyRemapper::from_patterns(Mmdit::key_remap().to_vec()).unwrap();
         let mut store = SafetensorsStore::from_file(base.join("raw.safetensors"))
             .remap(remapper)
             // Bridge BaseLinear's `Plain`/`Quant` enum-variant path segment
@@ -106,7 +100,7 @@ mod run {
         } else {
             inner
         };
-        let mmdit = <Mmdit<AB> as AutodiffModule<AB>>::from_inner(inner).no_grad();
+        let mmdit = <Mmdit as AutodiffModule>::from_inner(inner).no_grad();
 
         let lora = LoraConfig {
             rank: 4,
@@ -119,7 +113,7 @@ mod run {
             }],
         };
         let sites = mmdit.injectable_sites();
-        let mut set = build_adapters::<AB>(&sites, &lora, &device);
+        let mut set = build_adapters(&sites, &lora, &device);
         // Deterministic A-init so every arm trains the identical network.
         for (i, delta) in set.deltas.iter_mut().enumerate() {
             let [d_in, rank] = delta.lora_a.weight.dims();
@@ -135,15 +129,15 @@ mod run {
 
         // Deterministic batch.
         let (b, z, h, w) = (1usize, 4usize, 8usize, 8usize);
-        let latent = Tensor::<AB, 4>::from_data(
+        let latent = Tensor::<4>::from_data(
             TensorData::new(det_vals(b * z * h * w, 7), [b, z, h, w]),
             &device,
         );
-        let cond = Tensor::<AB, 4>::from_data(
+        let cond = Tensor::<4>::from_data(
             TensorData::new(det_vals(16 * 2 * 32, 11), [b, 16, 2, 32]),
             &device,
         );
-        let eps = Tensor::<AB, 4>::from_data(
+        let eps = Tensor::<4>::from_data(
             TensorData::new(det_vals(b * z * h * w, 13), [b, z, h, w]),
             &device,
         );
@@ -154,9 +148,9 @@ mod run {
 
         let img = patchify(xt, patch);
         let (gh, gw) = (h / patch, w / patch);
-        let pos = krea2_positions::<AB>(16, gh, gw, b, &device);
+        let pos = krea2_positions(16, gh, gw, b, &device);
         let mask = Tensor::ones([b, 16 + gh * gw], &device);
-        let t = Tensor::<AB, 1>::from_data(TensorData::new(vec![t_frac; b], [b]), &device);
+        let t = Tensor::<1>::from_data(TensorData::new(vec![t_frac; b], [b]), &device);
 
         let pred = mmdit.forward_with_adapters(img, cond, t, pos, mask, &set);
         let diff = pred - target;
@@ -175,11 +169,11 @@ mod run {
         let mut out = Vec::new();
         for (delta, target) in set.deltas.iter().zip(&set.targets) {
             let ga = grads
-                .get::<AB::InnerBackend, 2>(delta.lora_a.weight.id)
+                .get::<2>(delta.lora_a.weight.id)
                 .map(|g| max_abs(g) / S)
                 .unwrap_or(f32::NAN);
             let gb = grads
-                .get::<AB::InnerBackend, 2>(delta.lora_b.weight.id)
+                .get::<2>(delta.lora_b.weight.id)
                 .map(|g| max_abs(g) / S)
                 .unwrap_or(f32::NAN);
             out.push((target.clone(), ga, gb));
@@ -188,7 +182,7 @@ mod run {
         Ok((loss_v, out))
     }
 
-    fn max_abs<B: Backend>(t: Tensor<B, 2>) -> f32 {
+    fn max_abs(t: Tensor<2>) -> f32 {
         t.abs()
             .max()
             .into_data()
@@ -205,16 +199,16 @@ mod run {
 
     /// Run one arm under `catch_unwind` so a config that cannot quantize/run is a
     /// recorded result, not an abort.
-    fn run_arm<AB: AutodiffBackend + QuantBackend>(
+    fn run_arm(
         name: &str,
         base: &Path,
-        device: AB::Device,
+        device: Device,
         quantize: bool,
         like: &SiteGrads,
     ) -> (f32, SiteGrads) {
         let base = base.to_path_buf();
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            one_step_on::<AB>(&base, device, quantize)
+            one_step_on(&base, device, quantize)
         })) {
             Ok(Ok(v)) => v,
             Ok(Err(e)) => {
@@ -258,7 +252,7 @@ mod run {
         println!("\n=== {label} ===");
 
         // CPU ground truth for this mode (must succeed).
-        let (loss_cpu, cpu) = one_step_on::<Autodiff<NdArray>>(base, Default::default(), quantize)?;
+        let (loss_cpu, cpu) = one_step_on(base, Default::default(), quantize)?;
 
         let mut rows: Vec<(&str, f32, f32)> = vec![("ndarray-f32 (truth)", loss_cpu, 1.0)];
 

@@ -21,10 +21,12 @@ loractl-bench = { path = "../loractl-bench" }
 # ML backend. `ndarray` is the portable CPU backend (no GPU/CUDA needed for the
 # MNIST correctness harness); `autodiff` wraps a backend for training. Backends
 # stay generic so a GPU backend (wgpu/cuda) can be swapped in later.
-burn = { version = "=0.21.0", default-features = false, features = [
+burn = { version = "=0.22.1", default-features = false, features = [
     "std",
     "ndarray",
     "autodiff",
+    "optim",
+    "extension",
 ] }
 # Safetensors weight loading for the real GPT-2 (M3, #2). Pinned to 0.21.0 to
 # unify `burn-core` with the `burn` umbrella above. `safetensors` gives the
@@ -78,7 +80,7 @@ burn = { version = "=0.21.0", default-features = false, features = [
 # is one matmul), and a re-run of `tests/grad_checkpointing.rs` bit-identity
 # against a flex-backed trainer, since flex's SIMD is the same class of lever
 # that already fails it here.
-burn-ndarray = { version = "=0.21.0", default-features = false, features = [
+burn-ndarray = { version = "=0.22.1", default-features = false, features = [
     "std",
     "multi-threads",
 ] }
@@ -86,10 +88,10 @@ burn-ndarray = { version = "=0.21.0", default-features = false, features = [
 # and absent from `default`, so it costs the normal build nothing. The `[features]`
 # block below documents why it is declared directly (same reason as burn-ndarray
 # above: `rayon` has no passthrough on the umbrella) and what the probe answers.
-burn-flex = { version = "=0.21.0", default-features = false, features = [
+burn-flex = { version = "=0.22.1", default-features = false, features = [
     "std",
 ], optional = true }
-burn-store = { version = "=0.21.0", default-features = false, features = [
+burn-store = { version = "=0.22.1", default-features = false, features = [
     "safetensors",
     "std",
 ] }
@@ -107,7 +109,7 @@ serde_json.workspace = true
 # burn-store's. Move it together with the burn bump (#79). `regex` is a 1.x
 # range burn-store accepts, so it tracks latest without a duplicate.
 regex = "=1.13.1"
-safetensors = "=0.7.0"
+safetensors = "=0.8.0"
 # Qwen3-VL caption conditioning (M10, #21): loads the HF `tokenizer.json`
 # shipped with Krea-2-Raw so `Qwen3VlConditioner` can tokenize captions
 # through the krea-2 chat template. Pure offline — file-based loading only,
@@ -159,13 +161,15 @@ sha2 = "=0.10.9"
 # - `tch`: libtorch; needs a linked libtorch binary — NOT exercised here.
 wgpu = ["burn/wgpu"]
 cuda = ["burn/cuda"]
+cpu = ["burn/cpu"]
+fusion = ["burn/fusion", "burn/autotune"]
 tch = ["burn/tch"]
 # candle: burn's candle-core backend with Metal kernels — an alternative GPU
 # path on macOS with a completely independent kernel stack from cubecl/wgpu,
 # and the only burn backend offering bf16 on Metal (the Krea-2 checkpoint's
 # native dtype, with f32-like range). Added while isolating wgpu autodiff
 # numeric corruption on Apple Silicon (see examples/grad_compare.rs).
-candle = ["burn/candle", "burn/candle-metal"]
+candle = []
 # Opt-in real-MNIST training. `burn/dataset` pulls burn-dataset (where
 # `MnistDataset` lives) and `burn/vision` activates its vision datasets. This
 # pulls reqwest/tokio and downloads MNIST over the network at runtime, so it is
@@ -240,7 +244,7 @@ sha2 = "=0.10.9"
 # `default-features = false` so it adds only export_tests to whatever features
 # burn already turns on; unification is additive, so std/simd/etc. are unaffected
 # and the int8 goldens are untouched (export_tests only ADDS the Q4/Q2 arms).
-burn-ndarray = { version = "=0.21.0", default-features = false, features = [
+burn-ndarray = { version = "=0.22.1", default-features = false, features = [
     "export_tests",
 ] }
 # ADR-0005 step-VRAM probe (`examples/step_probe.rs`): loads a TrainConfig

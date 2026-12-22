@@ -31,9 +31,7 @@ mod wgpu_main {
     use loractl_core::mmdit::{Mmdit, MmditConfig, krea2_positions, patchify};
     use std::path::PathBuf;
 
-    type B = Wgpu<burn::tensor::f16>;
-
-    fn stats<const D: usize>(name: &str, t: &Tensor<B, D>) -> bool {
+    fn stats<const D: usize>(name: &str, t: &Tensor<D>) -> bool {
         let vals: Vec<f32> = t.clone().into_data().convert::<f32>().into_vec().unwrap();
         let bad = vals.iter().filter(|x| !x.is_finite()).count();
         let mx = vals
@@ -51,7 +49,7 @@ mod wgpu_main {
         let args: Vec<String> = std::env::args().collect();
         let base = PathBuf::from(args.get(1).context("arg 1: snapshot dir")?);
         let dataset = PathBuf::from(args.get(2).context("arg 2: dataset dir")?);
-        let device = Default::default();
+        let device = cpu_device();
 
         // Real cached batch. A warm cache is a precondition, and now one the
         // API states: `plan_dataset` takes no encoders, so a cold cache is its
@@ -74,15 +72,15 @@ mod wgpu_main {
             |_| {},
         )?;
         let plans = prepared.batches(1);
-        let batch = prepared.load_batch::<B>(&plans[0], &device)?;
+        let batch = prepared.load_batch(&plans[0], &device)?;
         stats("latents", &batch.latents);
         stats("conditioning", &batch.conditioning);
 
         let cfg = MmditConfig::krea2();
         let patch = cfg.patch;
         println!("loading real MMDiT (f16)...");
-        let mut mmdit = Mmdit::<B>::init(cfg, &device);
-        let remapper = KeyRemapper::from_patterns(Mmdit::<B>::key_remap().to_vec()).unwrap();
+        let mut mmdit = Mmdit::init(cfg, &device);
+        let remapper = KeyRemapper::from_patterns(Mmdit::key_remap().to_vec()).unwrap();
         let mut store = SafetensorsStore::from_file(base.join("raw.safetensors"))
             .remap(remapper)
             // Bridge BaseLinear's `Plain`/`Quant` enum-variant path segment
@@ -110,7 +108,7 @@ mod wgpu_main {
         let img = patchify(batch.latents.clone(), patch);
         let (gh, gw) = (h / patch, w / patch);
         let txt_len = batch.conditioning.dims()[1];
-        let pos = krea2_positions::<B>(txt_len, gh, gw, b, &device);
+        let pos = krea2_positions(txt_len, gh, gw, b, &device);
         let mask = Tensor::cat(
             vec![
                 batch.mask.clone().float(),
@@ -118,7 +116,7 @@ mod wgpu_main {
             ],
             1,
         );
-        let t = Tensor::<B, 1>::from_data(TensorData::new(vec![0.5f32; b], [b]), &device);
+        let t = Tensor::<1>::from_data(TensorData::new(vec![0.5f32; b], [b]), &device);
         let _ = z;
 
         println!("tracing forward...");

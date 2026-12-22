@@ -49,8 +49,8 @@
 
 use burn::module::{Module, Param};
 use burn::nn::{Embedding, EmbeddingConfig, Linear, LinearConfig};
+use burn::tensor::Device;
 use burn::tensor::activation::{silu, softmax};
-use burn::tensor::backend::Backend;
 use burn::tensor::{Int, Tensor, TensorData};
 
 /// Additive-mask sentinel: large-negative but far from `f32::MIN`, so the
@@ -138,16 +138,16 @@ impl Qwen3VlConfig {
 /// rename (and, being a custom container, the PyTorch adapter leaves it
 /// untouched).
 #[derive(Module, Debug)]
-pub struct RmsNorm<B: Backend> {
+pub struct RmsNorm {
     /// Per-channel gain over the last dimension.
-    pub weight: Param<Tensor<B, 1>>,
+    pub weight: Param<Tensor<1>>,
     /// Variance epsilon.
     #[module(skip)]
     pub eps: f64,
 }
 
-impl<B: Backend> RmsNorm<B> {
-    fn init(dim: usize, eps: f64, device: &B::Device) -> Self {
+impl RmsNorm {
+    fn init(dim: usize, eps: f64, device: &Device) -> Self {
         Self {
             weight: Param::from_tensor(Tensor::ones([dim], device)),
             eps,
@@ -155,7 +155,7 @@ impl<B: Backend> RmsNorm<B> {
     }
 
     /// Normalize the last dimension of a rank-`D` tensor.
-    pub fn forward<const D: usize>(&self, x: Tensor<B, D>) -> Tensor<B, D> {
+    pub fn forward<const D: usize>(&self, x: Tensor<D>) -> Tensor<D> {
         let variance = x.clone().powi_scalar(2).mean_dim(D - 1);
         let x = x / (variance + self.eps).sqrt();
         x * self.weight.val().unsqueeze::<D>()
@@ -165,23 +165,23 @@ impl<B: Backend> RmsNorm<B> {
 /// One attention block (`Qwen3VLTextAttention`): GQA projections with
 /// per-head q/k RMSNorm and half-split RoPE.
 #[derive(Module, Debug)]
-pub struct SelfAttention<B: Backend> {
+pub struct SelfAttention {
     /// Query projection `hidden → heads · head_dim` (no bias).
-    pub q_proj: Linear<B>,
+    pub q_proj: Linear,
     /// Key projection `hidden → kv_heads · head_dim`.
-    pub k_proj: Linear<B>,
+    pub k_proj: Linear,
     /// Value projection `hidden → kv_heads · head_dim`.
-    pub v_proj: Linear<B>,
+    pub v_proj: Linear,
     /// Output projection `heads · head_dim → hidden`.
-    pub o_proj: Linear<B>,
+    pub o_proj: Linear,
     /// Per-head query norm (over `head_dim`), applied before RoPE.
-    pub q_norm: RmsNorm<B>,
+    pub q_norm: RmsNorm,
     /// Per-head key norm (over `head_dim`), applied before RoPE.
-    pub k_norm: RmsNorm<B>,
+    pub k_norm: RmsNorm,
 }
 
-impl<B: Backend> SelfAttention<B> {
-    fn init(config: &Qwen3VlConfig, device: &B::Device) -> Self {
+impl SelfAttention {
+    fn init(config: &Qwen3VlConfig, device: &Device) -> Self {
         let lin = |d_in: usize, d_out: usize| {
             LinearConfig::new(d_in, d_out).with_bias(false).init(device)
         };
@@ -200,17 +200,17 @@ impl<B: Backend> SelfAttention<B> {
     /// `mask` the additive attention mask `[b, 1, s, s]`.
     fn forward(
         &self,
-        x: Tensor<B, 3>,
-        rope: &(Tensor<B, 2>, Tensor<B, 2>),
-        mask: Tensor<B, 4>,
+        x: Tensor<3>,
+        rope: &(Tensor<2>, Tensor<2>),
+        mask: Tensor<4>,
         config: &Qwen3VlConfig,
-    ) -> Tensor<B, 3> {
+    ) -> Tensor<3> {
         let [b, s, _] = x.dims();
         let (heads, kv, hd) = (config.num_heads, config.num_kv_heads, config.head_dim);
 
         // Project, norm per head (before the transpose and before RoPE —
         // exactly the reference's order), then split heads.
-        let split = |t: Tensor<B, 3>, n: usize| t.reshape([b, s, n, hd]).swap_dims(1, 2);
+        let split = |t: Tensor<3>, n: usize| t.reshape([b, s, n, hd]).swap_dims(1, 2);
         let q = split(
             self.q_norm
                 .forward(self.q_proj.forward(x.clone()).reshape([b, s, heads, hd]))
@@ -232,7 +232,7 @@ impl<B: Backend> SelfAttention<B> {
         // GQA: repeat each KV head over its query group (HF `repeat_kv`
         // order: query head h reads KV head h / groups).
         let groups = heads / kv;
-        let expand_kv = |t: Tensor<B, 4>| {
+        let expand_kv = |t: Tensor<4>| {
             t.reshape([b, kv, 1, s, hd])
                 .expand([b, kv, groups, s, hd])
                 .reshape([b, heads, s, hd])
@@ -252,17 +252,17 @@ impl<B: Backend> SelfAttention<B> {
 
 /// The SwiGLU feed-forward (`Qwen3VLTextMLP`): `down(silu(gate(x)) * up(x))`.
 #[derive(Module, Debug)]
-pub struct Mlp<B: Backend> {
+pub struct Mlp {
     /// Gate projection `hidden → intermediate`.
-    pub gate_proj: Linear<B>,
+    pub gate_proj: Linear,
     /// Up projection `hidden → intermediate`.
-    pub up_proj: Linear<B>,
+    pub up_proj: Linear,
     /// Down projection `intermediate → hidden`.
-    pub down_proj: Linear<B>,
+    pub down_proj: Linear,
 }
 
-impl<B: Backend> Mlp<B> {
-    fn init(config: &Qwen3VlConfig, device: &B::Device) -> Self {
+impl Mlp {
+    fn init(config: &Qwen3VlConfig, device: &Device) -> Self {
         let lin = |d_in: usize, d_out: usize| {
             LinearConfig::new(d_in, d_out).with_bias(false).init(device)
         };
@@ -273,7 +273,7 @@ impl<B: Backend> Mlp<B> {
         }
     }
 
-    fn forward(&self, x: Tensor<B, 3>) -> Tensor<B, 3> {
+    fn forward(&self, x: Tensor<3>) -> Tensor<3> {
         let gated = silu(self.gate_proj.forward(x.clone())) * self.up_proj.forward(x);
         self.down_proj.forward(gated)
     }
@@ -282,19 +282,19 @@ impl<B: Backend> Mlp<B> {
 /// One pre-norm decoder layer (`Qwen3VLTextDecoderLayer`):
 /// `x + attn(ln1(x))` then `x + mlp(ln2(x))`.
 #[derive(Module, Debug)]
-pub struct DecoderLayer<B: Backend> {
+pub struct DecoderLayer {
     /// Pre-attention RMSNorm.
-    pub input_layernorm: RmsNorm<B>,
+    pub input_layernorm: RmsNorm,
     /// The GQA attention block.
-    pub self_attn: SelfAttention<B>,
+    pub self_attn: SelfAttention,
     /// Pre-MLP RMSNorm.
-    pub post_attention_layernorm: RmsNorm<B>,
+    pub post_attention_layernorm: RmsNorm,
     /// The SwiGLU feed-forward.
-    pub mlp: Mlp<B>,
+    pub mlp: Mlp,
 }
 
-impl<B: Backend> DecoderLayer<B> {
-    fn init(config: &Qwen3VlConfig, device: &B::Device) -> Self {
+impl DecoderLayer {
+    fn init(config: &Qwen3VlConfig, device: &Device) -> Self {
         Self {
             input_layernorm: RmsNorm::init(config.hidden_size, config.rms_norm_eps, device),
             self_attn: SelfAttention::init(config, device),
@@ -309,11 +309,11 @@ impl<B: Backend> DecoderLayer<B> {
 
     fn forward(
         &self,
-        x: Tensor<B, 3>,
-        rope: &(Tensor<B, 2>, Tensor<B, 2>),
-        mask: Tensor<B, 4>,
+        x: Tensor<3>,
+        rope: &(Tensor<2>, Tensor<2>),
+        mask: Tensor<4>,
         config: &Qwen3VlConfig,
-    ) -> Tensor<B, 3> {
+    ) -> Tensor<3> {
         let attn =
             self.self_attn
                 .forward(self.input_layernorm.forward(x.clone()), rope, mask, config);
@@ -329,24 +329,24 @@ impl<B: Backend> DecoderLayer<B> {
 /// first `max(select_layers)` decoder layers exist — later layers and the
 /// final norm are dead for conditioning (see the module docs).
 #[derive(Module, Debug)]
-pub struct LanguageModel<B: Backend> {
+pub struct LanguageModel {
     /// Token embedding `[vocab, hidden]` (loads verbatim — no transpose).
-    pub embed_tokens: Embedding<B>,
+    pub embed_tokens: Embedding,
     /// Decoder layers `0 .. max(select_layers)`.
-    pub layers: Vec<DecoderLayer<B>>,
+    pub layers: Vec<DecoderLayer>,
 }
 
 /// Intermediate activations captured by
 /// [`forward_trace`](Qwen3VlEncoder::forward_trace), for parity localization.
-pub struct Qwen3VlTrace<B: Backend> {
+pub struct Qwen3VlTrace {
     /// The embedding output (`hidden_states[0]`).
-    pub after_embed: Tensor<B, 3>,
+    pub after_embed: Tensor<3>,
     /// `hidden_states[select_layers[0]]` — the first selected state.
-    pub first_select: Tensor<B, 3>,
+    pub first_select: Tensor<3>,
     /// `hidden_states[select_layers[last]]` — the last selected state.
-    pub last_select: Tensor<B, 3>,
+    pub last_select: Tensor<3>,
     /// The conditioning stack `[b, s - prefix, n_select, hidden]`.
-    pub conditioning: Tensor<B, 4>,
+    pub conditioning: Tensor<4>,
 }
 
 /// A hand-built Qwen3-VL **text-only** encoder that loads the real
@@ -357,18 +357,18 @@ pub struct Qwen3VlTrace<B: Backend> {
 /// the `PyTorchToBurnAdapter`, then call
 /// [`forward_conditioning`](Self::forward_conditioning).
 #[derive(Module, Debug)]
-pub struct Qwen3VlEncoder<B: Backend> {
+pub struct Qwen3VlEncoder {
     /// The text trunk (`language_model.*`).
-    pub language_model: LanguageModel<B>,
+    pub language_model: LanguageModel,
     /// The architecture — drives the forward, not a loadable parameter.
     #[module(skip)]
     pub config: Qwen3VlConfig,
 }
 
-impl<B: Backend> Qwen3VlEncoder<B> {
+impl Qwen3VlEncoder {
     /// Build an encoder with placeholder weights of the right shapes, ready
     /// to be overwritten by `load_from`.
-    pub fn init(config: Qwen3VlConfig, device: &B::Device) -> Self {
+    pub fn init(config: Qwen3VlConfig, device: &Device) -> Self {
         assert!(
             config.select_layers.windows(2).all(|w| w[0] < w[1]),
             "select_layers must be strictly ascending"
@@ -403,10 +403,10 @@ impl<B: Backend> Qwen3VlEncoder<B> {
     /// the templated prompt's first `prefix_idx` positions off).
     pub fn forward_conditioning(
         &self,
-        ids: Tensor<B, 2, Int>,
-        attention_mask: Tensor<B, 2, Int>,
+        ids: Tensor<2, Int>,
+        attention_mask: Tensor<2, Int>,
         prefix_idx: usize,
-    ) -> Tensor<B, 4> {
+    ) -> Tensor<4> {
         self.forward_trace(ids, attention_mask, prefix_idx)
             .conditioning
     }
@@ -415,24 +415,24 @@ impl<B: Backend> Qwen3VlEncoder<B> {
     /// intermediates for the parity harness.
     pub fn forward_trace(
         &self,
-        ids: Tensor<B, 2, Int>,
-        attention_mask: Tensor<B, 2, Int>,
+        ids: Tensor<2, Int>,
+        attention_mask: Tensor<2, Int>,
         prefix_idx: usize,
-    ) -> Qwen3VlTrace<B> {
+    ) -> Qwen3VlTrace {
         let [b, s] = ids.dims();
         let device = ids.device();
         let config = &self.config;
 
         // Combined additive mask: causal + key-padding, [b, 1, s, s].
-        let mask = attention_masks::<B>(attention_mask, &device);
+        let mask = attention_masks(attention_mask, &device);
 
         // Position ids are a plain arange (text-only M-RoPE collapse).
-        let rope = rope_tables::<B>(s, config.head_dim, config.rope_theta, &device);
+        let rope = rope_tables(s, config.head_dim, config.rope_theta, &device);
 
         let mut h = self.language_model.embed_tokens.forward(ids);
         let after_embed = h.clone();
 
-        let mut selected: Vec<Tensor<B, 3>> = Vec::with_capacity(config.select_layers.len());
+        let mut selected: Vec<Tensor<3>> = Vec::with_capacity(config.select_layers.len());
         for (i, layer) in self.language_model.layers.iter().enumerate() {
             h = layer.forward(h, &rope, mask.clone(), config);
             // hidden_states[i + 1] is this layer's output.
@@ -471,10 +471,7 @@ impl<B: Backend> Qwen3VlEncoder<B> {
 /// above the causal diagonal and at every key position whose `attention_mask`
 /// is 0 (right-padding), `0.0` elsewhere. The two contributions use a finite
 /// sentinel ([`MASK_NEG`]) so their sum cannot overflow to `-inf`.
-fn attention_masks<B: Backend>(
-    attention_mask: Tensor<B, 2, Int>,
-    device: &B::Device,
-) -> Tensor<B, 4> {
+fn attention_masks(attention_mask: Tensor<2, Int>, device: &Device) -> Tensor<4> {
     let [b, s] = attention_mask.dims();
 
     // Causal part [1, 1, s, s].
@@ -485,7 +482,7 @@ fn attention_masks<B: Backend>(
         }
     }
     let causal =
-        Tensor::<B, 2>::from_data(TensorData::new(causal, [s, s]), device).reshape([1, 1, s, s]);
+        Tensor::<2>::from_data(TensorData::new(causal, [s, s]), device).reshape([1, 1, s, s]);
 
     // Key-padding part [b, 1, 1, s]: (1 - mask) * MASK_NEG.
     let pad = attention_mask
@@ -501,12 +498,7 @@ fn attention_masks<B: Backend>(
 /// Half-split RoPE tables for positions `0..seq`: `(cos, sin)` each
 /// `[seq, head_dim]`, with `emb = cat(freqs, freqs)` — HF's convention (the
 /// reference's `apply_rotary_pos_emb`), *not* burn's interleaved layout.
-fn rope_tables<B: Backend>(
-    seq: usize,
-    head_dim: usize,
-    theta: f64,
-    device: &B::Device,
-) -> (Tensor<B, 2>, Tensor<B, 2>) {
+fn rope_tables(seq: usize, head_dim: usize, theta: f64, device: &Device) -> (Tensor<2>, Tensor<2>) {
     let half = head_dim / 2;
     let mut freqs = Vec::with_capacity(seq * half);
     for p in 0..seq {
@@ -515,17 +507,14 @@ fn rope_tables<B: Backend>(
             freqs.push((p as f64 * inv) as f32);
         }
     }
-    let f = Tensor::<B, 2>::from_data(TensorData::new(freqs, [seq, half]), device);
+    let f = Tensor::<2>::from_data(TensorData::new(freqs, [seq, half]), device);
     let emb = Tensor::cat(vec![f.clone(), f], 1); // [seq, head_dim]
     (emb.clone().cos(), emb.sin())
 }
 
 /// Apply half-split RoPE to `[b, heads, s, head_dim]`:
 /// `x * cos + rotate_half(x) * sin`, `rotate_half(x) = cat(-x₂, x₁)`.
-fn apply_rope<B: Backend>(
-    x: Tensor<B, 4>,
-    (cos, sin): &(Tensor<B, 2>, Tensor<B, 2>),
-) -> Tensor<B, 4> {
+fn apply_rope(x: Tensor<4>, (cos, sin): &(Tensor<2>, Tensor<2>)) -> Tensor<4> {
     let [_, _, s, hd] = x.dims();
     let half = hd / 2;
     let cos = cos.clone().reshape([1, 1, s, hd]);
@@ -543,9 +532,9 @@ fn apply_rope<B: Backend>(
 ///
 /// Not a burn `Module`: the tokenizer is runtime state, not checkpoint
 /// state. The encoder inside is the loadable part.
-pub struct Qwen3VlConditioner<B: Backend> {
+pub struct Qwen3VlConditioner {
     /// The loaded text trunk.
-    pub encoder: Qwen3VlEncoder<B>,
+    pub encoder: Qwen3VlEncoder,
     tokenizer: tokenizers::Tokenizer,
     max_length: usize,
     /// [`PROMPT_PREFIX`] measured through *this* tokenizer at construction
@@ -587,12 +576,12 @@ pub const REAL_PROMPT_PREFIX_LEN: usize = 34;
 /// which is exactly what makes the emitted length equal `max_length`.
 pub const REAL_PROMPT_SUFFIX_LEN: usize = 5;
 
-impl<B: Backend> Qwen3VlConditioner<B> {
+impl Qwen3VlConditioner {
     /// Wrap a loaded encoder with the tokenizer at `tokenizer_json`
     /// (a HF `tokenizer.json`, e.g. Krea-2-Raw's `tokenizer/tokenizer.json`).
     /// `max_length` is the caption budget (512 in `encoder.py`).
     pub fn new(
-        encoder: Qwen3VlEncoder<B>,
+        encoder: Qwen3VlEncoder,
         tokenizer_json: &std::path::Path,
         max_length: usize,
     ) -> anyhow::Result<Self> {
@@ -705,11 +694,11 @@ impl<B: Backend> Qwen3VlConditioner<B> {
     pub fn encode_captions(
         &self,
         captions: &[&str],
-        device: &B::Device,
-    ) -> anyhow::Result<(Tensor<B, 4>, Tensor<B, 2, Int>)> {
+        device: &Device,
+    ) -> anyhow::Result<(Tensor<4>, Tensor<2, Int>)> {
         let (ids, mask, [b, s]) = self.tokenize(captions)?;
-        let ids = Tensor::<B, 2, Int>::from_data(TensorData::new(ids, [b, s]), device);
-        let mask = Tensor::<B, 2, Int>::from_data(TensorData::new(mask, [b, s]), device);
+        let ids = Tensor::<2, Int>::from_data(TensorData::new(ids, [b, s]), device);
+        let mask = Tensor::<2, Int>::from_data(TensorData::new(mask, [b, s]), device);
         let conditioning = self
             .encoder
             .forward_conditioning(ids, mask.clone(), self.prefix_len);

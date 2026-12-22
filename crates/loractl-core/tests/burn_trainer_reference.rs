@@ -38,7 +38,8 @@ use loractl_core::adapter::load_adapter;
 use loractl_core::config::{
     BucketMode, DatasetConfig, LoraConfig, OptimConfig, OutputConfig, TaskKind,
 };
-use loractl_core::{BurnTrainer, Device, LoraMlp, NdArray, TrainConfig, TrainEvent, Trainer};
+use loractl_core::cpu_device;
+use loractl_core::{BurnTrainer, Device, LoraMlp, TrainConfig, TrainEvent, Trainer};
 use std::path::{Path, PathBuf};
 
 // The run under test. MUST match `examples/dump_synthetic_run.rs` — and the
@@ -165,7 +166,7 @@ fn burn_trainer_step_losses_match_pytorch_golden() {
         "the golden pins two weight-decay trajectories (0.0 and the kill-test value)"
     );
 
-    let device: Device<NdArray> = Default::default();
+    let device = cpu_device();
 
     for (i, traj) in golden.trajectories.iter().enumerate() {
         let out = TempDir::new(&format!("h9-{i}"));
@@ -197,8 +198,7 @@ fn burn_trainer_step_losses_match_pytorch_golden() {
         // It is zero-initialized, so it carries the ENTIRE learned update — and
         // pinning it catches an error in the last optimizer step, which no
         // recorded loss ever observes.
-        let reloaded: LoraMlp<NdArray> =
-            load_adapter(&adapter, &device).expect("the final adapter loads");
+        let reloaded: LoraMlp = load_adapter(&adapter, &device).expect("the final adapter loads");
         reloaded
             .fc2
             .lora_b

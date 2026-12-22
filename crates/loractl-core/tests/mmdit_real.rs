@@ -20,15 +20,12 @@
 #![cfg(feature = "mmdit-real")]
 
 mod common;
-
-use burn::backend::NdArray;
 use burn::tensor::{Tensor, TensorData};
 use common::{cosine, max_abs_diff};
+use loractl_core::cpu_device;
 use loractl_core::mmdit::{Mmdit, MmditConfig};
 use serde::Deserialize;
 use std::path::Path;
-
-type B = NdArray;
 
 const SAFETENSORS: &str = "tests/fixtures/mmdit-real/model.safetensors";
 const GOLDEN: &str = "tests/fixtures/mmdit_real_golden.json";
@@ -87,10 +84,10 @@ fn real_mmdit_truncated_forward_matches_krea2_golden() {
     assert_eq!(golden.config.features, config.features);
     assert_eq!(golden.config.txtdim, config.txtdim);
 
-    let device = Default::default();
-    let mut model = Mmdit::<B>::init(config, &device);
+    let device = cpu_device();
+    let mut model = Mmdit::init(config, &device);
     let remapper =
-        KeyRemapper::from_patterns(Mmdit::<B>::key_remap().to_vec()).expect("valid remap patterns");
+        KeyRemapper::from_patterns(Mmdit::key_remap().to_vec()).expect("valid remap patterns");
     // `BaseLinear` enum sites: skip the variant name in key paths.
     let mut store = SafetensorsStore::from_file(SAFETENSORS)
         .remap(remapper)
@@ -114,20 +111,20 @@ fn real_mmdit_truncated_forward_matches_krea2_golden() {
     );
 
     let s = &golden.img_tokens_shape;
-    let img = Tensor::<B, 1>::from_data(
+    let img = Tensor::<1>::from_data(
         TensorData::new(golden.img_tokens.clone(), [golden.img_tokens.len()]),
         &device,
     )
     .reshape([s[0], s[1], s[2]]);
     let c = &golden.context_shape;
-    let context = Tensor::<B, 1>::from_data(
+    let context = Tensor::<1>::from_data(
         TensorData::new(golden.context.clone(), [golden.context.len()]),
         &device,
     )
     .reshape([c[0], c[1], c[2], c[3]]);
-    let t = Tensor::<B, 1>::from_data(TensorData::new(golden.t.clone(), [golden.t.len()]), &device);
+    let t = Tensor::<1>::from_data(TensorData::new(golden.t.clone(), [golden.t.len()]), &device);
     let p = &golden.pos_shape;
-    let pos = Tensor::<B, 1>::from_data(
+    let pos = Tensor::<1>::from_data(
         TensorData::new(golden.pos.clone(), [golden.pos.len()]),
         &device,
     )
@@ -136,7 +133,7 @@ fn real_mmdit_truncated_forward_matches_krea2_golden() {
     let txtmask: Vec<f32> = mask.clone();
     mask.extend(std::iter::repeat_n(1.0f32, s[1]));
     let l = mask.len();
-    let mask = Tensor::<B, 1>::from_data(TensorData::new(mask, [l]), &device).reshape([1, l]);
+    let mask = Tensor::<1>::from_data(TensorData::new(mask, [l]), &device).reshape([1, l]);
 
     let trace = model.forward_trace(img, context, t, pos, mask);
 

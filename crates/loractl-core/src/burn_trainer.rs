@@ -71,33 +71,24 @@ use crate::model::LoraMlp;
 use crate::sample;
 use crate::train::Trainer;
 use anyhow::{Context, Result};
-use burn::backend::Autodiff;
-use burn::backend::ndarray::{NdArray, NdArrayDevice};
-use burn::module::AutodiffModule;
+use burn::module::Module;
 use burn::nn::loss::CrossEntropyLossConfig;
-use burn::optim::{AdamWConfig, GradientsParams, Optimizer};
-use burn::tensor::backend::{AutodiffBackend, Backend};
-use burn::tensor::{Distribution, ElementConversion, Int, Tensor, TensorData};
+use burn::optim::{AdamWConfig, GradientsParams};
+use burn::tensor::Device;
+use burn::tensor::{Distribution, Int, Tensor, TensorData};
 use std::path::PathBuf;
-
-#[cfg(feature = "cuda")]
-use burn::backend::{Cuda, cuda::CudaDevice};
-#[cfg(feature = "tch")]
-use burn::backend::{LibTorch, libtorch::LibTorchDevice};
-#[cfg(feature = "wgpu")]
-use burn::backend::{Wgpu, wgpu::WgpuDevice};
 
 /// One training batch: features `[batch, 784]` and integer class labels
 /// `[batch]`, on the run's selected backend `B`.
 ///
 /// Public so [`synthetic_run_inputs`] can hand a run's real batches out to the
 /// PyTorch reference generator.
-pub type Batch<B> = (Tensor<B, 2>, Tensor<B, 1, Int>);
+pub type Batch = (Tensor<2>, Tensor<1, Int>);
 
 /// One flow-matching training batch: velocity-net input
 /// `[batch, FLOW_LATENT_DIM + 1]` (`concat[x_t, t]`) and its v-prediction
 /// target `[batch, FLOW_LATENT_DIM]`.
-pub type FlowBatch<B> = (Tensor<B, 2>, Tensor<B, 2>);
+pub type FlowBatch = (Tensor<2>, Tensor<2>);
 
 /// Flattened MNIST-shaped input width (28×28).
 const INPUT_DIM: usize = 784;
@@ -189,148 +180,46 @@ impl Trainer for BurnTrainer {
             );
         }
 
-        // Runtime dispatch over the config-selected backend. The ndarray arm is
-        // always compiled; each GPU arm is `#[cfg]`-gated and paired with a
-        // `#[cfg(not(...))]` arm that bails loudly (never a silent CPU
-        // fallback) when the feature is absent.
-        match config.compute.backend {
-            BackendKind::Ndarray => {
-                if config.compute.device != 0 {
-                    sink(TrainEvent::Warning {
-                        message: format!(
-                            "ndarray (CPU) backend ignores device index {}; running on CPU",
-                            config.compute.device
-                        ),
-                    });
-                }
-                require_f32(config, "ndarray")?;
-                let device = NdArrayDevice::default();
-                dispatch_checkpointing::<NdArray>(config, device, sink)
-            }
-            #[cfg(feature = "wgpu")]
-            BackendKind::Wgpu => {
-                let device = wgpu_device(config.compute.device);
-                match config.compute.precision {
-                    Precision::F32 => dispatch_checkpointing::<Wgpu>(config, device, sink),
-                    Precision::F16 => {
-                        dispatch_checkpointing::<Wgpu<burn::tensor::f16>>(config, device, sink)
-                    }
-                    Precision::Bf16 => anyhow::bail!(
-                        "compute.precision = bf16 is only supported on the candle backend \
-                         (selected backend: wgpu — burn-wgpu has no bf16 support)"
-                    ),
-                }
-            }
-            #[cfg(not(feature = "wgpu"))]
-            BackendKind::Wgpu => anyhow::bail!(
-                "config selected the 'wgpu' backend but this binary was built without it; \
-                 rebuild with `--features wgpu` (Metal on macOS, Vulkan/DX12 elsewhere)"
-            ),
-            // The synthetic demo has no need for candle's Metal kernels —
-            // it exists for the M14 diffusion trainer. Wire it here if a
-            // use case appears; a silent fallback is never an option.
-            BackendKind::Candle => anyhow::bail!(
-                "the candle backend is wired for the diffusion trainer only; \
-                 use ndarray or wgpu for the synthetic/mnist demo"
-            ),
-            #[cfg(feature = "cuda")]
-            BackendKind::Cuda => {
-                require_f32(config, "cuda")?;
-                let device = CudaDevice::new(config.compute.device);
-                dispatch_checkpointing::<Cuda>(config, device, sink)
-            }
-            #[cfg(not(feature = "cuda"))]
-            BackendKind::Cuda => anyhow::bail!(
-                "config selected the 'cuda' backend but this binary was built without it; \
-                 rebuild with `--features cuda` on a Linux+NVIDIA host (CUDA toolkit \
-                 required). cuda is not runnable on macOS"
-            ),
-            #[cfg(feature = "tch")]
-            BackendKind::Tch => {
-                require_f32(config, "tch")?;
-                let device = tch_device(config.compute.device);
-                dispatch_checkpointing::<LibTorch>(config, device, sink)
-            }
-            #[cfg(not(feature = "tch"))]
-            BackendKind::Tch => anyhow::bail!(
-                "config selected the 'tch' backend but this binary was built without it; \
-                 rebuild with `--features tch` (a linked libtorch binary is required)"
-            ),
+        if config.compute.backend == BackendKind::Candle {
+            anyhow::bail!("the candle backend was removed in burn 0.22; use ndarray or wgpu");
+        }
+        if config.compute.backend == BackendKind::Ndarray && config.compute.device != 0 {
+            sink(TrainEvent::Warning {
+                message: format!(
+                    "ndarray (CPU) backend ignores device index {}; running on CPU",
+                    config.compute.device
+                ),
+            });
+        }
+        if config.compute.backend != BackendKind::Wgpu {
+            require_f32(config)?;
+        }
+        let device = crate::compute::resolve_device(&config.compute)?.autodiff();
+        if config.compute.grad_checkpointing {
+            sink(TrainEvent::Warning {
+                message: "activation checkpointing enabled (BalancedCheckpointing): \
+                          lower memory, slower steps, identical numerics"
+                    .into(),
+            });
+            run_training(config, device.gradient_checkpointing(), sink)
+        } else {
+            run_training(config, device, sink)
         }
     }
 }
 
-/// Reject `precision: f16` on backends that don't wire it — loudly, per the
-/// M7 no-silent-fallback rule. Only wgpu carries a verified f16 path (Metal
-/// on the dev machine); cuda/tch f16 stays unwired until it can be verified
-/// on real hardware rather than shipped blind.
-fn require_f32(config: &TrainConfig, backend: &str) -> Result<()> {
+/// Reject `precision: f16` on backends that don't wire it. Only wgpu carries a
+/// verified f16 path.
+fn require_f32(config: &TrainConfig) -> Result<()> {
     if config.compute.precision != Precision::F32 {
         anyhow::bail!(
             "compute.precision = f16 is only supported on the wgpu backend \
-             (selected backend: {backend}); set compute.precision to f32 or \
-             switch compute.backend to wgpu"
+             (selected backend: {:?}); set compute.precision to f32 or \
+             switch compute.backend to wgpu",
+            config.compute.backend
         );
     }
     Ok(())
-}
-
-/// The M13 gradient-checkpointing dispatch: wrap the chosen inner backend in
-/// [`Autodiff`] with either the default stored-activation strategy or burn's
-/// `BalancedCheckpointing` (recompute during backward — numerically identical,
-/// substantially less activation memory, slower per step).
-///
-/// The checkpointing branch announces itself through the event stream (the
-/// same advisory channel as the ndarray device-index notice). That is the
-/// knob's ONLY observable effect besides its memory profile — recomputation
-/// is bit-identical by design — so the advisory doubles as the proof, in
-/// tests and in real runs alike, that the flag reached the dispatch rather
-/// than dying somewhere in the config plumbing.
-fn dispatch_checkpointing<B: burn::tensor::backend::Backend>(
-    config: &TrainConfig,
-    device: B::Device,
-    sink: &mut dyn FnMut(TrainEvent),
-) -> Result<PathBuf> {
-    use burn::backend::autodiff::checkpoint::strategy::BalancedCheckpointing;
-    if config.compute.grad_checkpointing {
-        sink(TrainEvent::Warning {
-            message: "activation checkpointing enabled (BalancedCheckpointing): \
-                      lower memory, slower steps, identical numerics"
-                .into(),
-        });
-        run_training::<Autodiff<B, BalancedCheckpointing>>(config, device, sink)
-    } else {
-        run_training::<Autodiff<B>>(config, device, sink)
-    }
-}
-
-/// Build the wgpu device for `index`.
-///
-/// Index `0` maps to `WgpuDevice::default()` — the auto-selected best GPU, which
-/// on Apple Silicon is the single Metal GPU. This is the ONLY path verified on
-/// the dev machine.
-#[cfg(feature = "wgpu")]
-fn wgpu_device(index: usize) -> WgpuDevice {
-    if index == 0 {
-        WgpuDevice::default()
-    } else {
-        // NOTE (unverified on this Mac): the Apple GPU is integrated (unified
-        // memory), so `DiscreteGpu(index)` is correct only on an x86 host with
-        // discrete GPUs. A non-zero index on Apple Silicon is host-dependent and
-        // untested — index 0 (the default GPU) is the supported path.
-        WgpuDevice::DiscreteGpu(index)
-    }
-}
-
-/// Build the libtorch device for `index`.
-///
-/// UNVERIFIED on this Mac: libtorch is not linked here. `Cuda(index)` is the
-/// NVIDIA mapping; `LibTorchDevice::Mps` would be the Apple path if a
-/// libtorch-with-MPS build were linked. Validate the exact mapping on target
-/// hardware before relying on the `tch` backend.
-#[cfg(feature = "tch")]
-fn tch_device(index: usize) -> LibTorchDevice {
-    LibTorchDevice::Cuda(index)
 }
 
 /// Run one training job on the given backend `B` and device, driving the
@@ -347,14 +236,14 @@ fn tch_device(index: usize) -> LibTorchDevice {
 /// backend-independent — see `.claude/rules/burn-lazy-param-init.md`:
 /// `B::seed` runs first, then [`LoraMlp::new`] force-materializes the frozen
 /// base, then `select_batches`/[`flow_batches`] draw the synthetic data.
-fn run_training<B: AutodiffBackend>(
+fn run_training(
     config: &TrainConfig,
-    device: B::Device,
+    device: Device,
     sink: &mut dyn FnMut(TrainEvent),
 ) -> Result<PathBuf> {
     // Seed FIRST — before the model's Kaiming init of `lora_a` and before any
     // synthetic data is drawn — so a run is fully reproducible.
-    B::seed(&device, config.seed);
+    device.seed(config.seed);
 
     let total = config.steps.max(1);
     sink(TrainEvent::Started { total_steps: total });
@@ -365,8 +254,8 @@ fn run_training<B: AutodiffBackend>(
         .with_context(|| format!("creating output dir {}", config.output.dir.display()))?;
 
     match config.task {
-        TaskKind::Classification => run_classification::<B>(config, device, sink),
-        TaskKind::FlowMatching => run_flow_matching::<B>(config, device, sink),
+        TaskKind::Classification => run_classification(config, device, sink),
+        TaskKind::FlowMatching => run_flow_matching(config, device, sink),
     }
 }
 
@@ -392,14 +281,11 @@ fn run_training<B: AutodiffBackend>(
 /// by the golden test itself: if this drifts from [`run_classification`], the
 /// torch-replayed losses stop matching the trainer's emitted losses and the
 /// test goes red.
-pub fn synthetic_run_inputs<B: Backend>(
-    config: &TrainConfig,
-    device: &B::Device,
-) -> (LoraMlp<B>, Vec<Batch<B>>) {
-    B::seed(device, config.seed);
+pub fn synthetic_run_inputs(config: &TrainConfig, device: &Device) -> (LoraMlp, Vec<Batch>) {
+    device.seed(config.seed);
 
     let rank = config.lora.rank.max(1) as usize;
-    let model = LoraMlp::<B>::new(
+    let model = LoraMlp::new(
         INPUT_DIM,
         HIDDEN_DIM,
         NUM_CLASSES,
@@ -409,7 +295,7 @@ pub fn synthetic_run_inputs<B: Backend>(
         device,
     );
 
-    let batches = select_batches::<B>(config, device, &mut |_| {});
+    let batches = select_batches(config, device, &mut |_| {});
 
     // Force the lazily-initialized LoRA factors to draw HERE — the same point
     // in the RNG stream where the training loop's first `forward()` would draw
@@ -423,14 +309,14 @@ pub fn synthetic_run_inputs<B: Backend>(
 
 /// Train the LoRA-MLP classifier (the M2 demo / opt-in MNIST path) — the
 /// former tail of [`run_training`], unchanged apart from the rename.
-fn run_classification<B: AutodiffBackend>(
+fn run_classification(
     config: &TrainConfig,
-    device: B::Device,
+    device: Device,
     sink: &mut dyn FnMut(TrainEvent),
 ) -> Result<PathBuf> {
     let total = config.steps.max(1);
     let rank = config.lora.rank.max(1) as usize;
-    let mut model = LoraMlp::<B>::new(
+    let mut model = LoraMlp::new(
         INPUT_DIM,
         HIDDEN_DIM,
         NUM_CLASSES,
@@ -440,7 +326,7 @@ fn run_classification<B: AutodiffBackend>(
         &device,
     );
 
-    let batches = select_batches::<B>(config, &device, sink);
+    let batches = select_batches(config, &device, sink);
 
     // No resume on this path, deliberately (#180). `config.resume` is read by
     // `DiffusionTrainer` only, and this loop always starts at step 1 even when
@@ -469,7 +355,7 @@ fn run_classification<B: AutodiffBackend>(
     // always set it explicitly from config.
     let mut optim = AdamWConfig::new()
         .with_weight_decay(config.optim.weight_decay as f32)
-        .init::<B, LoraMlp<B>>();
+        .init();
     let loss_fn = CrossEntropyLossConfig::new().init(&device);
     let checkpoint_every = config.output.checkpoint_every.max(1);
     let sample_every = config.output.sample_every;
@@ -485,7 +371,7 @@ fn run_classification<B: AutodiffBackend>(
         // `.elem()` converts `B::FloatElem` to `f32` so this compiles for any
         // backend (a concrete `AB` would let `into_scalar()` yield `f32`
         // directly, but the generic `B::FloatElem` is not provably `f32`).
-        let loss_value: f32 = loss.clone().into_scalar().elem();
+        let loss_value: f32 = loss.clone().into_scalar();
         sink(TrainEvent::Step {
             step,
             loss: loss_value,
@@ -562,9 +448,9 @@ fn run_classification<B: AutodiffBackend>(
 /// ≡ 1.0: the logit-normal scheme's `t/(1−t)` emphasis is delivered by the
 /// *sampling density* ([`flow::sample_timesteps`]), and a multiplicative loss
 /// weight on top would double-count it.
-fn run_flow_matching<B: AutodiffBackend>(
+fn run_flow_matching(
     config: &TrainConfig,
-    device: B::Device,
+    device: Device,
     sink: &mut dyn FnMut(TrainEvent),
 ) -> Result<PathBuf> {
     sink(TrainEvent::Warning {
@@ -580,7 +466,7 @@ fn run_flow_matching<B: AutodiffBackend>(
     // materialization stays pinned right after `B::seed` — the same RNG
     // ordering contract as the classification path (see
     // `.claude/rules/burn-lazy-param-init.md`).
-    let mut model = LoraMlp::<B>::new(
+    let mut model = LoraMlp::new(
         FLOW_LATENT_DIM + 1,
         FLOW_HIDDEN,
         FLOW_LATENT_DIM,
@@ -590,7 +476,7 @@ fn run_flow_matching<B: AutodiffBackend>(
         &device,
     );
 
-    let batches = flow_batches::<B>(
+    let batches = flow_batches(
         FLOW_SAMPLES / FLOW_BATCH_SIZE,
         FLOW_BATCH_SIZE,
         config.flow,
@@ -600,7 +486,7 @@ fn run_flow_matching<B: AutodiffBackend>(
     // AdamW (decoupled weight decay); see the note in `run_classification`.
     let mut optim = AdamWConfig::new()
         .with_weight_decay(config.optim.weight_decay as f32)
-        .init::<B, LoraMlp<B>>();
+        .init();
     let checkpoint_every = config.output.checkpoint_every.max(1);
 
     for step in 1..=total {
@@ -614,7 +500,7 @@ fn run_flow_matching<B: AutodiffBackend>(
         // Read the loss BEFORE `backward()` consumes the graph — this order
         // must match the PyTorch reference's record-before-step ordering.
         // `.elem()` converts `B::FloatElem` to `f32` for any backend.
-        let loss_value: f32 = loss.clone().into_scalar().elem();
+        let loss_value: f32 = loss.clone().into_scalar();
         sink(TrainEvent::Step {
             step,
             loss: loss_value,
@@ -672,12 +558,12 @@ fn run_flow_matching<B: AutodiffBackend>(
 /// `tests/flow_convergence.rs` can assert those conventions on real output —
 /// the toy is exactly sign-symmetric, so the convergence gate alone cannot
 /// see a flip.
-pub fn flow_batches<B: Backend>(
+pub fn flow_batches(
     n_batches: usize,
     batch_size: usize,
     flow_cfg: FlowConfig,
-    device: &B::Device,
-) -> Vec<FlowBatch<B>> {
+    device: &Device,
+) -> Vec<FlowBatch> {
     // x_0 ≡ c, tiled to [batch, FLOW_LATENT_DIM] — fixed and RNG-free.
     let c: Vec<f32> = (0..FLOW_LATENT_DIM)
         .map(|i| if i % 2 == 0 { 1.5 } else { -1.5 })
@@ -688,7 +574,7 @@ pub fn flow_batches<B: Backend>(
         .cycle()
         .take(batch_size * FLOW_LATENT_DIM)
         .collect();
-    let x0 = Tensor::<B, 2>::from_data(
+    let x0 = Tensor::<2>::from_data(
         TensorData::new(tiled, [batch_size, FLOW_LATENT_DIM]),
         device,
     );
@@ -696,15 +582,15 @@ pub fn flow_batches<B: Backend>(
     let n_batches = n_batches.max(1);
     let mut batches = Vec::with_capacity(n_batches);
     for _ in 0..n_batches {
-        let eps = Tensor::<B, 2>::random(
+        let eps = Tensor::<2>::random(
             [batch_size, FLOW_LATENT_DIM],
             Distribution::Normal(0.0, 1.0),
             device,
         );
-        let t = flow::sample_timesteps::<B>(batch_size, flow_cfg, device);
+        let t = flow::sample_timesteps(batch_size, flow_cfg, device);
         let x_t = flow::interpolate(x0.clone(), eps.clone(), t.clone());
         let target = flow::velocity_target(x0.clone(), eps);
-        let t_col: Tensor<B, 2> = t.unsqueeze_dim(1);
+        let t_col: Tensor<2> = t.unsqueeze_dim(1);
         let input = Tensor::cat(vec![x_t, t_col], 1);
         batches.push((input, target));
     }
@@ -720,11 +606,11 @@ pub fn flow_batches<B: Backend>(
 /// autodiff), instantiated with the run's autodiff backend.
 ///
 /// [`Warning`]: TrainEvent::Warning
-fn select_batches<B: Backend>(
+fn select_batches(
     config: &TrainConfig,
-    device: &B::Device,
+    device: &Device,
     sink: &mut dyn FnMut(TrainEvent),
-) -> Vec<Batch<B>> {
+) -> Vec<Batch> {
     #[cfg(feature = "mnist")]
     if config.model.base == "mnist" {
         // The one genuinely slow stretch on this trainer: the first run
@@ -736,7 +622,7 @@ fn select_batches<B: Backend>(
             detail: "loading the MNIST training split (downloads on first run)".into(),
             counters: None,
         });
-        let batches = mnist_batches::<B>(device, 64, 6_000);
+        let batches = mnist_batches(device, 64, 6_000);
         sink(TrainEvent::Phase {
             name: crate::event::PhaseName::Dataset,
             detail: format!("MNIST ready — {} batches", batches.len()),
@@ -760,7 +646,7 @@ fn select_batches<B: Backend>(
                   Build with --features mnist and set model.base=\"mnist\" to train on MNIST."
             .into(),
     });
-    synthetic_batches::<B>(device, NUM_CLASSES, 2_000, 64)
+    synthetic_batches(device, NUM_CLASSES, 2_000, 64)
 }
 
 /// Build a seeded synthetic classification set of Gaussian blobs.
@@ -769,15 +655,15 @@ fn select_batches<B: Backend>(
 /// samples are centroid + unit Gaussian noise. Labels cycle through the classes
 /// so every batch is class-balanced. Uses burn's now-seeded RNG, so the whole
 /// set is reproducible for a given seed.
-fn synthetic_batches<B: Backend>(
-    device: &B::Device,
+fn synthetic_batches(
+    device: &Device,
     n_classes: usize,
     samples: usize,
     batch_size: usize,
-) -> Vec<Batch<B>> {
+) -> Vec<Batch> {
     // Centroids `[n_classes, INPUT_DIM]`, pushed apart by the ×3 scale so the
     // task is separable and the LoRA readout converges decisively.
-    let centroids = Tensor::<B, 2>::random(
+    let centroids = Tensor::<2>::random(
         [n_classes, INPUT_DIM],
         Distribution::Normal(0.0, 1.0),
         device,
@@ -790,9 +676,9 @@ fn synthetic_batches<B: Backend>(
         let labels: Vec<i64> = (0..batch_size)
             .map(|j| ((b * batch_size + j) % n_classes) as i64)
             .collect();
-        let idx = Tensor::<B, 1, Int>::from_data(TensorData::new(labels, [batch_size]), device);
+        let idx = Tensor::<1, Int>::from_data(TensorData::new(labels, [batch_size]), device);
         let centers = centroids.clone().select(0, idx.clone());
-        let noise = Tensor::<B, 2>::random(
+        let noise = Tensor::<2>::random(
             [batch_size, INPUT_DIM],
             Distribution::Normal(0.0, 1.0),
             device,
@@ -809,7 +695,7 @@ fn synthetic_batches<B: Backend>(
 /// are used so an opt-in run stays short. Requires the `mnist` feature (which
 /// pulls a networked dataset downloader).
 #[cfg(feature = "mnist")]
-fn mnist_batches<B: Backend>(device: &B::Device, batch_size: usize, cap: usize) -> Vec<Batch<B>> {
+fn mnist_batches(device: &Device, batch_size: usize, cap: usize) -> Vec<Batch> {
     use burn::data::dataset::Dataset;
 
     let dataset = burn::data::dataset::vision::MnistDataset::train();
@@ -830,8 +716,8 @@ fn mnist_batches<B: Backend>(device: &B::Device, batch_size: usize, cap: usize) 
             }
             labels.push(item.label as i64);
         }
-        let x = Tensor::<B, 2>::from_data(TensorData::new(features, [rows, INPUT_DIM]), device);
-        let y = Tensor::<B, 1, Int>::from_data(TensorData::new(labels, [rows]), device);
+        let x = Tensor::<2>::from_data(TensorData::new(features, [rows, INPUT_DIM]), device);
+        let y = Tensor::<1, Int>::from_data(TensorData::new(labels, [rows]), device);
         batches.push((x, y));
         i = end;
     }

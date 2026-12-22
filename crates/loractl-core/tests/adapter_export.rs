@@ -15,18 +15,15 @@
 //! **Convention:** the constants are burn `[d_in, d_out]` layout; the exporter
 //! owns the transpose, so the Python reference and this test both compare
 //! against the already-transposed golden with zero transposing here.
-
-use burn::backend::NdArray;
 use burn::module::Param;
 use burn::nn::{DropoutConfig, Linear};
 use burn::tensor::{TensorData, Tolerance};
 use loractl_core::LoraDelta;
 use loractl_core::adapters::LoraAdapters;
+use loractl_core::cpu_device;
 use loractl_core::export::{ExportFormat, export_adapters};
 use safetensors::SafeTensors;
 use std::path::PathBuf;
-
-type TB = NdArray;
 
 // FIXED constants (burn `[d_in, d_out]`, row-major). These MUST match
 // `reference/lora_export_reference.py` verbatim — the golden is derived from the
@@ -84,15 +81,15 @@ fn view_f32(view: &safetensors::tensor::TensorView) -> Vec<f32> {
 fn kohya_export_matches_golden() {
     let golden: Golden = serde_json::from_str(include_str!("golden/lora_export.json"))
         .expect("golden fixture parses");
-    let device = Default::default();
+    let device = cpu_device();
 
     // Build the one-delta set by struct literal so every weight is a fixed
     // constant. scaling = alpha / rank = 8 / 2 = 4.
-    let lora_a = Linear::<TB> {
+    let lora_a = Linear {
         weight: Param::from_data(TensorData::new(A_INIT.to_vec(), [4, 2]), &device),
         bias: None,
     };
-    let lora_b = Linear::<TB> {
+    let lora_b = Linear {
         weight: Param::from_data(TensorData::new(B_INIT.to_vec(), [2, 6]), &device),
         bias: None,
     };
@@ -160,13 +157,13 @@ fn kohya_export_matches_golden() {
 fn multi_delta_export_writes_distinct_keys_per_target() {
     use std::collections::HashSet;
 
-    let device = Default::default();
+    let device = cpu_device();
     let targets = ["transformer.h.0.attn.c_attn", "transformer.h.1.mlp.c_fc"];
     // Values are irrelevant here (we assert on keys/count, not numerics), so a
     // plain `new` per site is enough; the two deltas differ in shape.
     let deltas = vec![
-        LoraDelta::<TB>::new(4, 6, 2, 8.0, 0.0, &device),
-        LoraDelta::<TB>::new(8, 5, 3, 6.0, 0.0, &device),
+        LoraDelta::new(4, 6, 2, 8.0, 0.0, &device),
+        LoraDelta::new(8, 5, 3, 6.0, 0.0, &device),
     ];
     let set = LoraAdapters {
         deltas,

@@ -47,7 +47,7 @@ use crate::event::TrainEvent;
 use crate::mmdit::{BaseLinear, Mmdit};
 use anyhow::{Context, Result, bail};
 use burn::module::Param;
-use burn::tensor::backend::Backend;
+use burn::tensor::Device;
 use burn::tensor::{DType, Tensor};
 use regex::Regex;
 use std::collections::BTreeMap;
@@ -63,19 +63,19 @@ const UP_SUFFIXES: [&str; 2] = [".lora_B.weight", ".lora_up.weight"];
 /// One targeted site's low-rank factors, already lifted into **burn** layout
 /// (`a: [d_in, rank]`, `b: [rank, d_out]`) and its effective `scaling`
 /// (`alpha / rank`).
-struct MergeSite<B: Backend> {
+struct MergeSite {
     /// The base-linear module path this delta folds into (e.g.
     /// `blocks.0.attn.wq`), after stripping any `diffusion_model.` prefix.
     path: String,
-    a: Tensor<B, 2>,
-    b: Tensor<B, 2>,
+    a: Tensor<2>,
+    b: Tensor<2>,
     scaling: f64,
 }
 
 /// A parsed external LoRA training adapter: per-site low-rank factors ready to
 /// fold into a frozen base with [`merge_training_adapter`].
-pub struct TrainingAdapter<B: Backend> {
-    sites: Vec<MergeSite<B>>,
+pub struct TrainingAdapter {
+    sites: Vec<MergeSite>,
     /// Whether the scaling for **every** site was determined from the file
     /// (a per-site `.alpha` scalar, or the `__metadata__` `ss_network_alpha`/
     /// `ss_network_dim` a kohya/ai-toolkit adapter carries). `false` means at
@@ -93,11 +93,11 @@ pub struct TrainingAdapter<B: Backend> {
 /// PyTorch weight delta `(alpha/rank)·B·A` (`[d_out, d_in]`) transposed into
 /// burn's `[d_in, d_out]` weight layout. Public so the golden test can pin the
 /// math directly against the Python reference.
-pub fn merge_delta<B: Backend>(a: Tensor<B, 2>, b: Tensor<B, 2>, scaling: f64) -> Tensor<B, 2> {
+pub fn merge_delta(a: Tensor<2>, b: Tensor<2>, scaling: f64) -> Tensor<2> {
     a.matmul(b).mul_scalar(scaling)
 }
 
-impl<B: Backend> TrainingAdapter<B> {
+impl TrainingAdapter {
     /// Parse a LoRA `.safetensors` (diffusers/PEFT `lora_A`/`lora_B` or kohya
     /// `lora_down`/`lora_up`, optionally `diffusion_model.`-prefixed) into
     /// per-site burn-layout factors.
@@ -106,7 +106,7 @@ impl<B: Backend> TrainingAdapter<B> {
     /// per-site `.alpha` scalar is present its `alpha/rank` is used, otherwise
     /// `scaling = 1.0` (the ai-toolkit assistant-merge default: the factors are
     /// merged at unit strength, i.e. `alpha = rank`).
-    pub fn from_file(path: &Path, device: &B::Device) -> Result<Self> {
+    pub fn from_file(path: &Path, device: &Device) -> Result<Self> {
         // Global fallback scaling from the safetensors `__metadata__`
         // (`ss_network_alpha`/`ss_network_dim`, the kohya/ai-toolkit convention
         // the real Krea-2-Turbo assistant adapter uses) — applied to any site
@@ -125,10 +125,10 @@ impl<B: Backend> TrainingAdapter<B> {
 
         // name -> f32 [r, c] factor matrix, materialized once; and the separate
         // `.alpha` scalars (any rank), read straight to f32.
-        let mut tensors: BTreeMap<String, Tensor<B, 2>> = BTreeMap::new();
+        let mut tensors: BTreeMap<String, Tensor<2>> = BTreeMap::new();
         let mut alphas: BTreeMap<String, f32> = BTreeMap::new();
         for snap in snapshots {
-            let name = snap.full_path();
+            let name = snap.name.clone();
             // DoRA (weight-decomposed LoRA) carries per-site magnitude vectors
             // alongside `lora_A`/`lora_B`; folding only the low-rank part is a
             // silent *partial* merge. Refuse rather than drop it (this design is
@@ -140,8 +140,7 @@ impl<B: Backend> TrainingAdapter<B> {
                     path.display()
                 );
             }
-            let data = snap
-                .to_data()
+            let data = burn_store::bridge::into_data(snap)
                 .map_err(|e| {
                     anyhow::anyhow!("forcing tensor {name} from {}: {e:?}", path.display())
                 })?
@@ -154,7 +153,7 @@ impl<B: Backend> TrainingAdapter<B> {
                 }
                 continue;
             }
-            if data.shape.len() != 2 {
+            if data.shape().len() != 2 {
                 // Non-matrix, non-alpha tensors (e.g. a bias) are not part of the
                 // merge — ignore them.
                 continue;
@@ -163,7 +162,7 @@ impl<B: Backend> TrainingAdapter<B> {
         }
 
         // Collect the down/up pairs keyed by site prefix.
-        let mut sites: Vec<MergeSite<B>> = Vec::new();
+        let mut sites: Vec<MergeSite> = Vec::new();
         let mut scaling_known = true;
         // Deterministic order: BTreeMap iteration is sorted, and we key sites by
         // the down factor.
@@ -214,7 +213,7 @@ impl<B: Backend> TrainingAdapter<B> {
             // remap (the `nn.Sequential` index renames, `.mod.lin`) so the site
             // matches the module paths `all_base_linears_mut` advertises.
             sites.push(MergeSite {
-                path: remap_site_path::<B>(strip_prefix(&prefix)),
+                path: remap_site_path(strip_prefix(&prefix)),
                 a,
                 b,
                 scaling,
@@ -261,13 +260,13 @@ impl<B: Backend> TrainingAdapter<B> {
 /// (`BaseLinear::Quant`) target is also a hard error: the merge needs full
 /// precision. Returns the number of sites merged and emits a summary
 /// [`TrainEvent::Warning`].
-pub fn merge_training_adapter<B: Backend>(
-    mmdit: &mut Mmdit<B>,
+pub fn merge_training_adapter(
+    mmdit: &mut Mmdit,
     path: &Path,
-    device: &B::Device,
+    device: &Device,
     sink: &mut dyn FnMut(TrainEvent),
 ) -> Result<usize> {
-    let adapter = TrainingAdapter::<B>::from_file(path, device)?;
+    let adapter = TrainingAdapter::from_file(path, device)?;
     let site_count = adapter.sites.len();
 
     // No scaling info at all (no per-site `.alpha`, no `__metadata__`
@@ -287,7 +286,7 @@ pub fn merge_training_adapter<B: Backend>(
 
     // Index the parsed sites by path; drain as we consume so leftovers = keys
     // that matched no base linear.
-    let mut by_path: BTreeMap<String, MergeSite<B>> = adapter
+    let mut by_path: BTreeMap<String, MergeSite> = adapter
         .sites
         .into_iter()
         .map(|s| (s.path.clone(), s))
@@ -360,10 +359,7 @@ fn down_prefix(name: &str) -> Option<String> {
 }
 
 /// Find the up factor paired with a down-factor `prefix`, trying both spellings.
-fn up_for_prefix<B: Backend>(
-    tensors: &BTreeMap<String, Tensor<B, 2>>,
-    prefix: &str,
-) -> Option<Tensor<B, 2>> {
+fn up_for_prefix(tensors: &BTreeMap<String, Tensor<2>>, prefix: &str) -> Option<Tensor<2>> {
     UP_SUFFIXES
         .iter()
         .find_map(|s| tensors.get(&format!("{prefix}{s}")).cloned())
@@ -431,9 +427,9 @@ fn metadata_scaling(path: &Path) -> Result<Option<f64>> {
 /// through unchanged; only the `nn.Sequential`-indexed projections (`tmlp.0` →
 /// `tmlp.fc1`, `tproj.1` → `tproj.fc`, `txtmlp.1`/`.3` → `txtmlp.fc1`/`fc2`) are
 /// rewritten.
-fn remap_site_path<B: Backend>(site: &str) -> String {
+fn remap_site_path(site: &str) -> String {
     let mut keyed = format!("{site}.weight");
-    for (pat, rep) in Mmdit::<B>::key_remap() {
+    for (pat, rep) in Mmdit::key_remap() {
         // key_remap patterns are fixed literals — a compile failure here is a
         // bug in key_remap, not user input.
         let re = Regex::new(pat).expect("Mmdit::key_remap has valid patterns");

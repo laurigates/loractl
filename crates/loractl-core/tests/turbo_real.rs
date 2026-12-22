@@ -21,15 +21,14 @@
 
 #![cfg(feature = "mmdit-real")]
 
-use burn::tensor::backend::{Backend, BackendTypes};
+use burn::tensor::Device;
 use burn::tensor::{Distribution, Element, Tensor, TensorData};
 use burn_store::{KeyRemapper, ModuleAdapter, ModuleSnapshot, PyTorchToBurnAdapter};
 use loractl_core::CastFloatsAdapter;
+use loractl_core::cpu_device;
 use loractl_core::fp8::load_fp8_snapshots;
 use loractl_core::mmdit::{Mmdit, MmditConfig};
 use std::path::Path;
-
-type B = burn::backend::NdArray;
 
 /// Trunk depth of the truncated proof (mirrors `mmdit_real.rs`).
 const LAYERS: usize = 2;
@@ -62,7 +61,7 @@ fn turbo_fp8_real_truncated_load_and_forward() {
     let retained: Vec<_> = snapshots
         .into_iter()
         .filter(|s| {
-            let p = s.full_path();
+            let p = s.name;
             !p.starts_with("blocks.") || p.starts_with("blocks.0.") || p.starts_with("blocks.1.")
         })
         .collect();
@@ -72,10 +71,10 @@ fn turbo_fp8_real_truncated_load_and_forward() {
         "truncated model-tensor count (sidecars are consumed, never emitted)"
     );
 
-    let device = Default::default();
-    let mut model = Mmdit::<B>::init(MmditConfig::krea2_truncated(LAYERS), &device);
+    let device = cpu_device();
+    let mut model = Mmdit::init(MmditConfig::krea2_truncated(LAYERS), &device);
     let remapper =
-        KeyRemapper::from_patterns(Mmdit::<B>::key_remap().to_vec()).expect("valid remap patterns");
+        KeyRemapper::from_patterns(Mmdit::key_remap().to_vec()).expect("valid remap patterns");
     let (retained, _) = remapper.remap(retained);
     // The same adapter chain `load_fp8_module` drives: the nn.Linear
     // transpose, then a cast to the backend float dtype (the real file's
@@ -112,25 +111,25 @@ fn turbo_fp8_real_truncated_load_and_forward() {
     // A seeded forward at the real widths (6144 features, 48/12 heads, the
     // full text-fusion transformer): fully finite output proves the dequant
     // + transpose + cast + apply pipeline end-to-end at scale.
-    B::seed(&device, 15);
+    device.seed(15);
     let cfg = MmditConfig::krea2_truncated(LAYERS);
     let (txtlen, imglen) = (2usize, 4usize);
     let imgdim = cfg.channels * cfg.patch * cfg.patch;
-    let img = Tensor::<B, 3>::random([1, imglen, imgdim], Distribution::Default, &device);
-    let context = Tensor::<B, 4>::random(
+    let img = Tensor::<3>::random([1, imglen, imgdim], Distribution::Default, &device);
+    let context = Tensor::<4>::random(
         [1, txtlen, cfg.txtlayers, cfg.txtdim],
         Distribution::Default,
         &device,
     );
-    let t = Tensor::<B, 1>::from_data(TensorData::new(vec![0.5f32], [1]), &device);
+    let t = Tensor::<1>::from_data(TensorData::new(vec![0.5f32], [1]), &device);
     // Text at the origin, image tokens on the 2×2 patch grid.
     let mut pos = vec![0.0f32; txtlen * 3];
     for i in 0..imglen {
         pos.extend([0.0, (i / 2) as f32, (i % 2) as f32]);
     }
-    let pos = Tensor::<B, 1>::from_data(TensorData::new(pos, [(txtlen + imglen) * 3]), &device)
+    let pos = Tensor::<1>::from_data(TensorData::new(pos, [(txtlen + imglen) * 3]), &device)
         .reshape([1, txtlen + imglen, 3]);
-    let mask = Tensor::<B, 2>::ones([1, txtlen + imglen], &device);
+    let mask = Tensor::<2>::ones([1, txtlen + imglen], &device);
 
     let out = model.forward(img, context, t, pos, mask);
     let vals: Vec<f32> = out.into_data().convert::<f32>().into_vec().unwrap();

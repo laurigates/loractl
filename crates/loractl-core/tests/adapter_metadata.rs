@@ -18,8 +18,6 @@
 //!    than compared against a golden that the exporter itself produced.
 //!
 //! Offline, no fixtures, milliseconds.
-
-use burn::backend::NdArray;
 use burn::module::Param;
 use burn::nn::{DropoutConfig, Linear};
 use burn::tensor::TensorData;
@@ -30,14 +28,13 @@ use loractl_core::config::{
     ModelVariant, OptimConfig, OutputConfig, Precision, Quant, ShiftMode, TargetSpec, TaskKind,
     TrainConfig,
 };
+use loractl_core::cpu_device;
 use loractl_core::dataset::{Bucket, DatasetEntry};
 use loractl_core::export::{ExportFormat, export_adapters, import_adapters};
 use loractl_core::metadata::{DatasetFacts, LoraMetadata, RunFacts, build_metadata, read_metadata};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
-
-type TB = NdArray;
 
 /// A unique temp dir, removed on drop (same convention as the other tests).
 struct TempDir(PathBuf);
@@ -62,18 +59,18 @@ impl Drop for TempDir {
 
 /// A two-delta adapter set with fixed weights (no RNG — every byte of the
 /// export is a function of the inputs).
-fn adapters() -> LoraAdapters<TB> {
-    let device = Default::default();
+fn adapters() -> LoraAdapters {
+    let device = cpu_device();
     let mut deltas = Vec::new();
     for scale in [1.0f32, -1.0] {
         let a: Vec<f32> = (0..8).map(|i| scale * i as f32 * 0.01).collect();
         let b: Vec<f32> = (0..12).map(|i| scale * i as f32 * -0.02).collect();
         deltas.push(LoraDelta {
-            lora_a: Linear::<TB> {
+            lora_a: Linear {
                 weight: Param::from_data(TensorData::new(a, [4, 2]), &device),
                 bias: None,
             },
-            lora_b: Linear::<TB> {
+            lora_b: Linear {
                 weight: Param::from_data(TensorData::new(b, [2, 6]), &device),
                 bias: None,
             },

@@ -22,15 +22,12 @@
 #![cfg(feature = "qwen-vae-real")]
 
 mod common;
-
-use burn::backend::NdArray;
 use burn::tensor::{Tensor, TensorData};
 use common::{cosine, max_abs_diff};
+use loractl_core::cpu_device;
 use loractl_core::qwen_vae::{QwenVae, QwenVaeConfig};
 use serde::Deserialize;
 use std::path::Path;
-
-type B = NdArray;
 
 const SAFETENSORS: &str = "tests/fixtures/qwen-vae-real/diffusion_pytorch_model.safetensors";
 const GOLDEN: &str = "tests/fixtures/qwen_vae_real_golden.json";
@@ -59,11 +56,11 @@ fn real_qwen_vae_encode_decode_matches_diffusers_golden() {
 
     let golden: Golden =
         serde_json::from_str(&std::fs::read_to_string(GOLDEN).unwrap()).expect("parse real golden");
-    let device = Default::default();
+    let device = cpu_device();
 
-    let mut model = QwenVae::<B>::init(QwenVaeConfig::qwen_image(), &device);
-    let remapper = KeyRemapper::from_patterns(QwenVae::<B>::key_remap().to_vec())
-        .expect("valid remap patterns");
+    let mut model = QwenVae::init(QwenVaeConfig::qwen_image(), &device);
+    let remapper =
+        KeyRemapper::from_patterns(QwenVae::key_remap().to_vec()).expect("valid remap patterns");
     let mut store = SafetensorsStore::from_file(SAFETENSORS).remap(remapper);
     let result = model.load_from(&mut store).expect("safetensors load");
 
@@ -83,7 +80,7 @@ fn real_qwen_vae_encode_decode_matches_diffusers_golden() {
         result.applied.len()
     );
 
-    let input = Tensor::<B, 1>::from_data(
+    let input = Tensor::<1>::from_data(
         TensorData::new(golden.input.clone(), [golden.input.len()]),
         &device,
     )
@@ -106,7 +103,7 @@ fn real_qwen_vae_encode_decode_matches_diffusers_golden() {
     eprintln!("real encode: max|Δ| = {enc_diff:e}, cosine = {enc_cos:.8}");
 
     // Decode parity from the GOLDEN latent (isolated from encode drift).
-    let golden_latent = Tensor::<B, 1>::from_data(
+    let golden_latent = Tensor::<1>::from_data(
         TensorData::new(golden.latent_norm.clone(), [golden.latent_norm.len()]),
         &device,
     )

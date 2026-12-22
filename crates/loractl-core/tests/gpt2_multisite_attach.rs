@@ -10,16 +10,12 @@
 //! Pure forward parity: plain (no-autodiff) backend, no freezing needed, reuses
 //! the checked-in parity fixture. Also exercises `injectable_sites` +
 //! `build_adapters` end to end.
-
-use burn::backend::NdArray;
 use burn::tensor::{Int, Tensor, TensorData};
 use loractl_core::adapters::build_adapters;
 use loractl_core::config::{LoraConfig, TargetSpec};
+use loractl_core::cpu_device;
 use loractl_core::gpt2::{Gpt2, Gpt2Config};
 use serde::Deserialize;
-
-/// Plain (no-autodiff) CPU backend — a pure forward-parity check.
-type B = NdArray;
 
 const GOLDEN: &str = include_str!("fixtures/gpt2_tiny_golden.json");
 const SAFETENSORS: &str = "tests/fixtures/tiny-gpt2/model.safetensors";
@@ -31,12 +27,12 @@ struct Golden {
     logits_shape: Vec<usize>,
 }
 
-fn load_tiny() -> Gpt2<B> {
+fn load_tiny() -> Gpt2 {
     use burn_store::{KeyRemapper, ModuleSnapshot, SafetensorsStore};
 
-    let device = Default::default();
-    let mut model = Gpt2::<B>::init(Gpt2Config::tiny(), &device);
-    let remapper = KeyRemapper::from_patterns(Gpt2::<B>::layernorm_key_remap().to_vec())
+    let device = cpu_device();
+    let mut model = Gpt2::init(Gpt2Config::tiny(), &device);
+    let remapper = KeyRemapper::from_patterns(Gpt2::layernorm_key_remap().to_vec())
         .expect("valid remap patterns");
     let mut store = SafetensorsStore::from_file(SAFETENSORS)
         .allow_partial(true)
@@ -49,7 +45,7 @@ fn load_tiny() -> Gpt2<B> {
 #[test]
 fn zero_init_adapters_at_all_sites_are_a_noop() {
     let golden: Golden = serde_json::from_str(GOLDEN).expect("parse golden");
-    let device = Default::default();
+    let device = cpu_device();
     let model = load_tiny();
 
     // Attach zero-init deltas at every injectable site.
@@ -72,7 +68,7 @@ fn zero_init_adapters_at_all_sites_are_a_noop() {
     );
 
     let seq = golden.input_ids.len();
-    let ids = Tensor::<B, 1, Int>::from_data(TensorData::new(golden.input_ids, [seq]), &device)
+    let ids = Tensor::<1, Int>::from_data(TensorData::new(golden.input_ids, [seq]), &device)
         .reshape([1, seq]);
 
     let adapted = model.forward_with_adapters(ids, &set);

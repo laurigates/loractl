@@ -32,17 +32,14 @@
 //! `BaseLinear::Quant` arm are the surface to re-evaluate and likely delete.
 
 use crate::config::Quant;
-use burn::backend::Autodiff;
-use burn::backend::NdArray;
 use burn::backend::autodiff::checkpoint::base::Checkpointer;
 use burn::backend::autodiff::checkpoint::strategy::CheckpointStrategy;
 use burn::backend::autodiff::grads::Gradients;
 use burn::backend::autodiff::ops::{Backward, Ops, OpsKind, unary};
-use burn::tensor::backend::Backend;
-use burn::tensor::quantization::{
-    QTensorPrimitive, QuantLevel, QuantMode, QuantParam, QuantScheme, QuantValue,
-};
-use burn::tensor::{Tensor, TensorPrimitive};
+use burn::backend::tensor::{FloatTensor, QuantizedTensor};
+use burn::backend::{Autodiff, Backend, Dispatch, TensorMetadata, backend_extension};
+use burn::tensor::quantization::{QuantMode, QuantScheme, QuantValue, ScaleDtype};
+use burn::tensor::{Device, Tensor};
 
 /// Contiguous elements per quantization block, along the **input** dimension
 /// of a weight held in file layout `[d_out, d_in]` — the GGML-Q8_0 /
@@ -58,11 +55,13 @@ pub const QUANT_BLOCK: usize = 32;
 /// 0 for both). Built on the backend's own `default_scheme` so the *storage*
 /// layout stays backend-appropriate (packed u32 on cubecl/cuda — the generic
 /// `PackedU32` packs 8 int4 or 4 int8 per word — native i8 on ndarray).
-pub fn quant_scheme<B: Backend>(value: QuantValue) -> QuantScheme {
-    <B::QuantizedTensorPrimitive as QTensorPrimitive>::default_scheme()
+pub fn quant_scheme(value: QuantValue, device: &Device) -> QuantScheme {
+    device
+        .settings()
+        .quantization
+        .scheme
         .with_value(value)
-        .with_level(QuantLevel::block([1, QUANT_BLOCK as u8]))
-        .with_param(QuantParam::F32)
+        .per_block([1, QUANT_BLOCK as u8], ScaleDtype::F32)
         .with_mode(QuantMode::Symmetric)
 }
 
@@ -71,14 +70,15 @@ pub fn quant_scheme<B: Backend>(value: QuantValue) -> QuantScheme {
 /// Panics when `d_in` does not divide into blocks: that is a
 /// module-construction programmer error, and mis-aligned blocks would silently
 /// mis-scale every row.
-pub fn quantize_linear_weight<B: Backend>(weight: Tensor<B, 2>, value: QuantValue) -> Tensor<B, 2> {
+pub fn quantize_linear_weight(weight: Tensor<2>, value: QuantValue) -> Tensor<2> {
     let [d_out, d_in] = weight.dims();
     assert!(
         d_in % QUANT_BLOCK == 0,
         "linear weight [{d_out}, {d_in}]: the input dim must be a multiple of the quant block \
          ({QUANT_BLOCK})"
     );
-    weight.quantize_dynamic(&quant_scheme::<B>(value))
+    let scheme = quant_scheme(value, &weight.device());
+    weight.quantize_dynamic(&scheme)
 }
 
 /// Row-chunk layout for a `[d_out, d_in]` weight under a dequant-transient
@@ -127,11 +127,11 @@ pub fn dequant_chunk_rows(d_out: usize, d_in: usize, chunk_bytes: u64) -> Vec<us
 /// way; pinned in `tests/quant.rs`). A single-chunk layout takes the exact
 /// [`quantize_linear_weight`] path (no `narrow`), so the default threshold is
 /// byte-identical to the unchunked code.
-pub fn quantize_linear_weight_chunked<B: Backend>(
-    weight: Tensor<B, 2>,
+pub fn quantize_linear_weight_chunked(
+    weight: Tensor<2>,
     value: QuantValue,
     chunk_bytes: u64,
-) -> Vec<Tensor<B, 2>> {
+) -> Vec<Tensor<2>> {
     let [d_out, d_in] = weight.dims();
     let rows = dequant_chunk_rows(d_out, d_in, chunk_bytes);
     if rows.len() == 1 {
@@ -164,100 +164,74 @@ pub fn quant_value(q: Quant) -> Option<QuantValue> {
 /// The one quantized compute primitive the trainer needs: `x · dequant(wq)ᵀ`
 /// with the weight treated as a constant.
 ///
-/// The default body serves every real (non-autodiff) backend: dequantize to
-/// f32 (a real kernel on cubecl backends), transpose (a free view), stock
-/// matmul. `Autodiff` overrides it with the custom-op route documented in
-/// the module docs — do NOT "simplify" that override back to this body; the
-/// module docs explain the ~49 GB retention trap that would reintroduce.
+/// The default body serves every real backend. `Autodiff` overrides it with
+/// the custom-op route documented in the module docs — do NOT "simplify" that
+/// override back to this body.
+#[backend_extension(
+    NdArray,
+    Flex: cfg(feature = "flex"),
+    Cube: cfg(any(feature = "cuda", feature = "wgpu", feature = "cpu")),
+    Autodiff
+)]
 pub trait QuantBackend: Backend {
-    /// `out[n, d_out] = x[n, d_in] · dequant(wq[d_out, d_in])ᵀ`; `wq` is a
-    /// frozen constant — no gradient ever flows to it.
-    fn quant_matmul_t(x: Tensor<Self, 2>, wq: &Tensor<Self, 2>) -> Tensor<Self, 2> {
-        x.matmul(wq.clone().dequantize().transpose())
+    /// `out[n, d_out] = x[n, d_in] · dequant(wq[d_out, d_in])ᵀ`.
+    fn quant_matmul_t(x: FloatTensor<Self>, wq: QuantizedTensor<Self>) -> FloatTensor<Self> {
+        let w = Self::dequantize(wq, x.dtype().into());
+        Self::float_matmul(x, Self::float_transpose(w))
     }
 }
 
-impl QuantBackend for NdArray {}
-
-#[cfg(feature = "wgpu")]
-impl QuantBackend for burn::backend::Wgpu {}
-
-// `Wgpu<f16>` is a distinct concrete backend from the default `Wgpu` (f32) —
-// the M13 half-precision path (`compute.precision: f16`) and the
-// `trace_f16_forward` diagnostic run the *non-autodiff* forward directly on it,
-// so it needs its own impl (the `Autodiff<Wgpu<f16>>` training path is already
-// covered by the blanket `Autodiff` impl below). The default `quant_matmul_t`
-// (dequantize + matmul) is dtype-generic over cubecl float elements.
-#[cfg(feature = "wgpu")]
-impl QuantBackend for burn::backend::Wgpu<burn::tensor::f16> {}
-
-#[cfg(feature = "cuda")]
-impl QuantBackend for burn::backend::Cuda {}
-
-// candle has no quantized ops in burn 0.21; the config guard matrix keeps
-// this arm unreachable (quant is ndarray/cuda-only), and the default body's
-// missing q-ops fail loudly if it is ever reached anyway. The bf16 variant
-// is a distinct concrete backend (like `Wgpu<f16>` above) and needs its own
-// impl for the #134 block-checkpointed path's `InnerBackend: QuantBackend`
-// bound.
-#[cfg(feature = "candle")]
 #[allow(deprecated)]
-impl QuantBackend for burn::backend::Candle {}
-#[cfg(feature = "candle")]
-#[allow(deprecated)]
-impl QuantBackend for burn::backend::Candle<burn::tensor::bf16> {}
+impl QuantBackend for burn::backend::NdArray {}
+#[cfg(feature = "flex")]
+impl QuantBackend for burn::backend::Flex {}
+#[cfg(any(feature = "cuda", feature = "wgpu", feature = "cpu"))]
+impl QuantBackend for burn::backend::Cube {}
 
-impl<B: Backend, C: CheckpointStrategy> QuantBackend for Autodiff<B, C> {
-    fn quant_matmul_t(x: Tensor<Self, 2>, wq: &Tensor<Self, 2>) -> Tensor<Self, 2> {
-        /// See the module docs: dequant-in-both-passes, weight-as-constant.
-        #[derive(Debug)]
-        struct QuantMatmulT;
+/// See the module docs: dequant-in-both-passes, weight-as-constant.
+#[derive(Debug)]
+struct QuantMatmulT;
 
-        impl<B: Backend> Backward<B, 1> for QuantMatmulT {
-            /// The quantized weight primitive — Arc-backed handle onto the
-            /// already-resident int8 buffer, so retaining it costs nothing.
-            type State = B::QuantizedTensorPrimitive;
+impl<B: Backend> Backward<B, 1> for QuantMatmulT {
+    /// The quantized weight primitive — Arc-backed handle onto the
+    /// already-resident int8 buffer, so retaining it costs nothing.
+    type State = QuantizedTensor<B>;
 
-            fn backward(
-                self,
-                ops: Ops<Self::State, 1>,
-                grads: &mut Gradients,
-                _checkpointer: &mut Checkpointer,
-            ) {
-                let wq = ops.state;
-                unary::<B, _>(ops.parents, ops.node, grads, |grad| {
-                    // grad_x[n, d_in] = grad_out[n, d_out] · dequant(wq)[d_out, d_in]
-                    // — the dequantized f32 weight is transient here exactly
-                    // as it is in the forward.
-                    let w = B::dequantize(wq, burn::tensor::FloatDType::F32);
-                    B::float_matmul(grad, w)
-                });
-            }
-        }
+    fn backward(
+        self,
+        ops: Ops<Self::State, 1>,
+        grads: &mut Gradients,
+        _checkpointer: &mut Checkpointer,
+    ) {
+        let wq = ops.state;
+        unary::<B, _>(ops.parents, ops.node, grads, |grad| {
+            // grad_x[n, d_in] = grad_out[n, d_out] · dequant(wq)[d_out, d_in]
+            let w = B::dequantize(wq, grad.dtype().into());
+            B::float_matmul(grad, w)
+        });
+    }
+}
 
-        let TensorPrimitive::Float(x) = x.into_primitive() else {
-            unreachable!("activations are float tensors")
-        };
-        let wq = match wq.clone().into_primitive() {
-            TensorPrimitive::QFloat(q) => q,
-            TensorPrimitive::Float(_) => {
-                panic!("quant_matmul_t requires a quantized weight — see quantize_linear_weight")
-            }
-        };
-
-        // Forward on the inner backend: the f32 weight is dropped as soon as
-        // the matmul completes.
-        let w = B::dequantize(wq.clone(), burn::tensor::FloatDType::F32);
-        let out = B::float_matmul(x.primitive.clone(), B::float_transpose(w));
-
-        let out = match QuantMatmulT
-            .prepare::<C>([x.node.clone()])
-            .compute_bound()
-            .stateful()
-        {
+impl<B: QuantBackend, C: CheckpointStrategy> QuantBackend for Autodiff<B, C> {
+    fn quant_matmul_t(x: FloatTensor<Self>, wq: QuantizedTensor<Self>) -> FloatTensor<Self> {
+        let (x, node) = x.into_parts();
+        let out = B::quant_matmul_t(x, wq.clone());
+        match QuantMatmulT.prepare::<C>([node]).compute_bound().stateful() {
             OpsKind::Tracked(prep) => prep.finish(wq, out),
             OpsKind::UnTracked(prep) => prep.finish(out),
-        };
-        Tensor::from_primitive(TensorPrimitive::Float(out))
+        }
     }
+}
+
+/// `x · dequant(wq)ᵀ` on whichever backend `x` lives on; `wq` is a frozen
+/// constant — no gradient ever flows to it.
+pub fn quant_matmul_t(x: Tensor<2>, wq: &Tensor<2>) -> Tensor<2> {
+    assert!(
+        !wq.dtype().is_float(),
+        "quant_matmul_t requires a quantized weight — see quantize_linear_weight"
+    );
+    Tensor::from_dispatch(<Dispatch as QuantBackend>::quant_matmul_t(
+        x.into_dispatch(),
+        wq.clone().into_dispatch(),
+    ))
 }

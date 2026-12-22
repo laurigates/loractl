@@ -50,10 +50,9 @@ fn main() -> anyhow::Result<()> {
 #[cfg(feature = "wgpu")]
 mod run {
     use anyhow::{Context, Result, bail};
-    use burn::backend::{Autodiff, NdArray, Wgpu};
     use burn::module::Module;
     use burn::optim::GradientsParams;
-    use burn::tensor::backend::{AutodiffBackend, Backend};
+    use burn::tensor::Device;
     use burn::tensor::{Element, Tensor, TensorData};
     use burn_store::{
         KeyRemapper, ModuleAdapter, ModuleSnapshot, PyTorchToBurnAdapter, SafetensorsStore,
@@ -75,10 +74,10 @@ mod run {
             .collect()
     }
 
-    fn load_mmdit<B: Backend>(base: &Path, device: &B::Device) -> Result<Mmdit<B>> {
+    fn load_mmdit(base: &Path, device: &Device) -> Result<Mmdit> {
         let cfg = MmditConfig::tiny_krea2();
-        let mut mmdit = Mmdit::<B>::init(cfg, device);
-        let remapper = KeyRemapper::from_patterns(Mmdit::<B>::key_remap().to_vec()).unwrap();
+        let mut mmdit = Mmdit::init(cfg, device);
+        let remapper = KeyRemapper::from_patterns(Mmdit::key_remap().to_vec()).unwrap();
         let mut store = SafetensorsStore::from_file(base.join("raw.safetensors"))
             .remap(remapper)
             // Bridge BaseLinear's `Plain`/`Quant` enum-variant path segment
@@ -97,7 +96,7 @@ mod run {
 
     fn verify_load(base: &Path) -> Result<()> {
         println!("loading on ndarray f32 (reference)...");
-        let cpu: Mmdit<NdArray> = load_mmdit(base, &Default::default())?;
+        let cpu: Mmdit = load_mmdit(base, &Default::default())?;
         println!("loading on wgpu f32...");
         let gpu: Mmdit<Wgpu> = load_mmdit(base, &Default::default())?;
 
@@ -142,8 +141,8 @@ mod run {
     }
 
     /// Random-init forward+backward on one backend; no file I/O at all.
-    fn no_load_step<AB: AutodiffBackend + QuantBackend>(label: &str) -> Result<()> {
-        no_load_step_on::<AB>(label, r"blocks\.", false)
+    fn no_load_step(label: &str) -> Result<()> {
+        no_load_step_on(label, r"blocks\.", false)
     }
 
     /// (site path, max |grad A|, max |grad B|) per adapter site.
@@ -153,14 +152,10 @@ mod run {
     /// input optionally tracked; returns per-site (path, max|dA|, max|dB|)
     /// so the input-tracking workaround can be verified *numerically*
     /// against CPU ground truth, not just for finiteness.
-    fn loaded_step<AB: AutodiffBackend + QuantBackend>(
-        base: &Path,
-        input_grad: bool,
-        loss_scale: f32,
-    ) -> Result<(f32, SiteGrads)> {
-        let device = AB::Device::default();
+    fn loaded_step(base: &Path, input_grad: bool, loss_scale: f32) -> Result<(f32, SiteGrads)> {
+        let device = Device::default();
         let patch = MmditConfig::tiny_krea2().patch;
-        let mmdit: Mmdit<AB> = load_mmdit(base, &device)?;
+        let mmdit: Mmdit = load_mmdit(base, &device)?;
         let mmdit = mmdit.no_grad();
 
         let lora = LoraConfig {
@@ -174,7 +169,7 @@ mod run {
             }],
         };
         let sites = mmdit.injectable_sites();
-        let mut set = build_adapters::<AB>(&sites, &lora, &device);
+        let mut set = build_adapters(&sites, &lora, &device);
         for (i, delta) in set.deltas.iter_mut().enumerate() {
             let [d_in, rank] = delta.lora_a.weight.dims();
             let vals: Vec<f32> = det_vals(d_in * rank, 100 + i as u32)
@@ -188,7 +183,7 @@ mod run {
         }
 
         let (b, z, h, w) = (1usize, 4usize, 8usize, 8usize);
-        let latent = Tensor::<AB, 4>::from_data(
+        let latent = Tensor::<4>::from_data(
             TensorData::new(det_vals(b * z * h * w, 7), [b, z, h, w]),
             &device,
         );
@@ -197,11 +192,11 @@ mod run {
         } else {
             latent
         };
-        let cond = Tensor::<AB, 4>::from_data(
+        let cond = Tensor::<4>::from_data(
             TensorData::new(det_vals(16 * 2 * 32, 11), [b, 16, 2, 32]),
             &device,
         );
-        let eps = Tensor::<AB, 4>::from_data(
+        let eps = Tensor::<4>::from_data(
             TensorData::new(det_vals(b * z * h * w, 13), [b, z, h, w]),
             &device,
         );
@@ -210,9 +205,9 @@ mod run {
         let target = patchify(eps - latent, patch);
         let img = patchify(xt, patch);
         let (gh, gw) = (h / patch, w / patch);
-        let pos = krea2_positions::<AB>(16, gh, gw, b, &device);
+        let pos = krea2_positions(16, gh, gw, b, &device);
         let mask = Tensor::ones([b, 16 + gh * gw], &device);
-        let t = Tensor::<AB, 1>::from_data(TensorData::new(vec![t_frac; b], [b]), &device);
+        let t = Tensor::<1>::from_data(TensorData::new(vec![t_frac; b], [b]), &device);
 
         let pred = mmdit.forward_with_adapters(img, cond, t, pos, mask, &set);
         let diff = pred - target;
@@ -230,7 +225,7 @@ mod run {
         for (delta, site) in set.deltas.iter().zip(&set.targets) {
             let m = |id| {
                 grads
-                    .get::<AB::InnerBackend, 2>(id)
+                    .get::<2>(id)
                     .map(|g| {
                         g.abs()
                             .max()
@@ -254,7 +249,7 @@ mod run {
 
     fn workaround(base: &Path) -> Result<()> {
         println!("ndarray f32 (ground truth), input tracked, S=16384...");
-        let (loss_cpu, g_cpu) = loaded_step::<Autodiff<NdArray>>(base, true, 16384.0)?;
+        let (loss_cpu, g_cpu) = loaded_step(base, true, 16384.0)?;
         println!("wgpu f32, input tracked, S=16384...");
         let (loss_32t, g_32t) = loaded_step::<Autodiff<Wgpu>>(base, true, 16384.0)?;
         println!("wgpu f16, input tracked, S=16384...");
@@ -295,16 +290,12 @@ mod run {
         Ok(())
     }
 
-    fn no_load_step_on<AB: AutodiffBackend + QuantBackend>(
-        label: &str,
-        pattern: &str,
-        input_grad: bool,
-    ) -> Result<()> {
-        let device = AB::Device::default();
-        AB::seed(&device, 42);
+    fn no_load_step_on(label: &str, pattern: &str, input_grad: bool) -> Result<()> {
+        let device = Device::default();
+        device.seed(42);
         let cfg = MmditConfig::tiny_krea2();
         let patch = cfg.patch;
-        let mmdit = Mmdit::<AB>::init(cfg, &device).no_grad();
+        let mmdit = Mmdit::init(cfg, &device).no_grad();
 
         let lora = LoraConfig {
             rank: 4,
@@ -317,7 +308,7 @@ mod run {
             }],
         };
         let sites = mmdit.injectable_sites();
-        let mut set = build_adapters::<AB>(&sites, &lora, &device);
+        let mut set = build_adapters(&sites, &lora, &device);
         for (i, delta) in set.deltas.iter_mut().enumerate() {
             let [d_in, rank] = delta.lora_a.weight.dims();
             let vals: Vec<f32> = det_vals(d_in * rank, 100 + i as u32)
@@ -331,7 +322,7 @@ mod run {
         }
 
         let (b, z, h, w) = (1usize, 4usize, 8usize, 8usize);
-        let latent = Tensor::<AB, 4>::from_data(
+        let latent = Tensor::<4>::from_data(
             TensorData::new(det_vals(b * z * h * w, 7), [b, z, h, w]),
             &device,
         );
@@ -340,11 +331,11 @@ mod run {
         } else {
             latent
         };
-        let cond = Tensor::<AB, 4>::from_data(
+        let cond = Tensor::<4>::from_data(
             TensorData::new(det_vals(16 * 2 * 32, 11), [b, 16, 2, 32]),
             &device,
         );
-        let eps = Tensor::<AB, 4>::from_data(
+        let eps = Tensor::<4>::from_data(
             TensorData::new(det_vals(b * z * h * w, 13), [b, z, h, w]),
             &device,
         );
@@ -353,9 +344,9 @@ mod run {
         let target = patchify(eps - latent.clone(), patch);
         let img = patchify(xt, patch);
         let (gh, gw) = (h / patch, w / patch);
-        let pos = krea2_positions::<AB>(16, gh, gw, b, &device);
+        let pos = krea2_positions(16, gh, gw, b, &device);
         let mask = Tensor::ones([b, 16 + gh * gw], &device);
-        let t = Tensor::<AB, 1>::from_data(TensorData::new(vec![t_frac; b], [b]), &device);
+        let t = Tensor::<1>::from_data(TensorData::new(vec![t_frac; b], [b]), &device);
 
         let pred = mmdit.forward_with_adapters(img, cond, t, pos, mask, &set);
         let diff = pred - target;
@@ -394,7 +385,7 @@ mod run {
         let (mut n_grads, mut n_nan) = (0usize, 0usize);
         for delta in set.deltas.iter() {
             for id in [delta.lora_a.weight.id, delta.lora_b.weight.id] {
-                if let Some(g) = grads.get::<AB::InnerBackend, 2>(id) {
+                if let Some(g) = grads.get::<2>(id) {
                     n_grads += 1;
                     let m: f32 = g
                         .abs()
@@ -419,12 +410,12 @@ mod run {
     /// Stage-level localization: loss on each trace stage separately, then
     /// backward to the *inputs* (img/context/t require_grad). The earliest
     /// stage whose input grads NaN bounds the broken op.
-    fn stages<AB: AutodiffBackend + QuantBackend>(label: &str) -> Result<()> {
-        let device = AB::Device::default();
-        AB::seed(&device, 42);
+    fn stages(label: &str) -> Result<()> {
+        let device = Device::default();
+        device.seed(42);
         let cfg = MmditConfig::tiny_krea2();
         let patch = cfg.patch;
-        let mmdit = Mmdit::<AB>::init(cfg, &device).no_grad();
+        let mmdit = Mmdit::init(cfg, &device).no_grad();
 
         let (b, z, h, w) = (1usize, 4usize, 8usize, 8usize);
         let (gh, gw) = (h / patch, w / patch);
@@ -438,19 +429,19 @@ mod run {
             "output",
         ] {
             // Fresh graph per stage (backward consumes it).
-            let latent = Tensor::<AB, 4>::from_data(
+            let latent = Tensor::<4>::from_data(
                 TensorData::new(det_vals(b * z * h * w, 7), [b, z, h, w]),
                 &device,
             );
             let img = patchify(latent, patch).require_grad();
-            let context = Tensor::<AB, 4>::from_data(
+            let context = Tensor::<4>::from_data(
                 TensorData::new(det_vals(16 * 2 * 32, 11), [b, 16, 2, 32]),
                 &device,
             )
             .require_grad();
-            let t = Tensor::<AB, 1>::from_data(TensorData::new(vec![0.5f32; b], [b]), &device)
+            let t = Tensor::<1>::from_data(TensorData::new(vec![0.5f32; b], [b]), &device)
                 .require_grad();
-            let pos = krea2_positions::<AB>(16, gh, gw, b, &device);
+            let pos = krea2_positions(16, gh, gw, b, &device);
             let mask = Tensor::ones([b, 16 + gh * gw], &device);
 
             let trace = mmdit.forward_trace(img.clone(), context.clone(), t.clone(), pos, mask);
@@ -522,13 +513,13 @@ mod run {
                 verify_load(&base)
             }
             Some("no-load") => {
-                no_load_step::<Autodiff<NdArray>>("ndarray f32")?;
+                no_load_step("ndarray f32")?;
                 no_load_step::<Autodiff<Wgpu<burn::tensor::f16>>>("wgpu f16")?;
                 no_load_step::<Autodiff<Wgpu>>("wgpu f32")?;
                 Ok(())
             }
             Some("stages") => {
-                stages::<Autodiff<NdArray>>("ndarray f32")?;
+                stages("ndarray f32")?;
                 stages::<Autodiff<Wgpu>>("wgpu f32")?;
                 stages::<Autodiff<Wgpu<burn::tensor::f16>>>("wgpu f16")?;
                 Ok(())
@@ -543,11 +534,7 @@ mod run {
                 ] {
                     for ig in [true, false] {
                         let tag = if ig { "igrad" } else { "     " };
-                        no_load_step_on::<Autodiff<NdArray>>(
-                            &format!("cpu  {tag} {name}"),
-                            pat,
-                            ig,
-                        )?;
+                        no_load_step_on(&format!("cpu  {tag} {name}"), pat, ig)?;
                         no_load_step_on::<Autodiff<Wgpu>>(&format!("wgpu {tag} {name}"), pat, ig)?;
                     }
                 }

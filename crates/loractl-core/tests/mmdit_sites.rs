@@ -6,8 +6,9 @@
 //! delegation to it. Path strings and ORDER are additionally pinned against
 //! `base_linears_mut` by `tests/quant_mmdit.rs`.
 
-use loractl_core::NdArray;
+use loractl_core::Device;
 use loractl_core::config::ModelVariant;
+use loractl_core::cpu_device;
 use loractl_core::mmdit::{Mmdit, MmditConfig};
 
 /// The real-architecture site count, computed from the config's own
@@ -39,9 +40,9 @@ fn krea2_config_sites_are_seven_per_layer() {
 /// would allocate the ~12.8B model).
 #[test]
 fn model_sites_delegate_to_config_sites() {
-    let device = Default::default();
+    let device = cpu_device();
     let cfg = MmditConfig::tiny_krea2();
-    let model = Mmdit::<NdArray>::init(cfg.clone(), &device);
+    let model = Mmdit::init(cfg.clone(), &device);
     let from_model: Vec<_> = model
         .injectable_sites()
         .into_iter()

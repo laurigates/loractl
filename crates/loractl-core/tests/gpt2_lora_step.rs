@@ -18,18 +18,14 @@
 //!
 //! Offline and always-run: it reuses the same checked-in fixture as the parity
 //! test.
-
-use burn::backend::{Autodiff, NdArray};
 use burn::nn::loss::CrossEntropyLossConfig;
-use burn::optim::{AdamConfig, GradientsParams, Optimizer};
+use burn::optim::{AdamConfig, GradientsParams};
 use burn::tensor::{Int, Tensor, TensorData};
 use loractl_core::adapters::LoraAdapters;
+use loractl_core::cpu_device;
 use loractl_core::gpt2::{Gpt2, Gpt2Config};
 use loractl_core::lora::LoraDelta;
 use serde::Deserialize;
-
-/// Autodiff-wrapped CPU backend — a real training step needs gradients.
-type AB = Autodiff<NdArray>;
 
 const GOLDEN: &str = include_str!("fixtures/gpt2_tiny_golden.json");
 const SAFETENSORS: &str = "tests/fixtures/tiny-gpt2/model.safetensors";
@@ -49,13 +45,13 @@ struct Golden {
 /// unmodified base means freezing that base — the standard LoRA setup, and what
 /// a future GPT-2 trainer will do. Freezing is what makes the "base site weight
 /// gets no gradient" assertion below true.
-fn load_tiny() -> Gpt2<AB> {
+fn load_tiny() -> Gpt2 {
     use burn::module::Module;
     use burn_store::{KeyRemapper, ModuleSnapshot, SafetensorsStore};
 
-    let device = Default::default();
-    let mut model = Gpt2::<AB>::init(Gpt2Config::tiny(), &device);
-    let remapper = KeyRemapper::from_patterns(Gpt2::<AB>::layernorm_key_remap().to_vec())
+    let device = cpu_device().autodiff();
+    let mut model = Gpt2::init(Gpt2Config::tiny(), &device);
+    let remapper = KeyRemapper::from_patterns(Gpt2::layernorm_key_remap().to_vec())
         .expect("valid remap patterns");
     let mut store = SafetensorsStore::from_file(SAFETENSORS)
         .allow_partial(true)
@@ -65,8 +61,8 @@ fn load_tiny() -> Gpt2<AB> {
     model.no_grad()
 }
 
-fn input_ids(device: &burn::tensor::Device<AB>) -> Tensor<AB, 2, Int> {
-    Tensor::<AB, 1, Int>::from_data(
+fn input_ids(device: &burn::tensor::Device) -> Tensor<2, Int> {
+    Tensor::<1, Int>::from_data(
         TensorData::new(INPUT_IDS.to_vec(), [INPUT_IDS.len()]),
         device,
     )
@@ -75,9 +71,9 @@ fn input_ids(device: &burn::tensor::Device<AB>) -> Tensor<AB, 2, Int> {
 
 /// Build a one-delta adapter set targeting block 0's `c_attn` (`n_embd ->
 /// 3·n_embd`, sized from the tiny config).
-fn single_c_attn_adapters(device: &burn::tensor::Device<AB>) -> LoraAdapters<AB> {
+fn single_c_attn_adapters(device: &burn::tensor::Device) -> LoraAdapters {
     let e = Gpt2Config::tiny().n_embd;
-    let delta = LoraDelta::<AB>::new(
+    let delta = LoraDelta::new(
         e,
         3 * e,
         /* rank */ 4,
@@ -93,7 +89,7 @@ fn single_c_attn_adapters(device: &burn::tensor::Device<AB>) -> LoraAdapters<AB>
 
 #[test]
 fn lora_attach_one_step_on_loaded_gpt2() {
-    let device = Default::default();
+    let device = cpu_device().autodiff();
     let golden: Golden = serde_json::from_str(GOLDEN).expect("parse golden");
     let model = load_tiny();
     let ids = input_ids(&device);
@@ -123,7 +119,7 @@ fn lora_attach_one_step_on_loaded_gpt2() {
 
     // --- One real training step on the adapter set. ---
     // Cross-entropy against an arbitrary fixed target sequence.
-    let targets = Tensor::<AB, 1, Int>::from_data(
+    let targets = Tensor::<1, Int>::from_data(
         TensorData::new(vec![1i64, 2, 3, 4, 5, 6, 7, 8], [s]),
         &device,
     );
@@ -159,7 +155,7 @@ fn lora_attach_one_step_on_loaded_gpt2() {
 
     // One Adam step on the adapter set only — trains the deltas, leaves the base
     // model untouched. Must complete without panic.
-    let mut optim = AdamConfig::new().init::<AB, LoraAdapters<AB>>();
+    let mut optim = AdamConfig::new().init();
     let grad_params = GradientsParams::from_grads(grads, &set);
     set = optim.step(1e-3, set, grad_params);
 

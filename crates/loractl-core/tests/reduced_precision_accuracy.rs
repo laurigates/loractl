@@ -19,15 +19,13 @@
 //! beyond a magic constant: the deviation must be non-zero (quantization
 //! actually moved the output) and int4's must strictly exceed int8's (a coarser
 //! base is measurably worse — a relationship no mis-set threshold can fake).
-
-use burn::backend::NdArray;
+use burn::tensor::Device;
 use burn::tensor::quantization::QuantValue;
 use burn::tensor::{Tensor, TensorData};
 use loractl_core::accuracy::{RelGate, rel_deviation};
+use loractl_core::cpu_device;
 use loractl_core::fp8::e4m3fn_lut;
-use loractl_core::quant::{QuantBackend, quantize_linear_weight};
-
-type Cpu = NdArray;
+use loractl_core::quant::{quant_matmul_t, quantize_linear_weight};
 
 const INT8_GOLDEN: &str = "tests/fixtures/quant_int8_golden.json";
 const INT4_GOLDEN: &str = "tests/fixtures/quant_int4_golden.json";
@@ -87,14 +85,11 @@ fn inputs(path: &str) -> Inputs {
     }
 }
 
-fn tensor<B: burn::tensor::backend::Backend>(
-    (flat, shape): &(Vec<f32>, [usize; 2]),
-    device: &B::Device,
-) -> Tensor<B, 2> {
+fn tensor((flat, shape): &(Vec<f32>, [usize; 2]), device: &Device) -> Tensor<2> {
     Tensor::from_data(TensorData::new(flat.clone(), *shape), device)
 }
 
-fn to_vec(t: Tensor<Cpu, 2>) -> Vec<f32> {
+fn to_vec(t: Tensor<2>) -> Vec<f32> {
     t.into_data().into_vec::<f32>().unwrap()
 }
 
@@ -103,13 +98,13 @@ fn to_vec(t: Tensor<Cpu, 2>) -> Vec<f32> {
 /// weight). This isolates the *weight-quantization* error propagated to the
 /// output — nothing else differs between the two forwards.
 fn quant_deviation(inp: &Inputs, value: QuantValue) -> f32 {
-    let device = Default::default();
-    let w = tensor::<Cpu>(&inp.w, &device);
-    let x = tensor::<Cpu>(&inp.x, &device);
+    let device = cpu_device();
+    let w = tensor(&inp.w, &device);
+    let x = tensor(&inp.x, &device);
 
     let oracle = to_vec(x.clone().matmul(w.clone().transpose()));
     let wq = quantize_linear_weight(w, value);
-    let ours = to_vec(Cpu::quant_matmul_t(x, &wq));
+    let ours = to_vec(quant_matmul_t(x, &wq));
 
     rel_deviation(&ours, &oracle)
 }
@@ -182,7 +177,7 @@ fn nearest_fp8_byte(lut: &[f32; 256], v: f32) -> u8 {
 /// part, and there is no f32→fp8 encoder in the crate to drive the full path.
 #[test]
 fn fp8_forward_stays_within_the_calibrated_band() {
-    let device = Default::default();
+    let device = cpu_device();
     let lut = e4m3fn_lut();
     let [d_out, d_in, n] = [24usize, 32usize, 20usize];
 
@@ -201,9 +196,9 @@ fn fp8_forward_stays_within_the_calibrated_band() {
         .map(|&v| lut[nearest_fp8_byte(&lut, v) as usize])
         .collect();
 
-    let x = Tensor::<Cpu, 2>::from_data(TensorData::new(x_f32, [n, d_in]), &device);
-    let w_ref = Tensor::<Cpu, 2>::from_data(TensorData::new(w_f32, [d_out, d_in]), &device);
-    let w_q = Tensor::<Cpu, 2>::from_data(TensorData::new(w_fp8, [d_out, d_in]), &device);
+    let x = Tensor::<2>::from_data(TensorData::new(x_f32, [n, d_in]), &device);
+    let w_ref = Tensor::<2>::from_data(TensorData::new(w_f32, [d_out, d_in]), &device);
+    let w_q = Tensor::<2>::from_data(TensorData::new(w_fp8, [d_out, d_in]), &device);
 
     let oracle = to_vec(x.clone().matmul(w_ref.transpose()));
     let ours = to_vec(x.matmul(w_q.transpose()));

@@ -74,6 +74,7 @@ pub mod block_ckpt;
 pub mod burn_trainer;
 pub mod cache_guard;
 pub mod captions;
+pub mod compute;
 pub mod config;
 pub mod dataset;
 pub mod diffusion_trainer;
@@ -105,7 +106,7 @@ pub use config::{
     BackendKind, BucketMode, ComputeConfig, FlowConfig, MetadataConfig, ModelVariant, Precision,
     Quant, ResumeConfig, ScheduleConfig, ScheduleKind, ShiftMode, TaskKind, TrainConfig,
 };
-pub use diffusion_trainer::{CastFloatsAdapter, DiffusionTrainer};
+pub use diffusion_trainer::DiffusionTrainer;
 pub use event::{PhaseCounters, PhaseName, TrainEvent};
 pub use export::{ExportFormat, export_adapters, import_adapters};
 pub use gpt2::{Gpt2, Gpt2Config, Gpt2Trace};
@@ -122,5 +123,5 @@ pub use train::{MockTrainer, Trainer, is_builtin_demo_base, select_trainer};
 // (`sample()` in `cli.rs`) without needing its own direct `burn` dependency —
 // keeping the CLI's `Cargo.toml` from having to track burn's version/features
 // a second time in lockstep with this crate's.
-pub use burn::backend::NdArray;
 pub use burn::tensor::Device;
+pub use compute::cpu_device;

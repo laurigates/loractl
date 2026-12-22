@@ -15,8 +15,7 @@ use figment::{
 };
 use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
 use loractl_core::{
-    BackendKind, Device, NdArray, Precision, Quant, TaskKind, TrainConfig, TrainEvent,
-    select_trainer,
+    BackendKind, Precision, Quant, TaskKind, TrainConfig, TrainEvent, select_trainer,
 };
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -1034,15 +1033,14 @@ fn sample(cmd: SampleCmd) -> Result<()> {
     // `Device` are re-exported from `loractl-core` (rather than depending on
     // `burn` directly here) so this crate's `Cargo.toml` doesn't track
     // burn's version/features a second time in lockstep with core's.
-    type B = NdArray;
-    let device: Device<B> = Default::default();
+    let device = loractl_core::cpu_device();
 
     let seed = loractl_core::sample::seed_from_prompt(cmd.prompt.as_deref());
     // One core-side call loads AND samples — `sample_adapter` reads the
     // sidecar's task and refuses flow-matching adapters (a velocity net has
     // no classes), so this renderer inherits the fail-fast check instead of
     // having to remember it.
-    let output = loractl_core::sample::sample_adapter::<B>(&cmd.adapter, seed, &device)
+    let output = loractl_core::sample::sample_adapter(&cmd.adapter, seed, &device)
         .with_context(|| format!("sampling from adapter {}", cmd.adapter.display()))?;
 
     println!(

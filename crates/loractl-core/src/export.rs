@@ -31,8 +31,7 @@ use crate::adapters::LoraAdapters;
 use crate::metadata::LoraMetadata;
 use anyhow::{Context, Result, bail};
 use burn::module::Param;
-use burn::tensor::backend::Backend;
-use burn::tensor::{Tensor, TensorData};
+use burn::tensor::{Device, Tensor, TensorData};
 use safetensors::tensor::{Dtype, View};
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
@@ -187,18 +186,21 @@ impl View for &OwnedF32Tensor {
 
 /// Materialize a burn tensor into an [`OwnedF32Tensor`] (row-major f32 bytes of
 /// its logical — i.e. post-transpose — layout).
-pub(crate) fn to_owned_f32<B: Backend, const D: usize>(t: Tensor<B, D>) -> OwnedF32Tensor {
-    let shape = t.dims().to_vec();
-    let values: Vec<f32> = t
-        .into_data()
-        .convert::<f32>()
-        .into_vec::<f32>()
-        .expect("f32 tensor data");
-    let mut bytes = Vec::with_capacity(values.len() * 4);
-    for v in values {
-        bytes.extend_from_slice(&v.to_le_bytes());
+pub(crate) fn to_owned_f32<const D: usize>(t: Tensor<D>) -> OwnedF32Tensor {
+    OwnedF32Tensor::from_data(t.into_data())
+}
+
+impl OwnedF32Tensor {
+    /// Row-major f32 bytes of `data`, converting from its float dtype.
+    pub(crate) fn from_data(data: TensorData) -> Self {
+        let shape = data.shape().to_vec();
+        let values: Vec<f32> = data
+            .convert::<f32>()
+            .into_vec::<f32>()
+            .expect("f32 tensor data");
+        let bytes = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+        Self { shape, bytes }
     }
-    OwnedF32Tensor { shape, bytes }
 }
 
 /// A single f32 `[1]` scalar tensor (the kohya `.alpha`).
@@ -294,8 +296,8 @@ fn sd_webui_hashes(bytes: &[u8]) -> (String, String) {
 /// tensor ordering to hash the data region without materializing it — would
 /// be a silent-drift hazard for a bounded allocation saving. Revisit if
 /// `import_adapters`-scale files ever grow by an order of magnitude.
-pub fn export_adapters<B: Backend>(
-    set: &LoraAdapters<B>,
+pub fn export_adapters(
+    set: &LoraAdapters,
     fmt: ExportFormat,
     metadata: Option<&LoraMetadata>,
     path: &Path,
@@ -369,18 +371,14 @@ pub fn export_adapters<B: Backend>(
 ///
 /// Every target in `set` must be present in the file with matching shapes;
 /// extra tensors in the file are ignored.
-pub fn import_adapters<B: Backend>(
-    set: &mut LoraAdapters<B>,
-    fmt: ExportFormat,
-    path: &Path,
-) -> Result<usize> {
+pub fn import_adapters(set: &mut LoraAdapters, fmt: ExportFormat, path: &Path) -> Result<usize> {
     let mapper = fmt.mapper();
     let bytes = std::fs::read(path)
         .with_context(|| format!("reading adapter export {}", path.display()))?;
     let st = safetensors::SafeTensors::deserialize(&bytes)
         .with_context(|| format!("parsing adapter export {}", path.display()))?;
 
-    let read_matrix = |key: &str| -> Result<Tensor<B, 2>> {
+    let read_matrix = |key: &str, device: &Device| -> Result<Tensor<2>> {
         let view = st
             .tensor(key)
             .with_context(|| format!("adapter export is missing tensor {key}"))?;
@@ -412,15 +410,16 @@ pub fn import_adapters<B: Backend>(
         // `from_data` converts to the backend's working float dtype.
         Ok(Tensor::from_data(
             TensorData::new(vals, [shape[0], shape[1]]),
-            &Default::default(),
+            device,
         ))
     };
 
     for (delta, target) in set.deltas.iter_mut().zip(&set.targets) {
         // File layout is the export's: down `[rank, d_in]`, up `[d_out, rank]`
         // — transpose back to burn's `A: [d_in, rank]`, `B: [rank, d_out]`.
-        let a = read_matrix(&mapper.down_key(target))?.transpose();
-        let b = read_matrix(&mapper.up_key(target))?.transpose();
+        let device = delta.lora_a.weight.lazy_device();
+        let a = read_matrix(&mapper.down_key(target), &device)?.transpose();
+        let b = read_matrix(&mapper.up_key(target), &device)?.transpose();
         if a.dims() != delta.lora_a.weight.dims() || b.dims() != delta.lora_b.weight.dims() {
             bail!(
                 "resume shape mismatch at {target}: file A {:?} / B {:?} vs \

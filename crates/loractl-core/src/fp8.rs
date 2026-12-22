@@ -21,14 +21,13 @@
 //! tensor (plus its lazy transpose copy inside `PyTorchToBurnAdapter`).
 
 use anyhow::{Context, Result, bail};
-use burn::module::ParamId;
 use burn::tensor::{BoolStore, DType, TensorData};
-use burn_store::{TensorSnapshot, TensorSnapshotError};
+use burn_store::bridge;
+use burn_store::burn_pack::{Error as PackError, Tensor as PackTensor};
 use memmap2::Mmap;
 use safetensors::{Dtype, SafeTensors};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::rc::Rc;
 use std::sync::Arc;
 
 /// The exact 256-entry fp8-e4m3fn → f32 decode table, indexed by the raw
@@ -106,7 +105,7 @@ pub fn is_fp8_checkpoint(path: &Path) -> Result<bool> {
 /// traversal), and [`DType::F32`] for every dequantized tensor — the
 /// trainer's [`crate::CastFloatsAdapter`] then casts to the backend float
 /// dtype exactly as for a stock checkpoint.
-pub fn load_fp8_snapshots(path: &Path) -> Result<Vec<TensorSnapshot>> {
+pub fn load_fp8_snapshots(path: &Path) -> Result<Vec<PackTensor>> {
     let file = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
     // SAFETY: see [`is_fp8_checkpoint`].
     let mmap: Arc<Mmap> = Arc::new(
@@ -246,7 +245,7 @@ pub fn load_fp8_snapshots(path: &Path) -> Result<Vec<TensorSnapshot>> {
 /// partition it (base-linear weight keys → the per-tensor quant pass,
 /// everything else → the store applier). An unmapped dtype is a hard error
 /// naming the tensor, exactly as in [`load_fp8_snapshots`].
-pub(crate) fn load_plain_snapshots(path: &Path) -> Result<Vec<TensorSnapshot>> {
+pub(crate) fn load_plain_snapshots(path: &Path) -> Result<Vec<PackTensor>> {
     let file = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
     // SAFETY: see [`is_fp8_checkpoint`].
     let mmap: Arc<Mmap> = Arc::new(
@@ -283,18 +282,17 @@ fn dequant_snapshot(
     scale_name: String,
     kind: ScaleKind,
     shape: Vec<usize>,
-) -> TensorSnapshot {
-    let path_parts: Vec<String> = name.split('.').map(str::to_string).collect();
+) -> PackTensor {
+    let key = name.clone();
     let data_shape = shape.clone();
-    let data_fn = Rc::new(move || -> Result<TensorData, TensorSnapshotError> {
-        let st = SafeTensors::deserialize(&mmap).map_err(|e| {
-            TensorSnapshotError::IoError(format!("re-parsing safetensors header: {e}"))
-        })?;
+    let data_fn = move || -> Result<TensorData, PackError> {
+        let st = SafeTensors::deserialize(&mmap)
+            .map_err(|e| PackError::IoError(format!("re-parsing safetensors header: {e}")))?;
         let w = st.tensor(&name).map_err(|e| {
-            TensorSnapshotError::DataError(format!("fp8 tensor '{name}' not found: {e}"))
+            PackError::ValidationError(format!("fp8 tensor '{name}' not found: {e}"))
         })?;
         let s = st.tensor(&scale_name).map_err(|e| {
-            TensorSnapshotError::DataError(format!("scale tensor '{scale_name}' not found: {e}"))
+            PackError::ValidationError(format!("scale tensor '{scale_name}' not found: {e}"))
         })?;
         let scale: Vec<f32> = s
             .data()
@@ -318,49 +316,28 @@ fn dequant_snapshot(
             }
         };
         Ok(TensorData::new(out, data_shape.clone()))
-    });
-    TensorSnapshot::from_closure(
-        data_fn,
-        DType::F32,
-        shape.into(),
-        path_parts,
-        // Empty container stack — the Applier fills it during traversal.
-        vec![],
-        ParamId::new(),
-    )
+    };
+    bridge::deferred(key, DType::F32, shape.into(), None, data_fn)
 }
 
 /// The non-fp8 passthrough: a lazy byte-copy snapshot, byte-for-byte the
 /// shape of burn-store's own lazy-file closure (store.rs:1008-1036).
-fn plain_snapshot(
-    mmap: Arc<Mmap>,
-    name: String,
-    dtype: DType,
-    shape: Vec<usize>,
-) -> TensorSnapshot {
-    let path_parts: Vec<String> = name.split('.').map(str::to_string).collect();
+fn plain_snapshot(mmap: Arc<Mmap>, name: String, dtype: DType, shape: Vec<usize>) -> PackTensor {
+    let key = name.clone();
     let data_shape = shape.clone();
-    let data_fn = Rc::new(move || -> Result<TensorData, TensorSnapshotError> {
-        let st = SafeTensors::deserialize(&mmap).map_err(|e| {
-            TensorSnapshotError::IoError(format!("re-parsing safetensors header: {e}"))
-        })?;
-        let t = st.tensor(&name).map_err(|e| {
-            TensorSnapshotError::DataError(format!("tensor '{name}' not found: {e}"))
-        })?;
+    let data_fn = move || -> Result<TensorData, PackError> {
+        let st = SafeTensors::deserialize(&mmap)
+            .map_err(|e| PackError::IoError(format!("re-parsing safetensors header: {e}")))?;
+        let t = st
+            .tensor(&name)
+            .map_err(|e| PackError::ValidationError(format!("tensor '{name}' not found: {e}")))?;
         Ok(TensorData::from_bytes_vec(
             t.data().to_vec(),
             data_shape.clone(),
             dtype,
         ))
-    });
-    TensorSnapshot::from_closure(
-        data_fn,
-        dtype,
-        shape.into(),
-        path_parts,
-        vec![],
-        ParamId::new(),
-    )
+    };
+    bridge::deferred(key, dtype, shape.into(), None, data_fn)
 }
 
 /// The same 12-dtype safetensors→burn map burn-store's loader supports

@@ -20,7 +20,8 @@ use loractl_core::adapter;
 use loractl_core::config::{
     BucketMode, DatasetConfig, LoraConfig, OptimConfig, OutputConfig, TaskKind,
 };
-use loractl_core::{BurnTrainer, Device, NdArray, TrainConfig, TrainEvent, Trainer};
+use loractl_core::cpu_device;
+use loractl_core::{BurnTrainer, Device, TrainConfig, TrainEvent, Trainer};
 use std::path::PathBuf;
 
 /// A unique temp output dir, removed on drop.
@@ -106,7 +107,7 @@ fn checkpoints_are_written_at_cadence_and_reload() {
     // The path format is `checkpoint-{step}.safetensors`, the files exist, and
     // each reloads into a working model whose forward is finite — proving the
     // mid-run `save_adapter` wrote a valid adapter + sidecar.
-    let device: Device<NdArray> = Default::default();
+    let device = cpu_device();
     for (step, path) in &checkpoints {
         assert_eq!(
             path.file_name().unwrap().to_str().unwrap(),
@@ -119,10 +120,9 @@ fn checkpoints_are_written_at_cadence_and_reload() {
             path.display()
         );
 
-        let reloaded = adapter::load_adapter::<NdArray>(path, &device)
+        let reloaded = adapter::load_adapter(path, &device)
             .unwrap_or_else(|e| panic!("checkpoint {} must reload: {e:#}", path.display()));
-        let probe =
-            burn::tensor::Tensor::<NdArray, 2>::zeros([1, reloaded.fc1.weight.dims()[0]], &device);
+        let probe = burn::tensor::Tensor::<2>::zeros([1, reloaded.fc1.weight.dims()[0]], &device);
         let logits = reloaded.forward(probe);
         assert!(
             logits.into_data().iter::<f32>().all(|v| v.is_finite()),

@@ -26,6 +26,7 @@ mod common;
 use burn::backend::Wgpu;
 use common::{run_smoke, smoke_config};
 use loractl_core::config::{BackendKind, ComputeConfig, Precision};
+use loractl_core::cpu_device;
 
 #[test]
 #[ignore = "requires a GPU (Metal on Apple Silicon); run via `just test-wgpu`"]
@@ -42,7 +43,7 @@ fn wgpu_training_smoke() {
     // reseed -> reconstruct -> forward lazy-Param path (see
     // .claude/rules/burn-lazy-param-init.md) on the GPU, proving eager `.val()`
     // materialization of the frozen base fires off-ndarray too.
-    let device = Default::default();
+    let device = cpu_device();
     let reloaded = loractl_core::adapter::load_adapter::<Wgpu>(&adapter, &device)
         .expect("reload adapter on wgpu");
     let out = loractl_core::sample::run_sample(&reloaded, 0, &device).expect("sample on wgpu");
@@ -77,7 +78,7 @@ fn wgpu_f16_checkpointing_smoke() {
     // — burn-store preserves the file's f16 dtype, so same-precision reload
     // is the contract; cross-precision reload is undefined until a cast pass
     // exists).
-    let device = Default::default();
+    let device = cpu_device();
     let reloaded =
         loractl_core::adapter::load_adapter::<Wgpu<burn::tensor::f16>>(&adapter, &device)
             .expect("reload f16 adapter on wgpu<f16>");

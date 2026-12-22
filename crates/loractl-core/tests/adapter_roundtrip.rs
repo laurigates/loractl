@@ -8,16 +8,15 @@
 //! pre-save model's forward pass on the same input. Also asserts the
 //! adapter-only claim (only the two LoRA tensors are on disk) and that the
 //! JSON sidecar round-trips.
-
-use burn::backend::{Autodiff, NdArray};
-use burn::module::AutodiffModule;
+use burn::module::Module;
 use burn::nn::loss::CrossEntropyLossConfig;
-use burn::optim::{AdamConfig, GradientsParams, Optimizer};
-use burn::tensor::backend::Backend;
+use burn::optim::{AdamConfig, GradientsParams};
+use burn::tensor::Device;
 use burn::tensor::{Distribution, Int, Tensor, TensorData, Tolerance};
 use loractl_core::LoraMlp;
 use loractl_core::adapter::{AdapterMeta, load_adapter, save_adapter};
 use loractl_core::config::TaskKind;
+use loractl_core::cpu_device;
 use loractl_core::sample::run_sample;
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -31,11 +30,6 @@ use std::sync::Mutex;
 /// the sequence this file's determinism depends on. This lock serializes the
 /// tests in this file against each other.
 static RNG_LOCK: Mutex<()> = Mutex::new(());
-
-/// Autodiff-wrapped CPU backend — a real training step needs gradients.
-type AB = Autodiff<NdArray>;
-/// Plain CPU backend — the reconstructed/reloaded models are inference-only.
-type TB = NdArray;
 
 const D_IN: usize = 8;
 const HIDDEN: usize = 6;
@@ -75,18 +69,17 @@ impl Drop for TempDir {
 /// round-trip test against a still-zero adapter would trivially "pass" even
 /// with a completely broken load path — a zero adapter is a no-op regardless
 /// of whether loading actually worked.
-fn train_one_step(device: &burn::tensor::Device<AB>) -> LoraMlp<AB> {
-    AB::seed(device, SEED);
-    let mut model = LoraMlp::<AB>::new(D_IN, HIDDEN, OUT, RANK, ALPHA, 0.0, device);
+fn train_one_step(device: &burn::tensor::Device) -> LoraMlp {
+    device.seed(SEED);
+    let mut model = LoraMlp::new(D_IN, HIDDEN, OUT, RANK, ALPHA, 0.0, device);
 
-    let x = Tensor::<AB, 2>::random([5, D_IN], Distribution::Default, device);
-    let targets =
-        Tensor::<AB, 1, Int>::from_data(TensorData::new(vec![0i64, 1, 2, 3, 0], [5]), device);
+    let x = Tensor::<2>::random([5, D_IN], Distribution::Default, device);
+    let targets = Tensor::<1, Int>::from_data(TensorData::new(vec![0i64, 1, 2, 3, 0], [5]), device);
     let loss_fn = CrossEntropyLossConfig::new().init(device);
     let logits = model.forward(x);
     let loss = loss_fn.forward(logits, targets);
     let grads = GradientsParams::from_grads(loss.backward(), &model);
-    let mut optim = AdamConfig::new().init::<AB, LoraMlp<AB>>();
+    let mut optim = AdamConfig::new().init();
     model = optim.step(1e-2, model, grads);
 
     let b_sum: f32 = model.fc2.lora_b.weight.val().abs().sum().into_scalar();
@@ -100,8 +93,8 @@ fn train_one_step(device: &burn::tensor::Device<AB>) -> LoraMlp<AB> {
 #[test]
 fn round_trip_forward_matches_pre_save() {
     let _guard = RNG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let device: burn::tensor::Device<AB> = Default::default();
-    let model = train_one_step(&device);
+    let device = cpu_device();
+    let model = train_one_step(&device.clone().autodiff());
     let valid_model = model.valid();
 
     let out = TempDir::new("adapter-roundtrip");
@@ -111,10 +104,10 @@ fn round_trip_forward_matches_pre_save() {
 
     // Reload with a FRESH backend instance/device — proves the reconstruction
     // doesn't rely on any state shared with `valid_model`.
-    let fresh_device: burn::tensor::Device<TB> = Default::default();
-    let reloaded = load_adapter::<TB>(&path, &fresh_device).expect("load_adapter succeeds");
+    let fresh_device = cpu_device();
+    let reloaded = load_adapter(&path, &fresh_device).expect("load_adapter succeeds");
 
-    let probe = Tensor::<TB, 2>::from_data(
+    let probe = Tensor::<2>::from_data(
         TensorData::new(vec![0.1f32; D_IN], [1, D_IN]),
         &fresh_device,
     );
@@ -155,8 +148,8 @@ fn saved_file_contains_only_the_lora_tensors() {
     use burn_store::{ModuleStore, SafetensorsStore};
 
     let _guard = RNG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let device: burn::tensor::Device<AB> = Default::default();
-    let model = train_one_step(&device).valid();
+    let device = cpu_device();
+    let model = train_one_step(&device.clone().autodiff()).valid();
 
     let out = TempDir::new("adapter-keys");
     let path = out.0.join("adapter.safetensors");
@@ -178,8 +171,8 @@ fn saved_file_contains_only_the_lora_tensors() {
 #[test]
 fn sidecar_round_trips_meta() {
     let _guard = RNG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let device: burn::tensor::Device<AB> = Default::default();
-    let model = train_one_step(&device).valid();
+    let device = cpu_device();
+    let model = train_one_step(&device.clone().autodiff()).valid();
 
     let out = TempDir::new("adapter-sidecar");
     let path = out.0.join("adapter.safetensors");

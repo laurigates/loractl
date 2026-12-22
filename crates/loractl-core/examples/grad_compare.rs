@@ -23,10 +23,9 @@ fn main() -> anyhow::Result<()> {
 #[cfg(feature = "wgpu")]
 mod run {
     use anyhow::{Context, Result, bail};
-    use burn::backend::{Autodiff, NdArray, Wgpu};
     use burn::module::Module;
     use burn::optim::GradientsParams;
-    use burn::tensor::backend::AutodiffBackend;
+    use burn::tensor::Device;
     use burn::tensor::{Element, Tensor, TensorData};
     use burn_store::{
         KeyRemapper, ModuleAdapter, ModuleSnapshot, PyTorchToBurnAdapter, SafetensorsStore,
@@ -55,19 +54,16 @@ mod run {
 
     /// One forward+backward on backend `AB`; returns (loss, per-site max |grad|
     /// over lora_a/lora_b) sorted by site path.
-    fn one_step<AB: AutodiffBackend + QuantBackend>(base: &Path) -> Result<(f32, SiteGrads)> {
-        one_step_on::<AB>(base, Default::default())
+    fn one_step(base: &Path) -> Result<(f32, SiteGrads)> {
+        one_step_on(base, Default::default())
     }
 
-    fn one_step_on<AB: AutodiffBackend + QuantBackend>(
-        base: &Path,
-        device: AB::Device,
-    ) -> Result<(f32, SiteGrads)> {
+    fn one_step_on(base: &Path, device: Device) -> Result<(f32, SiteGrads)> {
         let cfg = MmditConfig::tiny_krea2();
         let patch = cfg.patch;
 
-        let mut mmdit = Mmdit::<AB>::init(cfg, &device);
-        let remapper = KeyRemapper::from_patterns(Mmdit::<AB>::key_remap().to_vec()).unwrap();
+        let mut mmdit = Mmdit::init(cfg, &device);
+        let remapper = KeyRemapper::from_patterns(Mmdit::key_remap().to_vec()).unwrap();
         let mut store = SafetensorsStore::from_file(base.join("raw.safetensors"))
             .remap(remapper)
             // Bridge BaseLinear's `Plain`/`Quant` enum-variant path segment
@@ -94,7 +90,7 @@ mod run {
             }],
         };
         let sites = mmdit.injectable_sites();
-        let mut set = build_adapters::<AB>(&sites, &lora, &device);
+        let mut set = build_adapters(&sites, &lora, &device);
         // Deterministic A-init: build_adapters draws from the backend RNG,
         // whose streams differ across backends — overwrite so every arm
         // trains the identical network and the grad ratios are meaningful.
@@ -113,15 +109,15 @@ mod run {
         // Deterministic batch: latent [1, 4, 8, 8], conditioning
         // [1, 16, 2, 32], full mask, t = 0.5.
         let (b, z, h, w) = (1usize, 4usize, 8usize, 8usize);
-        let latent = Tensor::<AB, 4>::from_data(
+        let latent = Tensor::<4>::from_data(
             TensorData::new(det_vals(b * z * h * w, 7), [b, z, h, w]),
             &device,
         );
-        let cond = Tensor::<AB, 4>::from_data(
+        let cond = Tensor::<4>::from_data(
             TensorData::new(det_vals(16 * 2 * 32, 11), [b, 16, 2, 32]),
             &device,
         );
-        let eps = Tensor::<AB, 4>::from_data(
+        let eps = Tensor::<4>::from_data(
             TensorData::new(det_vals(b * z * h * w, 13), [b, z, h, w]),
             &device,
         );
@@ -132,9 +128,9 @@ mod run {
 
         let img = patchify(xt, patch);
         let (gh, gw) = (h / patch, w / patch);
-        let pos = krea2_positions::<AB>(16, gh, gw, b, &device);
+        let pos = krea2_positions(16, gh, gw, b, &device);
         let mask = Tensor::ones([b, 16 + gh * gw], &device);
-        let t = Tensor::<AB, 1>::from_data(TensorData::new(vec![t_frac; b], [b]), &device);
+        let t = Tensor::<1>::from_data(TensorData::new(vec![t_frac; b], [b]), &device);
 
         let pred = mmdit.forward_with_adapters(img, cond, t, pos, mask, &set);
         let diff = pred - target;
@@ -154,11 +150,11 @@ mod run {
         let mut out = Vec::new();
         for (delta, target) in set.deltas.iter().zip(&set.targets) {
             let ga = grads
-                .get::<AB::InnerBackend, 2>(delta.lora_a.weight.id)
+                .get::<2>(delta.lora_a.weight.id)
                 .map(|g| max_abs(g) / S)
                 .unwrap_or(f32::NAN);
             let gb = grads
-                .get::<AB::InnerBackend, 2>(delta.lora_b.weight.id)
+                .get::<2>(delta.lora_b.weight.id)
                 .map(|g| max_abs(g) / S)
                 .unwrap_or(f32::NAN);
             out.push((target.clone(), ga, gb));
@@ -167,7 +163,7 @@ mod run {
         Ok((loss_v, out))
     }
 
-    fn max_abs<B: burn::tensor::backend::Backend>(t: Tensor<B, 2>) -> f32 {
+    fn max_abs(t: Tensor<2>) -> f32 {
         t.abs()
             .max()
             .into_data()
@@ -189,7 +185,7 @@ mod run {
         let base = PathBuf::from(args.get(1).context("arg 1: tiny-krea2 bundle dir")?);
 
         println!("ndarray f32 (ground truth)...");
-        let (loss_cpu, grads_cpu) = one_step::<Autodiff<NdArray>>(&base)?;
+        let (loss_cpu, grads_cpu) = one_step(&base)?;
         println!("wgpu f16...");
         let (loss_f16, grads_f16) = one_step::<Autodiff<Wgpu<burn::tensor::f16>>>(&base)?;
         // The candle arm needs its own feature; without it, report NaN
