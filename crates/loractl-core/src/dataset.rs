@@ -448,6 +448,24 @@ pub struct DatasetEntry {
     pub bucket: usize,
 }
 
+/// Whether the scan reads `path` as a training image, judged by extension.
+pub(crate) fn is_dataset_image(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg"))
+}
+
+/// The trimmed contents of `image`'s same-stem `.txt`; `None` when there is no
+/// such file.
+pub(crate) fn read_caption(image: &Path) -> Result<Option<String>> {
+    let path = image.with_extension("txt");
+    match std::fs::read_to_string(&path) {
+        Ok(text) => Ok(Some(text.trim().to_string())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("reading caption {}", path.display())),
+    }
+}
+
 /// Scan a kohya-style dataset folder: every `.png`/`.jpg`/`.jpeg` image (with
 /// an optional same-stem `.txt` caption), each assigned to its nearest
 /// bucket. Sorted by filename for determinism. Errors when the folder holds
@@ -477,24 +495,12 @@ pub(crate) fn scan_dataset(
         .with_context(|| format!("reading dataset directory {}", dir.display()))?;
     for entry in read {
         let path = entry?.path();
-        let is_image = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg"));
-        if !is_image {
+        if !is_dataset_image(&path) {
             continue;
         }
         let (width, height) = image::image_dimensions(&path)
             .with_context(|| format!("reading dimensions of {}", path.display()))?;
-        let caption_path = path.with_extension("txt");
-        let caption = match std::fs::read_to_string(&caption_path) {
-            Ok(text) => text.trim().to_string(),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-            Err(e) => {
-                return Err(e)
-                    .with_context(|| format!("reading caption {}", caption_path.display()));
-            }
-        };
+        let caption = read_caption(&path)?.unwrap_or_default();
         scanned.push((path, caption, width, height));
     }
     if scanned.is_empty() {
