@@ -10,7 +10,7 @@ GUI (or any HTTP client) builds against. Design rationale lives in
 
 | Endpoint | Request | Success | Errors |
 |---|---|---|---|
-| `POST /runs` | `Content-Type: application/json`, body = a JSON `TrainConfig` (same schema as the YAML config file) | `201` `{"id":1,"events_url":"/runs/1/events"}` | `401` `{"error":"missing or invalid bearer token"}` — [auth](#authentication) is enabled and the request lacks the token<br>`400` `{"error":"…"}` — a path escapes its base ([output](#output-paths-are-confined), [input](#input-paths-are-confined)), or the config is [refused by the trainer](#configs-are-checked-before-a-run-starts)<br>`422` invalid body — plain-text diagnostic, see below<br>`429` `{"error":"…"}` — the [concurrency cap](#concurrency-cap) is saturated<br>(none of these create a run, and none burn an id) |
+| `POST /runs` | `Content-Type: application/json`, body = a JSON `TrainConfig` (same schema as the YAML config file) | `201` `{"id":1,"events_url":"/runs/1/events"}` | `401` `{"error":"missing or invalid bearer token"}` — [auth](#authentication) is enabled and the request lacks the token<br>`400` `{"error":"…"}` — a path escapes its base ([output](#output-paths-are-confined), [input](#input-paths-are-confined)), or the config is [refused by the trainer](#configs-are-checked-before-a-run-starts)<br>`409` `{"error":"…"}` — a run that is still training [writes to the same `output.dir`](#one-run-per-output-directory)<br>`422` invalid body — plain-text diagnostic, see below<br>`429` `{"error":"…"}` — the [concurrency cap](#concurrency-cap) is saturated<br>(none of these create a run, and none burn an id) |
 | `GET /runs/{id}/events` | — | `200` `text/event-stream`: full replay from event 0, then live tail, with keep-alive comments | `401` — same [auth](#authentication) gate as `POST /runs`<br>`404` `{"error":"unknown run id"}` — the id was never issued **or its run has been evicted** (see [Run retention](#run-retention)) |
 
 That is the whole M5 surface. There is no run listing, no status endpoint, no
@@ -20,7 +20,7 @@ and off by default** (see [Authentication](#authentication)); the default
 non-loopback bind without a token now refuses to start. The confinement and
 cap below are the guards that hold in every configuration.
 
-Error bodies are **not uniform**. `400` (path or config rejection), `404`, and `429` are
+Error bodies are **not uniform**. `400` (path or config rejection), `404`, `409`, and `429` are
 JSON `{"error": "…"}`, but the `422` comes from axum's `Json` extractor and is
 **plain text** (`content-type: text/plain; charset=utf-8`) describing the
 deserialization failure, e.g.:
@@ -156,9 +156,23 @@ timing out.
 | Env var | `LORACTL_MAX_CONCURRENT_RUNS` |
 | Default | `4` |
 
-A slot is released the moment a run emits its terminal event, so the retry is
+A slot is released once the run's event stream has closed, so the retry is
 simply the same `POST` again. This is a resource guard, not a scheduler: there
 is no queue and no fairness between clients.
+
+## One run per output directory
+
+Two runs writing one directory overwrite each other's checkpoints and
+`.optim.safetensors` resume files. While a run is training, a second
+`POST /runs` whose `output.dir` resolves to the same directory is a `409`
+naming the first run's id. `output.name` is not considered, because checkpoint
+names do not include it. Clients that omit `output:` all get the same default
+directory, so concurrent runs need an explicit `output.dir` each.
+
+The directory is free again once the run's event stream has closed; a client
+that posts again on the `finished` event itself can still get the `409`. Posting the
+same config then continues the finished run when `resume.auto` is on (the
+default); see [Lifecycle contract](#lifecycle-contract).
 
 ## Event shapes
 
@@ -305,11 +319,12 @@ data: {"type":"finished","adapter_path":"output/lora.safetensors"}
    event the server cannot serialize (e.g. a non-UTF-8 path) is replaced
    server-side by `{"type":"warning","message":"unserializable event"}`.
 6. Caveats: run ids are process-local and **not stable across server
-   restarts**; two runs sharing the same `output.dir` clobber each other's
-   checkpoints *and each other's `.optim.safetensors` resume sidecars*, and
-   with `resume.auto` on (the default) the second will **continue** the first
-   rather than start over (a pre-existing `TrainConfig` property, not an API
-   one). `resume.from` is confined under the output base exactly as
+   restarts**; two *consecutive* runs sharing the same `output.dir` and
+   `output.name` are one training run when `resume.auto` is on (the default):
+   the second **continues** the first rather than starting over (a
+   `TrainConfig` property, not an API one). Concurrent runs cannot share a
+   directory (`409`), but a CLI run or a second server process writing there is
+   not detected. `resume.from` is confined under the output base exactly as
    `output.dir` is, so a request cannot name a file outside it.
 7. A run's history is **not retained forever** — see [Run retention](#run-retention).
 

@@ -356,8 +356,9 @@ async fn post_runs_returns_id_and_events_url() {
     let body = body_string(response.into_body()).await;
     assert_eq!(body, r#"{"id":1,"events_url":"/runs/1/events"}"#);
 
+    // Another directory: the first run may still be writing to `RUN_DIR`.
     let response = app
-        .oneshot(post_runs(config_json(RUN_DIR, 1, 1).to_string()))
+        .oneshot(post_runs(config_json("out-2", 1, 1).to_string()))
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::CREATED);
@@ -991,11 +992,12 @@ async fn burst_of_events_is_delivered_without_loss_and_closes() {
 /// then trains to completion on its own on the blocking pool; its *terminal*
 /// state is observed separately, because draining a run's stream is unreliable
 /// at low retention — a completed run can self-evict before any subscriber
-/// attaches, so the drain would race a legitimate `404`.
-async fn start_run(app: &Router) {
+/// attaches, so the drain would race a legitimate `404`. `dir` must differ from
+/// every run that may still be in flight.
+async fn start_run(app: &Router, dir: &str) {
     let response = app
         .clone()
-        .oneshot(post_runs(config_json(RUN_DIR, 1, 100).to_string()))
+        .oneshot(post_runs(config_json(dir, 1, 100).to_string()))
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::CREATED);
@@ -1026,10 +1028,8 @@ async fn run_to_finished(app: &Router, id: u64) {
 /// Polls `GET /runs/{id}/events` until its status is `want`, bounded by
 /// `DRAIN_TIMEOUT`.
 ///
-/// Eviction is genuinely asynchronous: it runs on the runtime a beat *after* a
-/// run's stream closes (the supervisor makes `done` observable just before
-/// `complete_run` finishes removing the run from the registry), so "drain to
-/// finished, then assert evicted" races the eviction. Both target states are
+/// A run started with [`start_run`] is never drained, so its completion is
+/// observed from outside. Both target states are
 /// monotonic — a completed-then-evicted run stays `404`; a retained run stays
 /// `200` until something newer displaces it — so polling to the expected
 /// status is race-free and fails slow-red on a stuck run rather than hanging.
@@ -1076,8 +1076,7 @@ async fn completed_runs_are_evicted_beyond_retention() {
     assert_eq!(events_status(&app, 2).await, StatusCode::OK);
 
     // The third completion pushes the queue over the cap: run 1 (the
-    // oldest-completed) is evicted, the two newest survive. Eviction runs a
-    // beat after run 3's stream closes, so poll for it rather than racing it.
+    // oldest-completed) is evicted, the two newest survive.
     run_to_finished(&app, 3).await;
     wait_for_events_status(&app, 1, StatusCode::NOT_FOUND).await;
     assert_eq!(events_status(&app, 2).await, StatusCode::OK);
@@ -1129,8 +1128,8 @@ async fn in_flight_runs_are_never_evicted() {
     // finish — a completed run is dropped before any subscriber can attach, so
     // observe the eviction by polling the run's endpoint to 404 rather than
     // draining its (racy) stream.
-    start_run(&app).await;
-    start_run(&app).await;
+    start_run(&app, "out-2").await;
+    start_run(&app, "out-3").await;
     wait_for_events_status(&app, 2, StatusCode::NOT_FOUND).await;
     wait_for_events_status(&app, 3, StatusCode::NOT_FOUND).await;
 
@@ -1386,6 +1385,66 @@ async fn saturated_concurrency_cap_returns_429() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+/// Two in-flight runs may not share an output directory: they would overwrite
+/// each other's checkpoints and optimizer state. The second is a `409` naming
+/// the first, burns no id, and is accepted once the first has finished.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_run_on_a_busy_output_dir_is_409() {
+    let base = test_base("busy-dir");
+    let start_gate = Gate::default();
+    let finish_gate = Gate::default();
+    // Failure guards: any panic below releases the parked trainer thread.
+    let _start_guard = OpenOnDrop(start_gate.clone());
+    let _finish_guard = OpenOnDrop(finish_gate.clone());
+    let factory_start = start_gate.clone();
+    let factory_finish = finish_gate.clone();
+    let factory: TrainerFactory = Arc::new(move |config: &TrainConfig| {
+        if config.output.name == "gated" {
+            Box::new(GatedTrainer {
+                start_gate: factory_start.clone(),
+                finish_gate: factory_finish.clone(),
+            })
+        } else {
+            Box::new(MockTrainer)
+        }
+    });
+    let app = app_with(factory, &base);
+
+    let (status, _) = post_config(&app, config_json_output("shared", "gated")).await;
+    assert_eq!(status, StatusCode::CREATED);
+    start_gate.open();
+
+    // The name differs, but checkpoint names do not include it. `./shared` is
+    // the same directory spelled differently.
+    let mut refused = vec!["shared", "./shared/"];
+    #[cfg(unix)]
+    {
+        std::fs::create_dir_all(base.join("shared")).unwrap();
+        std::os::unix::fs::symlink(base.join("shared"), base.join("alias")).unwrap();
+        refused.push("alias");
+    }
+    for dir in refused {
+        let (status, body) = post_config(&app, config_json_output(dir, "other")).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{dir}: {body}");
+        let error: serde_json::Value = serde_json::from_str(&body).expect("JSON error body");
+        assert!(error["error"].as_str().unwrap().contains("run 1"), "{body}");
+    }
+
+    // Another directory is unaffected, and the refusals burned no id.
+    let (status, body) = post_config(&app, config_json_output("free", "other")).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert!(body.contains(r#""id":2"#), "{body}");
+
+    // A closed stream means the directory is free again.
+    finish_gate.open();
+    let response = app.clone().oneshot(get_events(1)).await.unwrap();
+    body_string(response.into_body()).await;
+    let (status, body) = post_config(&app, config_json_output("shared", "other")).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 // ---------------------------------------------------------------------------
 // Bearer-token auth (#62)
 // ---------------------------------------------------------------------------
@@ -1569,11 +1628,16 @@ async fn bearer_scheme_is_case_insensitive_but_token_is_not() {
     let base = test_base("auth-case");
     let app = app_with_auth(&base);
 
-    for scheme in ["bearer", "BEARER", "BeArEr"] {
+    // A directory each: an earlier run may still be in flight.
+    for (dir, scheme) in [
+        ("out-1", "bearer"),
+        ("out-2", "BEARER"),
+        ("out-3", "BeArEr"),
+    ] {
         let response = app
             .clone()
             .oneshot(post_runs_authed(
-                config_json(RUN_DIR, 1, 1).to_string(),
+                config_json(dir, 1, 1).to_string(),
                 &format!("{scheme} {TEST_TOKEN}"),
             ))
             .await
@@ -1618,7 +1682,7 @@ async fn no_token_configured_leaves_the_api_open() {
     // A stray Authorization header on an auth-less server is not an error.
     let response = app
         .oneshot(post_runs_authed(
-            config_json(RUN_DIR, 1, 1).to_string(),
+            config_json("out-2", 1, 1).to_string(),
             "Bearer whatever",
         ))
         .await

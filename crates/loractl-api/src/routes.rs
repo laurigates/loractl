@@ -1,6 +1,6 @@
 //! The two HTTP endpoints (M5 scope): `POST /runs` and `GET /runs/{id}/events`.
 
-use crate::state::{self, AppState};
+use crate::state::{self, AppState, RegisterError};
 use axum::Router;
 use axum::extract::{Path, Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
@@ -93,7 +93,7 @@ fn error_response(status: StatusCode, error: impl Into<String>) -> Response {
 /// Starts a run. An invalid body is rejected by the `Json` extractor (422)
 /// before this handler runs, so no run is ever registered for it.
 ///
-/// Three admission gates follow. The first and the last exist because the
+/// Four admission gates follow. The first and the third exist because the
 /// endpoint is unauthenticated **by default** (#37 — the optional bearer gate,
 /// #62, is [`require_bearer_token`] above):
 ///
@@ -110,9 +110,11 @@ fn error_response(status: StatusCode, error: impl Into<String>) -> Response {
 /// 3. **Concurrency cap** — each run occupies a blocking thread doing real
 ///    compute; past the cap the request is refused (`429`) rather than queued,
 ///    so a client learns immediately instead of timing out.
+/// 4. **One run per output directory** — two runs writing one directory
+///    overwrite each other's checkpoints and optimizer state, so the second is
+///    refused (`409`) while the first is in flight.
 ///
-/// All reject *before* `register_run`, so a refused request leaves no run
-/// behind and burns no id.
+/// A refused request leaves no run behind and burns no id.
 async fn create_run(
     State(state): State<Arc<AppState>>,
     Json(mut config): Json<TrainConfig>,
@@ -142,14 +144,26 @@ async fn create_run(
         return error_response(StatusCode::BAD_REQUEST, format!("{error:#}"));
     }
 
-    let Some((id, run)) = state.register_run() else {
-        return error_response(
-            StatusCode::TOO_MANY_REQUESTS,
-            format!(
-                "too many concurrent runs (limit {}); retry when a run finishes",
-                state.config.max_concurrent_runs
-            ),
-        );
+    let (id, run) = match state.register_run(&config.output.dir) {
+        Ok(registered) => registered,
+        Err(RegisterError::Saturated) => {
+            return error_response(
+                StatusCode::TOO_MANY_REQUESTS,
+                format!(
+                    "too many concurrent runs (limit {}); retry when a run finishes",
+                    state.config.max_concurrent_runs
+                ),
+            );
+        }
+        Err(RegisterError::OutputDirInUse(id)) => {
+            return error_response(
+                StatusCode::CONFLICT,
+                format!(
+                    "output.dir is in use by run {id}; pick another directory or retry when \
+                     that run finishes"
+                ),
+            );
+        }
     };
 
     state::spawn_run(Arc::clone(&state), id, run, config, trainer);

@@ -245,7 +245,7 @@ replay also deletes the need for a status endpoint.
   decisions this milestone builds on (0002 documents the M4 events this API
   now streams).
 
-## Addendum (2026-12-22): configs are checked before `201`, and `failed` carries the panic message
+## Addendum (2026-12-22): admission checks before `201`, and `failed` carries the panic message
 
 - `POST /runs` now builds the run's trainer and calls `Trainer::validate`
   before it registers the run. A refused config is a `400` naming the key; it
@@ -253,3 +253,6 @@ replay also deletes the need for a status endpoint.
   config only, so failures that need a file still arrive as a `failed` event.
 - Decision 2's panic arm now reports `"trainer panicked: <message>"` when the
   panic payload is a string, and the bare `"trainer panicked"` otherwise.
+- A run whose resolved `output.dir` belongs to an in-flight run is refused with
+  `409`. The registry holds each in-flight run's directory and releases it
+  before the run's stream closes.
