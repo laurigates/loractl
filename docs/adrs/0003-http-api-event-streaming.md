@@ -244,3 +244,12 @@ replay also deletes the need for a status endpoint.
   `docs/adrs/0002-adapter-format-and-sample-semantics.md` — the M3/M4
   decisions this milestone builds on (0002 documents the M4 events this API
   now streams).
+
+## Addendum (2026-12-22): configs are checked before `201`, and `failed` carries the panic message
+
+- `POST /runs` now builds the run's trainer and calls `Trainer::validate`
+  before it registers the run. A refused config is a `400` naming the key; it
+  starts no run and uses no id or retention slot. `Trainer::validate` reads the
+  config only, so failures that need a file still arrive as a `failed` event.
+- Decision 2's panic arm now reports `"trainer panicked: <message>"` when the
+  panic payload is a string, and the bare `"trainer panicked"` otherwise.

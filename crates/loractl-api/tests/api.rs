@@ -614,8 +614,11 @@ async fn panicking_trainer_emits_failed_and_app_keeps_serving() {
     assert_eq!(last.event.as_deref(), Some("failed"));
     let failed: serde_json::Value = serde_json::from_str(&last.data).unwrap();
     assert!(
-        failed["error"].as_str().unwrap().contains("panicked"),
-        "failed event should mention the panic, got: {}",
+        failed["error"]
+            .as_str()
+            .unwrap()
+            .contains("trainer panicked: kaboom"),
+        "failed event should carry the panic message, got: {}",
         last.data
     );
 
@@ -859,6 +862,51 @@ async fn post_invalid_config_is_422_and_creates_no_run() {
 
     let response = app.oneshot(get_events(1)).await.unwrap();
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// A config the selected trainer refuses is a `400` naming the key. It starts
+/// no run and burns no id.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_config_the_trainer_refuses_is_400_and_creates_no_run() {
+    let base = test_base("refused-config");
+    let app = app_with(Arc::new(loractl_core::select_trainer), &base);
+
+    // `model.base` names no built-in demo, so these reach the diffusion trainer.
+    let mut bad_regex = config_json(RUN_DIR, 1, 1);
+    bad_regex["task"] = "flow-matching".into();
+    bad_regex["lora"] = serde_json::json!({ "targets": [{ "pattern": "blocks.(" }] });
+    let mut no_match = bad_regex.clone();
+    no_match["lora"]["targets"][0]["pattern"] = "nothing".into();
+    // The demo trainer checks the numbers too.
+    let mut bad_lr = config_json(RUN_DIR, 1, 1);
+    bad_lr["model"]["base"] = "synthetic".into();
+    bad_lr["optim"] = serde_json::json!({ "lr": -0.01 });
+
+    for (config, expected) in [
+        (bad_regex, "lora.targets[0].pattern"),
+        (no_match, "no injectable site matched lora.targets"),
+        (bad_lr, "optim.lr"),
+    ] {
+        let (status, body) = post_config(&app, config).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        let error: serde_json::Value = serde_json::from_str(&body).expect("JSON error body");
+        assert!(
+            error["error"].as_str().unwrap().contains(expected),
+            "expected {expected:?} in: {body}"
+        );
+    }
+    assert!(!base.join(RUN_DIR).exists(), "nothing was written");
+
+    let mut good = config_json(RUN_DIR, 1, 1);
+    good["model"]["base"] = "synthetic".into();
+    let (status, body) = post_config(&app, good).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert!(body.contains(r#""id":1"#), "no id was burned: {body}");
+    // Drain the run so it does not write into a removed directory.
+    let response = app.oneshot(get_events(1)).await.unwrap();
+    body_string(response.into_body()).await;
 
     let _ = std::fs::remove_dir_all(&base);
 }

@@ -176,6 +176,21 @@ fn failed_event(error: String) -> StoredEvent {
     }
 }
 
+/// `trainer panicked: <message>`; the message is omitted when the payload is
+/// not a string (or the task was cancelled rather than panicking).
+fn panic_message(join: tokio::task::JoinError) -> String {
+    let payload = join.try_into_panic().ok();
+    let message = payload.as_ref().and_then(|p| {
+        p.downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| p.downcast_ref::<&'static str>().copied())
+    });
+    match message {
+        Some(message) => format!("trainer panicked: {message}"),
+        None => "trainer panicked".into(),
+    }
+}
+
 fn kind_of(event: &TrainEvent) -> &'static str {
     match event {
         TrainEvent::Started { .. } => "started",
@@ -236,7 +251,7 @@ pub fn spawn_run(
             match joined {
                 Ok(Ok(_)) => {} // trainer emitted Finished itself
                 Ok(Err(e)) => log.events.push(failed_event(format!("{e:#}"))),
-                Err(_join) => log.events.push(failed_event("trainer panicked".into())),
+                Err(join) => log.events.push(failed_event(panic_message(join))),
             }
             log.done = true;
         }

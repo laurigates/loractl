@@ -11,8 +11,8 @@
 //! Black-box: observes only the `TrainEvent` stream. Offline, milliseconds.
 
 use loractl_core::config::{
-    BackendKind, BucketMode, ComputeConfig, DatasetConfig, LoraConfig, OptimConfig, OutputConfig,
-    TaskKind,
+    BackendKind, BucketMode, ComputeConfig, DatasetConfig, LoraConfig, ModelConfig, OptimConfig,
+    OutputConfig, TargetSpec, TaskKind,
 };
 use loractl_core::{BurnTrainer, DiffusionTrainer, MockTrainer, TrainConfig, TrainEvent, Trainer};
 use std::path::PathBuf;
@@ -172,4 +172,33 @@ fn every_trainer_rejects_a_malformed_number_before_any_event() {
         assert_eq!(events, 0, "{name}: refused before any event");
     }
     assert!(!out.0.exists(), "nothing is written for a refused config");
+}
+
+/// Target patterns are checked against the variant's site list before the
+/// encode phase and the model load: `model.base` here does not exist.
+#[test]
+fn bad_lora_targets_are_refused_before_any_event() {
+    let out = TempDir::new("edge-targets");
+    let mut cfg = config(&out, 1, 0.01, ComputeConfig::default());
+    cfg.task = TaskKind::FlowMatching;
+    cfg.model = ModelConfig {
+        base: "no-such-bundle".into(),
+        ..ModelConfig::default()
+    };
+    for (pattern, expected) in [
+        ("blocks.(", "lora.targets[0].pattern"),
+        ("nothing", "no injectable site matched lora.targets"),
+    ] {
+        cfg.lora.targets = vec![TargetSpec {
+            pattern: pattern.into(),
+            rank: None,
+            alpha: None,
+        }];
+        let mut events = 0;
+        let err = DiffusionTrainer
+            .train(&cfg, &mut |_| events += 1)
+            .expect_err("bad targets must be refused");
+        assert!(format!("{err:#}").contains(expected), "{err:#}");
+        assert_eq!(events, 0, "{pattern}: refused before any event");
+    }
 }

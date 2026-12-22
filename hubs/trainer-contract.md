@@ -28,10 +28,10 @@ anchors:
     at:
       - crates/loractl-core/src/event.rs > TrainEvent
       - crates/loractl-core/src/train.rs > Trainer
-    hash: 2:28ca2950a289
+    hash: 2:4c212d251c4c
     id: c_18c63b4af5b5f2480007
-    verified_at: 2026-07-27T20:26:18Z
-    verified_commit: 86711000dea743caf8ccb60bf669fc129ea4530a
+    verified_at: 2026-12-22T17:13:08Z
+    verified_commit: 6129ed1bdc15492f498d58c4a6275b6826bb3c58
 refs: []
 ---
 
@@ -41,6 +41,9 @@ refs: []
 calling a `&mut dyn FnMut(TrainEvent)` sink and the *caller* decides how to surface it —
 the CLI as an `indicatif` progress bar, `loractl-api` as JSON/SSE. This is what makes
 "a GUI can be built separately" real.
+
+`Trainer::validate` answers whether a trainer would refuse a config, from the config
+alone. `train` calls it first, and the API calls it to reply `400` before a run exists.
 
 Adding a trainer means a new `impl Trainer` in core plus an arm in `select_trainer` —
 nothing in the CLI or the API changes. If a new trainer forces front-end edits beyond

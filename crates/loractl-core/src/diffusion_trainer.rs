@@ -70,7 +70,7 @@
 //! renders; the front-ends changed only at their constructor seam (a
 //! two-armed factory on `model.base`).
 
-use crate::adapters::{LoraAdapters, build_adapters};
+use crate::adapters::{LoraAdapters, build_adapters, validate_targets};
 use crate::config::{
     BackendKind, ModelConfig, ModelVariant, Precision, Quant, TaskKind, TrainConfig,
 };
@@ -317,8 +317,7 @@ pub fn encoder_fingerprint(variant: ModelVariant, max_length: usize) -> String {
 pub struct DiffusionTrainer;
 
 impl Trainer for DiffusionTrainer {
-    fn train(&mut self, config: &TrainConfig, sink: &mut dyn FnMut(TrainEvent)) -> Result<PathBuf> {
-        // Validate before any backend work, identically on every backend.
+    fn validate(&self, config: &TrainConfig) -> Result<()> {
         config.validate()?;
         if config.task != TaskKind::FlowMatching {
             bail!(
@@ -340,6 +339,10 @@ impl Trainer for DiffusionTrainer {
                  every MMDiT trunk projection"
             );
         }
+        validate_targets(
+            &MmditConfig::for_variant(config.model.variant).injectable_sites(),
+            &config.lora,
+        )?;
         // #134: block checkpointing replays block interiors in backward, and
         // its capture forward runs on a non-autodiff backend where Dropout is
         // identity — a replay would draw dropout masks the stored forward
@@ -351,23 +354,6 @@ impl Trainer for DiffusionTrainer {
                  lora.dropout: 0.0 or disable compute.grad_checkpointing"
             );
         }
-
-        // Resolve the resume plan HERE purely to fail fast (#180). The real
-        // one is built in `run_training`, after the adapters exist; this call
-        // is discarded. Without it a typo'd `resume.from`, or an unfinished
-        // artifact at the auto path, would not surface until after the dataset
-        // encode and a multi-gigabyte MMDiT load — minutes on the real model,
-        // for an error that is a config read and two file stats.
-        crate::resume::plan_resume(&config.resume, &config.output)?;
-
-        // Started frames the whole run, encode phase included, so SSE/bar
-        // consumers see the run begin before the (potentially long) one-time
-        // dataset encode rather than after it.
-        sink(TrainEvent::Started {
-            total_steps: config.steps.max(1),
-        });
-        std::fs::create_dir_all(&config.output.dir)
-            .with_context(|| format!("creating output dir {}", config.output.dir.display()))?;
 
         // Frozen-base quantization (int8/int4, #96) is validated only on the two
         // numerically-clean f32 paths — ndarray (the offline/CI path) and cuda
@@ -464,6 +450,29 @@ impl Trainer for DiffusionTrainer {
             ),
             _ => {}
         }
+        Ok(())
+    }
+
+    fn train(&mut self, config: &TrainConfig, sink: &mut dyn FnMut(TrainEvent)) -> Result<PathBuf> {
+        // Validate before any backend work, identically on every backend.
+        self.validate(config)?;
+
+        // Resolve the resume plan HERE purely to fail fast (#180). The real
+        // one is built in `run_training`, after the adapters exist; this call
+        // is discarded. Without it a typo'd `resume.from`, or an unfinished
+        // artifact at the auto path, would not surface until after the dataset
+        // encode and a multi-gigabyte MMDiT load — minutes on the real model,
+        // for an error that is a config read and two file stats.
+        crate::resume::plan_resume(&config.resume, &config.output)?;
+
+        // Started frames the whole run, encode phase included, so SSE/bar
+        // consumers see the run begin before the (potentially long) one-time
+        // dataset encode rather than after it.
+        sink(TrainEvent::Started {
+            total_steps: config.steps.max(1),
+        });
+        std::fs::create_dir_all(&config.output.dir)
+            .with_context(|| format!("creating output dir {}", config.output.dir.display()))?;
 
         // The one-time dataset encode ALWAYS runs on the CPU ndarray backend
         // in f32 — the parity-proven encoder path. See the module docs: f16
@@ -1526,7 +1535,7 @@ where
     }
 
     let sites = mmdit.injectable_sites();
-    let mut set = build_adapters::<AB>(&sites, &config.lora, &device);
+    let mut set = build_adapters::<AB>(&sites, &config.lora, &device)?;
     emit_phase(
         sink,
         PhaseName::Inject,
@@ -1537,14 +1546,6 @@ where
             config.lora.rank
         ),
     );
-    if set.deltas.is_empty() {
-        bail!(
-            "no injectable site matched lora.targets — the MMDiT advertises \
-             paths like blocks.0.attn.wq; a pattern such as \"blocks\\\\.\" \
-             matches all {} sites",
-            sites.len()
-        );
-    }
 
     let adapter_path = config
         .output

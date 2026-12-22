@@ -174,7 +174,7 @@ mod run {
             }],
         };
         let sites = mmdit.injectable_sites();
-        let mut set = build_adapters::<AB>(&sites, &lora, &device);
+        let mut set = build_adapters::<AB>(&sites, &lora, &device).expect("valid target patterns");
         for (i, delta) in set.deltas.iter_mut().enumerate() {
             let [d_in, rank] = delta.lora_a.weight.dims();
             let vals: Vec<f32> = det_vals(d_in * rank, 100 + i as u32)
@@ -317,7 +317,7 @@ mod run {
             }],
         };
         let sites = mmdit.injectable_sites();
-        let mut set = build_adapters::<AB>(&sites, &lora, &device);
+        let mut set = build_adapters::<AB>(&sites, &lora, &device).expect("valid target patterns");
         for (i, delta) in set.deltas.iter_mut().enumerate() {
             let [d_in, rank] = delta.lora_a.weight.dims();
             let vals: Vec<f32> = det_vals(d_in * rank, 100 + i as u32)

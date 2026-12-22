@@ -19,6 +19,15 @@ use std::path::PathBuf;
 /// write to stdout/stderr themselves — that's the caller's job. The returned
 /// path is the final adapter written to disk.
 pub trait Trainer {
+    /// Reject a `config` this trainer would refuse, from the config alone:
+    /// no file is opened and no event is emitted. [`train`](Self::train) makes
+    /// the same check first; a front-end calls it to answer a bad config
+    /// before it starts a run. The default checks the numeric values
+    /// ([`TrainConfig::validate`]).
+    fn validate(&self, config: &TrainConfig) -> Result<()> {
+        config.validate()
+    }
+
     /// Runs the job described by `config`, reporting progress by calling
     /// `sink` with [`TrainEvent`]s, and returns the path of the final adapter
     /// written to disk. Implementors must not render or write to
@@ -71,7 +80,7 @@ pub struct MockTrainer;
 
 impl Trainer for MockTrainer {
     fn train(&mut self, config: &TrainConfig, sink: &mut dyn FnMut(TrainEvent)) -> Result<PathBuf> {
-        config.validate()?;
+        self.validate(config)?;
         let total = config.steps.max(1);
         sink(TrainEvent::Started { total_steps: total });
 

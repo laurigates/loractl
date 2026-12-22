@@ -10,7 +10,7 @@ GUI (or any HTTP client) builds against. Design rationale lives in
 
 | Endpoint | Request | Success | Errors |
 |---|---|---|---|
-| `POST /runs` | `Content-Type: application/json`, body = a JSON `TrainConfig` (same schema as the YAML config file) | `201` `{"id":1,"events_url":"/runs/1/events"}` | `401` `{"error":"missing or invalid bearer token"}` — [auth](#authentication) is enabled and the request lacks the token<br>`400` `{"error":"…"}` — `output.dir`/`output.name` escape the [output base](#output-paths-are-confined)<br>`422` invalid body — plain-text diagnostic, see below<br>`429` `{"error":"…"}` — the [concurrency cap](#concurrency-cap) is saturated<br>(none of these create a run, and none burn an id) |
+| `POST /runs` | `Content-Type: application/json`, body = a JSON `TrainConfig` (same schema as the YAML config file) | `201` `{"id":1,"events_url":"/runs/1/events"}` | `401` `{"error":"missing or invalid bearer token"}` — [auth](#authentication) is enabled and the request lacks the token<br>`400` `{"error":"…"}` — a path escapes its base ([output](#output-paths-are-confined), [input](#input-paths-are-confined)), or the config is [refused by the trainer](#configs-are-checked-before-a-run-starts)<br>`422` invalid body — plain-text diagnostic, see below<br>`429` `{"error":"…"}` — the [concurrency cap](#concurrency-cap) is saturated<br>(none of these create a run, and none burn an id) |
 | `GET /runs/{id}/events` | — | `200` `text/event-stream`: full replay from event 0, then live tail, with keep-alive comments | `401` — same [auth](#authentication) gate as `POST /runs`<br>`404` `{"error":"unknown run id"}` — the id was never issued **or its run has been evicted** (see [Run retention](#run-retention)) |
 
 That is the whole M5 surface. There is no run listing, no status endpoint, no
@@ -20,7 +20,7 @@ and off by default** (see [Authentication](#authentication)); the default
 non-loopback bind without a token now refuses to start. The confinement and
 cap below are the guards that hold in every configuration.
 
-Error bodies are **not uniform**. `400` (path rejection), `404`, and `429` are
+Error bodies are **not uniform**. `400` (path or config rejection), `404`, and `429` are
 JSON `{"error": "…"}`, but the `422` comes from axum's `Json` extractor and is
 **plain text** (`content-type: text/plain; charset=utf-8`) describing the
 deserialization failure, e.g.:
@@ -39,7 +39,18 @@ to the body must strip them before posting.
 Do not parse `422` bodies as JSON — surface them as a human-readable
 diagnostic. A syntactically malformed body — not even valid JSON — is also a
 **plain-text** `400` from the extractor, so a client that wants to distinguish
-"bad path" from "bad JSON" must check `content-type`, not just the status.
+"bad config" from "bad JSON" must check `content-type`, not just the status.
+
+### Configs are checked before a run starts
+
+A body that deserializes can still be a config the trainer refuses: a negative
+`optim.lr`, a `lora.targets` pattern that is not a valid regex or matches no
+layer, a quantization mode the backend does not support. `POST /runs` asks the
+trainer first and answers `400` with its message, which names the config key.
+
+Only the config is read at this point. A problem that needs a file (a missing
+checkpoint, an empty dataset folder) still surfaces as a `failed` event on the
+run's stream.
 
 ## Authentication
 
@@ -255,7 +266,7 @@ whether the trainer returned an error or panicked:
 ```
 
 `error` is a human-readable message (the full `anyhow` error chain for trainer
-errors, or `"trainer panicked"` for a panic).
+errors, or `"trainer panicked: <message>"` for a panic).
 
 ## SSE framing
 
