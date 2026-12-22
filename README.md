@@ -334,6 +334,25 @@ files that training skips, caption files with no image, and phrases that at leas
 80% of the captions share. A shared phrase is a trait the captions cannot
 separate well, so it needs more varied photos. The command changes nothing.
 
+`captions draft` writes a first version for images that have no caption file,
+using any program you supply:
+
+```sh
+loractl captions draft path/to/my-images --with ./my-captioner --trigger-word "sks woman"
+```
+
+loractl runs `my-captioner IMAGE` once per image and saves what it prints,
+putting the trigger in front if it is missing. Existing `.txt` files are never
+changed, and arguments after `--` are passed to the program. Read the drafts
+before training: anything they leave out is learned as part of the trigger.
+
+[`scripts/caption-openai.py`](scripts/caption-openai.py) is a ready-made
+captioner for any OpenAI-compatible vision server, such as a local Ollama:
+
+```sh
+CAPTION_MODEL=<vision-model> loractl captions draft path/to/my-images --with scripts/caption-openai.py --trigger-word "sks woman"
+```
+
 #### Bucketing knobs
 
 Two opt-in knobs change *which* box an image is fitted to. Both are

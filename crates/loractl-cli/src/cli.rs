@@ -18,6 +18,7 @@ use loractl_core::{
     BackendKind, Device, NdArray, Precision, Quant, TaskKind, TrainConfig, TrainEvent,
     select_trainer,
 };
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tracing_subscriber::prelude::*;
@@ -392,6 +393,29 @@ enum CaptionsCommand {
         #[arg(long = "trigger-word", value_name = "WORD")]
         trigger_words: Vec<String>,
     },
+
+    /// Write a caption for every image that has no caption file, using a
+    /// captioning program you supply. Existing caption files are never changed.
+    ///
+    /// The program runs once per image, as `PROGRAM [ARGS]... IMAGE`, and
+    /// prints the caption to stdout. A failure stops the run; captions already
+    /// written stay, so running again continues from there.
+    Draft {
+        /// The dataset folder (`dataset.path`).
+        dataset: PathBuf,
+
+        /// The captioning program to run. It is run directly, not by a shell.
+        #[arg(long = "with", value_name = "PROGRAM")]
+        program: PathBuf,
+
+        /// Put this trigger word or phrase in front of any caption lacking it.
+        #[arg(long, value_name = "WORD")]
+        trigger_word: Option<String>,
+
+        /// Arguments for the program, after `--`.
+        #[arg(last = true, value_name = "ARGS")]
+        args: Vec<std::ffi::OsString>,
+    },
 }
 
 #[derive(Args)]
@@ -479,6 +503,12 @@ pub fn run(cli: Cli) -> Result<()> {
             dataset,
             trigger_words,
         }) => captions_check(&dataset, &trigger_words),
+        Command::Captions(CaptionsCommand::Draft {
+            dataset,
+            program,
+            trigger_word,
+            args,
+        }) => captions_draft(&dataset, &program, &args, trigger_word),
         Command::Sample(cmd) => sample(cmd),
         Command::Inspect(cmd) => inspect(cmd),
         Command::Init(cmd) => init(cmd),
@@ -490,6 +520,65 @@ pub fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
     }
+}
+
+fn captions_draft(
+    dataset: &Path,
+    program: &Path,
+    args: &[std::ffi::OsString],
+    trigger_word: Option<String>,
+) -> Result<()> {
+    let missing = loractl_core::captions::check_captions(dataset, &[])?.missing;
+    for image in &missing {
+        let caption_path = image.with_extension("txt");
+        // Two images sharing a stem share the caption the first one got.
+        if caption_path.exists() {
+            continue;
+        }
+        let caption = run_captioner(program, args, image)?;
+        let caption = loractl_core::captions::with_trigger(&caption, trigger_word.as_deref());
+        // `create_new`: a caption written by hand meanwhile is not replaced.
+        let mut file = std::fs::File::create_new(&caption_path)
+            .with_context(|| format!("creating {}", caption_path.display()))?;
+        if let Err(e) = file.write_all(format!("{caption}\n").as_bytes()) {
+            // A leftover empty file would read as a finished caption.
+            let _ = std::fs::remove_file(&caption_path);
+            return Err(e).with_context(|| format!("writing {}", caption_path.display()));
+        }
+        println!("{}: {caption}", caption_path.display());
+    }
+    if missing.is_empty() {
+        println!("every image already has a caption file");
+    }
+    println!();
+    captions_check(dataset, &Vec::from_iter(trigger_word))
+}
+
+/// Run the user's captioner on one image and return what it printed.
+fn run_captioner(program: &Path, args: &[std::ffi::OsString], image: &Path) -> Result<String> {
+    // Absolute, so an image name can never be read as an option.
+    let image = std::path::absolute(image)?;
+    let output = std::process::Command::new(program)
+        .args(args)
+        .arg(&image)
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::inherit())
+        .output()
+        .with_context(|| format!("running captioner {}", program.display()))?;
+    if !output.status.success() {
+        anyhow::bail!(
+            "captioner {} failed on {}: {}",
+            program.display(),
+            image.display(),
+            output.status
+        );
+    }
+    let caption = String::from_utf8(output.stdout)
+        .with_context(|| format!("captioner output for {} is not UTF-8", image.display()))?;
+    if caption.trim().is_empty() {
+        anyhow::bail!("captioner printed nothing for {}", image.display());
+    }
+    Ok(caption)
 }
 
 fn captions_check(dataset: &Path, trigger_words: &[String]) -> Result<()> {

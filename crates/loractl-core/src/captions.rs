@@ -140,8 +140,19 @@ fn words(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// `caption` on one line, prefixed with `trigger` unless it already contains it.
+pub fn with_trigger(caption: &str, trigger: Option<&str>) -> String {
+    let caption = caption.split_whitespace().collect::<Vec<_>>().join(" ");
+    match trigger.map(str::trim) {
+        Some(trigger) if !contains(&words(&caption), &words(trigger)) => {
+            format!("{trigger}, {caption}")
+        }
+        _ => caption,
+    }
+}
+
 fn contains(haystack: &[String], needle: &[String]) -> bool {
-    haystack.windows(needle.len()).any(|w| w == needle)
+    needle.is_empty() || haystack.windows(needle.len()).any(|w| w == needle)
 }
 
 /// Every reportable phrase in one caption. Phrases do not cross punctuation or
@@ -222,6 +233,19 @@ mod tests {
             "sks woman",
         );
         assert_eq!(found, vec![("tight braids".to_string(), 4)]);
+    }
+
+    #[test]
+    fn the_trigger_is_added_only_when_the_caption_lacks_it() {
+        let add = |caption| with_trigger(caption, Some("sks woman"));
+        assert_eq!(
+            add(" tight braids,\n outdoors\n"),
+            "sks woman, tight braids, outdoors"
+        );
+        assert_eq!(add("A photo of SKS woman."), "A photo of SKS woman.");
+        assert_eq!(add("sks womanly"), "sks woman, sks womanly");
+        assert_eq!(with_trigger("a dog", None), "a dog");
+        assert_eq!(with_trigger("a dog", Some(" ")), "a dog");
     }
 
     #[test]
