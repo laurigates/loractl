@@ -1713,7 +1713,7 @@ where
     let mut clean_streak = 0u32;
     let mut skips_at_min_scale = 0u32;
     let mut updates_applied = 0u64;
-    let checkpoint_every = config.output.checkpoint_every.max(1);
+    let checkpoint_every = config.output.checkpoint_every;
 
     // Optimizer state must be loaded AFTER `import_adapters`, which replaces
     // every factor and so mints fresh `ParamId`s — the ids the optimizer will
@@ -1937,7 +1937,7 @@ where
 
         crate::probe::phase("STEP_END", step);
 
-        if step % checkpoint_every == 0 && step != total {
+        if checkpoint_every > 0 && step % checkpoint_every == 0 && step != total {
             check_optimizer_state(&optim, &set, step, &config.compute)?;
             let path = config
                 .output

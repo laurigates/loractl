@@ -1322,3 +1322,26 @@ fn an_overflowed_optimizer_state_fails_before_anything_is_written() {
         assert!(written.is_empty(), "{written:?}");
     }
 }
+
+/// `checkpoint_every: 0` disables checkpoints here too; the final adapter is
+/// still written.
+#[test]
+fn a_zero_cadence_writes_no_checkpoint() {
+    let _rng = TRAIN_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let out = TempDir::new("diffusion-ckpt-off");
+    let mut cfg = config(&out, staged_dataset(&out));
+    cfg.steps = 2;
+    cfg.output.checkpoint_every = 0;
+    let mut checkpoints = Vec::new();
+    let adapter = DiffusionTrainer
+        .train(&cfg, &mut |event| {
+            if let TrainEvent::Checkpoint { step, .. } = event {
+                checkpoints.push(step);
+            }
+        })
+        .expect("the run completes");
+    assert_eq!(checkpoints, Vec::<u64>::new());
+    assert!(adapter.exists());
+}

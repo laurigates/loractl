@@ -63,7 +63,7 @@ optim:
 output:
   dir: ./output
   name: my-lora
-  checkpoint_every: 250
+  checkpoint_every: 250 # write a checkpoint every N steps (0 = disabled)
   sample_every: 0 # write a validation sample every N steps (0 = disabled)
 
 # Resume (#180). Optional — omitting this block keeps the historical
