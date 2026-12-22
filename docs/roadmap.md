@@ -577,6 +577,16 @@ alternatives they were chosen over — are
   inside `check_step_loss`, whose message blames f16 range unconditionally —
   so without the guard the operator is sent to `compute.precision` instead of to
   the file. A truncated file is a separate failure and does not parse.
+- **A diverged or untrained adapter is not exported.** `export_adapters` refuses
+  a non-finite weight before it opens the file, since an update that diverges
+  right before a write has been seen by no loss check. A run whose updates were
+  all skipped for non-finite gradients fails, and one that keeps skipping with
+  the loss scale at its minimum stops early. Finite gradients that overflow when
+  AdamW squares them are applied as zero updates, so its state is checked before
+  every write and a non-finite value ends the run (`check_optimizer_state`). f16
+  is exempt from that last check: a scaled gradient above 256 overflows there,
+  which freezes single weights while the rest trains. A sidecar written from
+  such a state is refused on resume.
 - **Adapters and sidecars are written to a temporary file and renamed**
   (`crates/loractl-core/src/atomic_file.rs`), so an interrupted write leaves the
   previous artifact intact. The adapter and its sidecar are still two renames;

@@ -220,9 +220,9 @@ Three properties a client should rely on, all pinned by tests:
   them for exactly this reason — they never contaminate a measured step.
 
 `warning` carries any non-fatal advisory the trainer wants an operator to see:
-a config that leaves the measured fit envelope, an f16 gradient overflow that
-skipped a step, or — with no ordering guarantee relative to `phase`/`step` — a
-**resume announcement** (#180).
+a config that leaves the measured fit envelope, a gradient overflow that
+skipped a step (a run that only skips ends in `failed`), or — with no ordering
+guarantee relative to `phase`/`step` — a **resume announcement** (#180).
 
 The **fit-envelope advisory** (#179) is the one warning with an ordering
 guarantee, because its whole value is being early: on the diffusion path it is

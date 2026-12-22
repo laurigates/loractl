@@ -172,6 +172,18 @@ pub(crate) struct OwnedF32Tensor {
     pub(crate) bytes: Vec<u8>,
 }
 
+impl OwnedF32Tensor {
+    /// The first NaN or infinite element, if there is one.
+    pub(crate) fn first_non_finite(&self) -> Option<f32> {
+        self.bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
+            .find(|v| !v.is_finite())
+    }
+}
+
 impl View for &OwnedF32Tensor {
     fn dtype(&self) -> Dtype {
         Dtype::F32
@@ -296,6 +308,11 @@ fn sd_webui_hashes(bytes: &[u8]) -> (String, String) {
 /// tensor ordering to hash the data region without materializing it — would
 /// be a silent-drift hazard for a bounded allocation saving. Revisit if
 /// `import_adapters`-scale files ever grow by an order of magnitude.
+///
+/// # Errors
+///
+/// A non-finite weight is refused before the file is opened, so a diverged run
+/// leaves whatever was at `path` in place.
 pub fn export_adapters<B: Backend>(
     set: &LoraAdapters<B>,
     fmt: ExportFormat,
@@ -325,6 +342,19 @@ pub fn export_adapters<B: Backend>(
         tensors.push((mapper.down_key(target), to_owned_f32(down)));
         tensors.push((mapper.up_key(target), to_owned_f32(up)));
         tensors.push((mapper.alpha_key(target), scalar_f32(alpha)));
+    }
+
+    // Checked before the file is opened: the loss of a step is checked before
+    // its update, so an update that diverged right before this write has not
+    // been seen by anything yet.
+    for (key, tensor) in &tensors {
+        if let Some(bad) = tensor.first_non_finite() {
+            bail!(
+                "refusing to export an adapter to {}: tensor {key} contains {bad}, \
+                 most likely because training diverged in the last update",
+                path.display()
+            );
+        }
     }
 
     // Borrow the owned tensors as `View`s for the serializer.

@@ -1216,3 +1216,108 @@ fn an_unresolvable_tokenizer_fails_before_any_checkpoint_is_loaded() {
         "a checkpoint was loaded before the tokenizer was resolved: {loads:?}"
     );
 }
+
+/// Steps emitted before a run that must fail did, and its error.
+fn failing_run(config: &TrainConfig) -> (u64, String) {
+    let mut steps = 0;
+    let err = DiffusionTrainer
+        .train(config, &mut |event| {
+            if let TrainEvent::Step { .. } = event {
+                steps += 1;
+            }
+        })
+        .expect_err("the run must not report success");
+    (steps, format!("{err:#}"))
+}
+
+/// The loss is checked before each update, so an update that diverges on the
+/// last step is seen only by the export, which must refuse to write it.
+#[test]
+fn an_update_that_diverges_on_the_last_step_writes_no_adapter() {
+    let _rng = TRAIN_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let out = TempDir::new("diffusion-diverged");
+    let mut cfg = config(&out, staged_dataset(&out));
+    cfg.steps = 1;
+    // Each is finite as an f32 but their product, AdamW's decay, is not.
+    cfg.optim.lr = 1e38;
+    cfg.optim.weight_decay = 100.0;
+    let (steps, message) = failing_run(&cfg);
+    assert_eq!(steps, 1, "the loss of the only step was fine");
+    assert!(message.contains("refusing to export"), "{message}");
+    assert!(!cfg.output.dir.join("krea2-lora.safetensors").exists());
+}
+
+/// A run whose every update is skipped trains nothing. A short one is refused
+/// at the end; a long one stops once the loss scale has reached its floor and
+/// the skips continue, instead of running to the end.
+#[test]
+fn a_run_that_never_applies_an_update_fails() {
+    let _rng = TRAIN_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let out = TempDir::new("diffusion-all-skipped");
+    let mut cfg = config(&out, staged_dataset(&out));
+    cfg.dataset.batch_size = 1;
+    cfg.output.checkpoint_every = 10_000;
+
+    // A source whose `lora_up` is zero and whose `lora_down` is huge: it adds
+    // nothing to the forward, so the loss is finite, but the gradient of
+    // `lora_up` carries `lora_down` times alpha and overflows at any loss scale.
+    cfg.lora.alpha = 1e30;
+    let device = Default::default();
+    let mut set = loractl_core::build_adapters::<loractl_core::NdArray>(
+        &loractl_core::MmditConfig::tiny_krea2().injectable_sites(),
+        &cfg.lora,
+        &device,
+    );
+    for delta in &mut set.deltas {
+        let huge = burn::tensor::Tensor::full(delta.lora_a.weight.dims(), 1e30, &device);
+        delta.lora_a.weight = burn::module::Param::from_tensor(huge);
+    }
+    let source = out.0.join("overflowing.safetensors");
+    let format = loractl_core::ExportFormat::Krea2Diffusers;
+    loractl_core::export_adapters(&set, format, None, &source).expect("finite weights");
+    cfg.resume.from = Some(source);
+    cfg.steps = 2;
+    let (steps, message) = failing_run(&cfg);
+    assert_eq!(steps, 2);
+    assert!(message.contains("nothing was trained"), "{message}");
+    assert!(!cfg.output.dir.join("krea2-lora.safetensors").exists());
+
+    // 14 halvings take the scale from 16384 to 1, then ten skips at the floor.
+    cfg.steps = 1000;
+    let (steps, message) = failing_run(&cfg);
+    assert_eq!(steps, 24, "{message}");
+    assert!(message.contains("cannot recover"), "{message}");
+}
+
+/// Gradients that are finite but overflow when AdamW squares them freeze every
+/// weight they reach: each update is applied, is zero, and leaves a finite loss.
+/// Neither the untouched adapter nor its unusable optimizer state is written, as
+/// a checkpoint or as the final export.
+#[test]
+fn an_overflowed_optimizer_state_fails_before_anything_is_written() {
+    let _rng = TRAIN_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let out = TempDir::new("diffusion-frozen");
+    let mut cfg = config(&out, staged_dataset(&out));
+    cfg.lora.alpha = 1e38;
+    for (steps, checkpoint_every) in [(2, 10_000), (4, 2)] {
+        cfg.steps = steps;
+        cfg.output.checkpoint_every = checkpoint_every;
+        let (stopped_at, message) = failing_run(&cfg);
+        assert_eq!(stopped_at, 2, "{message}");
+        assert!(
+            message.contains("exp_avg_sq contains inf at step 2"),
+            "{message}"
+        );
+        let written: Vec<_> = std::fs::read_dir(&cfg.output.dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert!(written.is_empty(), "{written:?}");
+    }
+}

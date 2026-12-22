@@ -72,7 +72,7 @@
 
 use crate::adapters::{LoraAdapters, build_adapters};
 use crate::config::{
-    BackendKind, ModelConfig, ModelVariant, Precision, Quant, TaskKind, TrainConfig,
+    BackendKind, ComputeConfig, ModelConfig, ModelVariant, Precision, Quant, TaskKind, TrainConfig,
 };
 use crate::dataset::{CaptionDropout, plan_dataset, plan_for_step, prepare_dataset};
 use crate::event::{PhaseCounters, PhaseName, TrainEvent};
@@ -276,6 +276,10 @@ const INITIAL_LOSS_SCALE: f32 = 16384.0;
 const MAX_LOSS_SCALE: f32 = 65536.0;
 /// See [`INITIAL_LOSS_SCALE`].
 const MIN_LOSS_SCALE: f32 = 1.0;
+/// Consecutive skipped updates at [`MIN_LOSS_SCALE`] that end the run. Above the
+/// floor a skip lowers the scale and may cure the next step; at the floor there
+/// is nothing left to lower.
+const MAX_SKIPS_AT_MIN_SCALE: u32 = 10;
 /// Clean steps before the scale doubles.
 const SCALE_GROWTH_INTERVAL: u32 = 50;
 
@@ -1329,6 +1333,33 @@ pub fn load_quant_module<B: burn::tensor::backend::Backend>(
     Ok(module)
 }
 
+/// Refuse to write an artifact once AdamW's state holds a NaN or an infinity.
+///
+/// A finite gradient whose square overflows leaves an infinite second moment.
+/// Every later update of that weight is then zero, while the loss and the
+/// gradients stay finite and no update is skipped.
+///
+/// f16 is exempt. There a gradient overflows when squared from 256 on, far
+/// below what the loss scale admits, so single frozen weights are expected and
+/// the rest still trains.
+fn check_optimizer_state<AB: AutodiffBackend>(
+    optim: &crate::resume::LoraOptimizer<AB>,
+    set: &LoraAdapters<AB>,
+    step: u64,
+    compute: &ComputeConfig,
+) -> Result<()> {
+    if compute.precision == Precision::F16 {
+        return Ok(());
+    }
+    if let Some((key, bad)) = crate::resume::non_finite_moment(optim, set) {
+        bail!(
+            "the optimizer state {key} contains {bad} at step {step}, so that weight can \
+             no longer be trained, and the adapter was not written"
+        );
+    }
+    Ok(())
+}
+
 /// The per-step loss invariants, shared by both step arms (block-checkpointed
 /// and monolithic) since both report the same MSE, `mean(diff²)`. A healthy
 /// value is finite **and** non-negative; each violation is a different bug and
@@ -1646,6 +1677,8 @@ where
         .init::<AB, LoraAdapters<AB>>();
     let mut loss_scale = INITIAL_LOSS_SCALE;
     let mut clean_streak = 0u32;
+    let mut skips_at_min_scale = 0u32;
+    let mut updates_applied = 0u64;
     let checkpoint_every = config.output.checkpoint_every.max(1);
 
     // Optimizer state must be loaded AFTER `import_adapters`, which replaces
@@ -1842,6 +1875,8 @@ where
 
         if grads_finite {
             set = optim.step(lr, set, grads);
+            updates_applied += 1;
+            skips_at_min_scale = 0;
             clean_streak += 1;
             if clean_streak >= SCALE_GROWTH_INTERVAL && loss_scale < MAX_LOSS_SCALE {
                 loss_scale = (loss_scale * 2.0).min(MAX_LOSS_SCALE);
@@ -1849,6 +1884,9 @@ where
             }
         } else {
             clean_streak = 0;
+            if loss_scale <= MIN_LOSS_SCALE {
+                skips_at_min_scale += 1;
+            }
             loss_scale = (loss_scale / 2.0).max(MIN_LOSS_SCALE);
             sink(TrainEvent::Warning {
                 message: format!(
@@ -1856,11 +1894,19 @@ where
                      loss scale halved to {loss_scale}"
                 ),
             });
+            if skips_at_min_scale >= MAX_SKIPS_AT_MIN_SCALE {
+                bail!(
+                    "step {step}: the last {skips_at_min_scale} updates were skipped for \
+                     non-finite gradients with the loss scale already at its minimum \
+                     ({MIN_LOSS_SCALE}), so the run cannot recover"
+                );
+            }
         }
 
         crate::probe::phase("STEP_END", step);
 
         if step % checkpoint_every == 0 && step != total {
+            check_optimizer_state(&optim, &set, step, &config.compute)?;
             let path = config
                 .output
                 .dir
@@ -1887,6 +1933,15 @@ where
         }
     }
 
+    // A zero-step resume runs no step and is not a failure. A warmup step at
+    // rate 0 counts as applied.
+    if start_step <= total && updates_applied == 0 {
+        bail!(
+            "every step of this run ({start_step}..={total}) had its update skipped for \
+             non-finite gradients, so nothing was trained and no adapter was exported"
+        );
+    }
+
     // The final artifact IS the interop artifact: a kohya-ss export, carrying
     // the `__metadata__` header a ComfyUI/Civitai-style consumer reads its
     // trigger words and training record from.
@@ -1900,6 +1955,7 @@ where
     // `resume.from` into another path still writes its output.
     let unchanged = start_step > total && plan.is_some_and(|p| p.source_is(&adapter_path));
     if !unchanged {
+        check_optimizer_state(&optim, &set, steps_done, &config.compute)?;
         export_adapters(
             &set,
             ExportFormat::Krea2Diffusers,
@@ -2322,6 +2378,55 @@ mod phase_cadence_tests {
 #[cfg(test)]
 mod step_loss_tests {
     use super::check_step_loss;
+    use crate::config::{ComputeConfig, Precision};
+
+    /// One overflowed second moment is fatal where it means divergence, and
+    /// ordinary at f16, whose range a squared gradient leaves from 256 on.
+    #[test]
+    fn a_non_finite_optimizer_state_is_refused_except_at_f16() {
+        use burn::optim::{AdamWConfig, GradientsParams, Optimizer};
+        type AB = burn::backend::Autodiff<burn::backend::NdArray>;
+        let device = Default::default();
+        let lora = crate::config::LoraConfig {
+            targets: vec![crate::config::TargetSpec {
+                pattern: r"blocks\.0\.attn\.wq$".into(),
+                rank: None,
+                alpha: None,
+            }],
+            ..Default::default()
+        };
+        let sites = crate::mmdit::MmditConfig::tiny_krea2().injectable_sites();
+        let state = |grad: f32| {
+            let set = crate::adapters::build_adapters::<AB>(&sites, &lora, &device);
+            let up = &set.deltas[0].lora_b.weight;
+            let mut grads = GradientsParams::new();
+            grads.register(
+                up.id,
+                burn::tensor::Tensor::<burn::backend::NdArray, 2>::full(up.dims(), grad, &device),
+            );
+            let mut optim = AdamWConfig::new().init::<AB, crate::adapters::LoraAdapters<AB>>();
+            let set = optim.step(1e-3, set, grads);
+            (optim, set)
+        };
+        let check = |(optim, set): &(_, _), precision| {
+            let compute = ComputeConfig {
+                precision,
+                ..ComputeConfig::default()
+            };
+            super::check_optimizer_state::<AB>(optim, set, 9, &compute).map_err(|e| e.to_string())
+        };
+
+        let overflowed = state(1e25);
+        for precision in [Precision::F32, Precision::Bf16] {
+            let msg = check(&overflowed, precision).expect_err("1e25 squared is not an f32");
+            assert!(
+                msg.contains("blocks.0.attn.wq.lora_up.exp_avg_sq contains inf at step 9"),
+                "{msg}"
+            );
+        }
+        assert_eq!(check(&overflowed, Precision::F16), Ok(()));
+        assert_eq!(check(&state(1.0), Precision::F32), Ok(()));
+    }
 
     #[test]
     fn a_healthy_mse_passes() {

@@ -752,6 +752,37 @@ pub fn save_optimizer_state<AB: AutodiffBackend>(
     .with_context(|| format!("writing optimizer state to {}", path.display()))
 }
 
+/// The first NaN or infinite value in AdamW's state for `set`, with its sidecar
+/// key. [`load_optimizer_state`] refuses a sidecar that holds one.
+pub(crate) fn non_finite_moment<AB: AutodiffBackend>(
+    optim: &LoraOptimizer<AB>,
+    set: &LoraAdapters<AB>,
+) -> Option<(String, f32)> {
+    let records = optim.to_record();
+    for (delta, target) in set.deltas.iter().zip(&set.targets) {
+        for (suffix, is_down) in FACTOR_KEYS {
+            let id = if is_down {
+                delta.lora_a.weight.id
+            } else {
+                delta.lora_b.weight.id
+            };
+            let Some(record) = records.get(&id) else {
+                continue;
+            };
+            let state: AdamWState<AB::InnerBackend, 2> = record.clone().into_state::<2>();
+            for (kind, moment) in [
+                ("exp_avg", state.momentum.moment_1),
+                ("exp_avg_sq", state.momentum.moment_2),
+            ] {
+                if let Some(bad) = to_owned_f32(moment).first_non_finite() {
+                    return Some((moment_key(target, suffix, kind), bad));
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Read a sidecar back into `optim`, rebuilding the `ParamId` map against the
 /// **current** `set`.
 ///
