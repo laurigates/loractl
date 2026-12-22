@@ -181,8 +181,8 @@ separate, CPU-only binary: `cargo install --path crates/loractl-api`.
 A finished run normally leaves no visual record — the `TrainEvent` stream is
 rendered live and gone. Build the CLI with the `plot` feature and `loractl train`
 also writes **`<output.dir>/<output.name>.curve.png`** beside the adapter (same
-stem) at the end of the run: the loss series on top, the learning rate beneath it (flat
-today; it moves once an LR schedule lands, #212), both against step.
+stem) at the end of the run: the loss series on top, the learning rate beneath it
+(flat unless `optim.schedule` is set), both against step.
 
 ```
 cargo install --path crates/loractl-cli --features plot      # or: just install wgpu,plot
@@ -193,8 +193,10 @@ event stream as the progress bar (core is untouched), pure Rust — `plotters`
 with an embedded font, no system freetype/fontconfig. A failed plot is logged
 as a warning and **never fails the run**: the adapter already exists by then.
 It is only written when the run reaches `Finished`, so an aborted run leaves
-no curve. Steps with a NaN/inf loss are omitted with a warning saying how many.
-`just lint-plot` / `just test-plot` cover it in CI.
+no curve. Vertical lines mark where the run wrote a checkpoint (orange) or a
+validation sample (green, half height). Steps with a NaN/inf loss are omitted
+with a warning saying how many. `just lint-plot` / `just test-plot` cover it in
+CI.
 
 While it trains, the same build appends every step, checkpoint and sample event
 to **`<output.dir>/<output.name>.steps.jsonl`**, one line each in the wire shape
@@ -206,7 +208,7 @@ whole training. For a final adapter that is the log with the same stem; for a
 earlier steps. To keep them, first copy the old log to the new name beside the
 checkpoint. Rows at or after the resume step are dropped: resuming from an
 earlier checkpoint discards the abandoned branch, and a fresh run starts the log
-over. Steps trained by a build without the feature are missing from the log.
+over. A run with no step left to train plots everything in the log. Steps trained by a build without the feature are missing from the log.
 When earlier steps are missing, the run warns and names the log it looked for.
 
 ### Sampling & adapter I/O

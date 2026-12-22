@@ -687,6 +687,9 @@ warmup/decay curve; under the default constant schedule it is a flat line.
   run's warning names the path it tried. Nothing is written before that step,
   so a run that dies in setup keeps the old log. A run with no step left to
   train plots the logged ones; it used to overwrite the curve with empty axes.
+- **Marks checkpoints and samples.** An orange line per `Checkpoint` and a
+  half-height green one per `Sample`, on both panels, restored across a resume
+  like the steps.
 - **Gated.** `just lint-plot` (CI `feature-lints`) and `just test-plot` (CI
   `test` job) cover the feature.
 - **`rerun` is a separate, later evaluation** (live scalars plus validation
