@@ -41,7 +41,9 @@
 //!
 //! Under `<dataset>/.loractl-cache/`, keyed by the image file name (latents)
 //! or stem (conditioning — captions are stem-keyed by convention, so images
-//! sharing a stem share a caption), the bucket shape, and a caller-supplied
+//! sharing a stem share a caption), a **content hash** of what was encoded
+//! (the image file's bytes, or the trimmed caption text; [`HASH_LEN`] hex
+//! digits of SHA-256), the bucket shape, and a caller-supplied
 //! **fingerprint** (encoder identity — e.g. `"qwen-vae-f8x16+krea2-4b-ml512"`);
 //! change the fingerprint — by *any* character — and the cache misses rather
 //! than serving stale tensors from a different encoder setup (the filename
@@ -49,16 +51,16 @@
 //! sanitization cannot alias two fingerprints):
 //!
 //! ```text
-//! {file_name}.{w}x{h}.{fingerprint}.latent.safetensors  "latent"        [1, z, h', w']
-//! {stem}.{fingerprint}.cond.safetensors                 "conditioning"  [1, s, n, d]
-//!                                                       "mask"          [1, s] (f32 0/1)
+//! {file_name}.{w}x{h}.{hash}.{fingerprint}.latent.safetensors  "latent"        [1, z, h', w']
+//! {stem}.{hash}.{fingerprint}.cond.safetensors                 "conditioning"  [1, s, n, d]
+//!                                                              "mask"          [1, s] (f32 0/1)
 //! ```
 //!
-//! Cache keys deliberately do **not** hash file contents: an image or
-//! caption edited *in place* under the same name serves the stale cache
-//! until `.loractl-cache/` is deleted. Content-hash invalidation can come
-//! later if it earns its cost; delete the cache dir after editing a dataset
-//! in place.
+//! So an image or caption edited *in place* misses and is re-encoded, and
+//! reverting the edit hits again. The superseded file stays until
+//! [`stale_cache_files`] is used to prune it: a concurrent run over the same
+//! dataset may still be reading it, so nothing here deletes on its own.
+//! The cost is one full read of every image per scan, in parallel.
 //!
 //! ## Residency: O(batch), never O(dataset) (#175)
 //!
@@ -119,8 +121,8 @@
 //!
 //! Two invariants make that safe to have done at all, and both are pinned by
 //! tests: the decode is **bit-identical** to the serial path it replaced
-//! (cache keys are name/bucket/fingerprint and never content, so a changed
-//! value would invalidate nothing and corrupt silently), and everything
+//! (cache keys cover the source bytes and never the decoded values, so a
+//! changed value would invalidate nothing and corrupt silently), and everything
 //! observable — encoder call order, progress order, error order, cached
 //! bytes — is still scan order, independent of the machine's core count.
 //!
@@ -145,7 +147,7 @@
 //! - **One shared empty entry, not one per example.** [`prepare_dataset`]
 //!   encodes `""` through the same `encode_caption` closure and caches it once,
 //!   fingerprint-keyed, as `{fingerprint}.empty.cond.safetensors` (a name no
-//!   `{stem}.{fingerprint}.cond.safetensors` can equal: equality would force
+//!   `{stem}.{hash}.{fingerprint}.cond.safetensors` can equal: equality would force
 //!   the fingerprint to end in `empty`, and every real one ends in an encoder
 //!   tag such as `-t2`). Conditioning is 60 MiB per
 //!   example on the real model, so any per-example variant is a non-starter.
@@ -175,6 +177,8 @@ use anyhow::{Context, Result, bail};
 use burn::tensor::backend::Backend;
 use burn::tensor::{Int, Tensor, TensorData};
 use rayon::prelude::*;
+use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 
@@ -558,8 +562,8 @@ pub(crate) fn scan_dataset(
 ///   per channel — the least efficient possible form of a transpose, and the
 ///   one shape that defeats both the prefetcher and autovectorization.
 ///
-/// That this stays exact is not a nicety. Cache keys are
-/// name/bucket/fingerprint and **never content**, so a resize or transpose
+/// That this stays exact is not a nicety. Cache keys cover
+/// the source bytes and **never the decoded values**, so a resize or transpose
 /// change invalidates nothing on disk: a shifted value would silently mix
 /// old-algorithm and new-algorithm latents inside one adapter, with no error
 /// anywhere. Pinned by `dataset_pipeline.rs`'s
@@ -649,6 +653,31 @@ fn fnv1a64(s: &str) -> u64 {
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
     hash
+}
+
+/// Hex digits of SHA-256 kept in a cache file name (64 bits).
+const HASH_LEN: usize = 16;
+
+fn short_hash(hasher: Sha256) -> String {
+    hasher.finalize()[..HASH_LEN / 2]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// The cache-key hash of a caption (already trimmed by [`scan_dataset`]).
+fn caption_hash(caption: &str) -> String {
+    short_hash(Sha256::new_with_prefix(caption))
+}
+
+/// The cache-key hash of an image file's bytes, streamed so a scan never holds
+/// a whole file.
+fn image_hash(path: &Path) -> Result<String> {
+    let mut file =
+        std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    let mut hasher = Sha256::new();
+    std::io::copy(&mut file, &mut hasher).with_context(|| format!("hashing {}", path.display()))?;
+    Ok(short_hash(hasher))
 }
 
 /// Read named f32 tensors from a cache file; `None` on a miss (and *only* on
@@ -817,16 +846,18 @@ impl DatasetCache {
         Ok(Self { dir, fingerprint })
     }
 
-    fn latent_path(&self, file_name: &str, bucket: Bucket) -> PathBuf {
+    fn latent_path(&self, file_name: &str, bucket: Bucket, hash: &str) -> PathBuf {
         self.dir.join(format!(
-            "{file_name}.{}x{}.{}.latent.safetensors",
+            "{file_name}.{}x{}.{hash}.{}.latent.safetensors",
             bucket.width, bucket.height, self.fingerprint
         ))
     }
 
-    fn cond_path(&self, stem: &str) -> PathBuf {
-        self.dir
-            .join(format!("{stem}.{}.cond.safetensors", self.fingerprint))
+    fn cond_path(&self, stem: &str, hash: &str) -> PathBuf {
+        self.dir.join(format!(
+            "{stem}.{hash}.{}.cond.safetensors",
+            self.fingerprint
+        ))
     }
 
     /// The one shared empty-caption conditioning (#219). See the module docs
@@ -1324,6 +1355,8 @@ pub struct DatasetProgress<'a> {
 struct EntryPaths<'a> {
     file_name: &'a str,
     stem: &'a str,
+    /// The image's content hash, as keyed into `latent`.
+    image_hash: String,
     latent: PathBuf,
     cond: PathBuf,
 }
@@ -1349,12 +1382,117 @@ fn entry_paths<'a>(
         .file_stem()
         .and_then(|s| s.to_str())
         .with_context(|| format!("non-UTF-8 image name {}", entry.image_path.display()))?;
+    let image_hash = image_hash(&entry.image_path)?;
     Ok(EntryPaths {
         file_name,
         stem,
-        latent: cache.latent_path(file_name, bucket),
-        cond: cache.cond_path(stem),
+        latent: cache.latent_path(file_name, bucket, &image_hash),
+        cond: cache.cond_path(stem, &caption_hash(&entry.caption)),
+        image_hash,
     })
+}
+
+/// [`entry_paths`] for every entry, in scan order. Parallel because each one
+/// reads its whole image; the first failing entry's error is the one returned.
+fn all_entry_paths<'a>(
+    entries: &'a [DatasetEntry],
+    buckets: &[Bucket],
+    cache: &DatasetCache,
+) -> Result<Vec<EntryPaths<'a>>> {
+    entries
+        .par_iter()
+        .map(|entry| entry_paths(entry, buckets[entry.bucket], cache))
+        .collect::<Vec<_>>()
+        .into_iter()
+        .collect()
+}
+
+/// Cache files under `dataset_dir` that no current image or caption maps to:
+/// entries superseded by an edit, entries for removed files, and entries
+/// written before names carried a content hash. Sorted.
+///
+/// Entries for other fingerprints and bucket shapes are **kept** while their
+/// content is current, since another config over the same dataset may use them.
+/// A run still training on superseded entries fails if they are deleted.
+pub fn stale_cache_files(dataset_dir: &Path) -> Result<Vec<PathBuf>> {
+    let mut buckets = bucket_set(&DatasetConfig::default())?;
+    let entries = scan_dataset(dataset_dir, &mut buckets, false)?;
+    let cache_dir = dataset_dir.join(".loractl-cache");
+    let read = match std::fs::read_dir(&cache_dir) {
+        Ok(read) => read,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", cache_dir.display())),
+    };
+
+    let live = entries
+        .par_iter()
+        .map(|entry| {
+            let name = |part: Option<&std::ffi::OsStr>| {
+                part.and_then(|s| s.to_str())
+                    .map(str::to_string)
+                    .with_context(|| format!("non-UTF-8 image name {}", entry.image_path.display()))
+            };
+            Ok([
+                (
+                    name(entry.image_path.file_name())?,
+                    image_hash(&entry.image_path)?,
+                ),
+                (
+                    name(entry.image_path.file_stem())?,
+                    caption_hash(&entry.caption),
+                ),
+            ])
+        })
+        .collect::<Result<Vec<_>>>()?
+        .into_iter()
+        .flatten()
+        .collect::<HashSet<_>>();
+
+    let mut stale = Vec::new();
+    for file in read {
+        let path = file?.path();
+        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if cache_key(name).is_some_and(|key| !key.is_some_and(|key| live.contains(&key))) {
+            stale.push(path);
+        }
+    }
+    stale.sort();
+    Ok(stale)
+}
+
+/// Split a cache file name into its `(image file name or stem, content hash)`.
+///
+/// Outer `None`: not a per-entry cache file (the shared empty-caption entry, a
+/// temp file, anything foreign). Inner `None`: a per-entry file whose name has
+/// no content hash. Parsed from the right, because only the leading image name
+/// may itself contain dots.
+fn cache_key(name: &str) -> Option<Option<(String, String)>> {
+    let is_hash =
+        |s: &&str| s.len() == HASH_LEN && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    if let Some(rest) = name.strip_suffix(".latent.safetensors") {
+        let mut parts = rest.rsplitn(4, '.').skip(1);
+        let hash = parts.next().filter(is_hash);
+        let source = parts.nth(1);
+        return Some(
+            source
+                .zip(hash)
+                .map(|(s, h)| (s.to_string(), h.to_string())),
+        );
+    }
+    let rest = name.strip_suffix(".cond.safetensors")?;
+    if rest.ends_with(".empty") {
+        return None;
+    }
+    let mut parts = rest.rsplitn(3, '.').skip(1);
+    let hash = parts.next().filter(is_hash);
+    let source = parts.next();
+    Some(
+        source
+            .zip(hash)
+            .map(|(s, h)| (s.to_string(), h.to_string())),
+    )
 }
 
 /// Where one entry's latent comes from — the **single** hit/miss decision, made
@@ -1472,10 +1610,7 @@ pub fn prepare_dataset<B: Backend>(
     let total = entries.len();
     // Resolved up front so the decode pre-pass can consult a latent path
     // without re-deriving it, and so the two derivations cannot disagree.
-    let cache_paths = entries
-        .iter()
-        .map(|entry| entry_paths(entry, buckets[entry.bucket], &cache))
-        .collect::<Result<Vec<_>>>()?;
+    let cache_paths = all_entry_paths(&entries, &buckets, &cache)?;
 
     let mut items = Vec::with_capacity(entries.len());
     let window = decode_window();
@@ -1496,10 +1631,20 @@ pub fn prepare_dataset<B: Backend>(
                     Some(shapes) => Ok(LatentSource::Cached(ranked::<4>(
                         &shapes[0], "latent", latent,
                     )?)),
-                    None => Ok(LatentSource::Decoded(decode_image_for_bucket(
-                        &entry.image_path,
-                        buckets[entry.bucket],
-                    )?)),
+                    None => {
+                        let pixels =
+                            decode_image_for_bucket(&entry.image_path, buckets[entry.bucket])?;
+                        // The key was hashed at scan time, possibly hours ago:
+                        // storing newer pixels under it would poison the cache.
+                        if image_hash(&entry.image_path)? != cache_paths[i].image_hash {
+                            bail!(
+                                "{} changed while the dataset was being encoded — re-run to \
+                                 encode the new version",
+                                entry.image_path.display()
+                            );
+                        }
+                        Ok(LatentSource::Decoded(pixels))
+                    }
                 }
             })
             .collect();
@@ -1666,9 +1811,8 @@ pub fn plan_dataset(
 
     let total = entries.len();
     let mut items = Vec::with_capacity(entries.len());
-    for (done, entry) in entries.iter().enumerate() {
-        let bucket = buckets[entry.bucket];
-        let paths = entry_paths(entry, bucket, &cache)?;
+    let cache_paths = all_entry_paths(&entries, &buckets, &cache)?;
+    for (done, (entry, paths)) in entries.iter().zip(cache_paths).enumerate() {
         progress(DatasetProgress {
             done,
             total,

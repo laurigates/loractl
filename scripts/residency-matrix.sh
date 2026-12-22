@@ -573,8 +573,8 @@ kv "ENCODE_WORK_S_cold" "$(encode_work "$OUT/cold-$N_MAX.log")"
 #
 # Warm arms only, ~1.8 min each. Each size gets its own directory holding the
 # first N images plus THEIR cache entries, copied out of the shared encode. Both
-# cache filename forms -- `{file_name}.{w}x{h}.{fp}.latent` and
-# `{stem}.{fp}.cond` -- begin with the stem, so one glob per image takes both.
+# cache filename forms -- `{file_name}.{w}x{h}.{hash}.{fp}.latent` and
+# `{stem}.{hash}.{fp}.cond` -- begin with the stem, so one glob per image takes both.
 
 for side in before after; do
     worktree="$REPO_ROOT/tmp/residency-matrix/worktrees/$side"

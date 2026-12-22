@@ -394,15 +394,25 @@ Two consequences worth planning for:
   geometry. Flipping `no_upscale` re-encodes only the images it actually
   affects.
 
-> **Editing a dataset in place? Delete `.loractl-cache/` first.** Latents and
-> conditioning are encoded once and cached under `<dataset>/.loractl-cache/`,
-> keyed by file name, bucket shape, and encoder identity — deliberately **not**
-> by content. Overwriting `dog.png` or rewriting `dog.txt` under the same name
-> serves the previous run's tensors, silently. Adding, removing, or renaming
-> files is safe; editing one in place is not.
+Latents and conditioning are encoded once and cached under
+`<dataset>/.loractl-cache/`, keyed by file name, **content**, bucket shape, and
+encoder identity. Editing `dog.png` or `dog.txt` in place therefore re-encodes
+just that image or caption on the next run, and undoing the edit reuses the
+earlier entry. Superseded entries stay on disk (about 60 MiB per Krea 2
+caption) until you prune them, which should not be done while a run is using
+the dataset:
 
-Two runs over the same `dataset.path` **share** that cache — the key is
-encoder identity, not run identity — which is the point (a rank/lr sweep pays
+```sh
+loractl cache prune path/to/my-images --dry-run  # list what would go
+loractl cache prune path/to/my-images
+```
+
+A cache written before keys included content is not reused, because it cannot be
+checked against the current files: the first run re-encodes the dataset, and
+`cache prune` removes the old entries.
+
+Two runs over the same `dataset.path` **share** that cache — the key
+holds no run identity — which is the point (a rank/lr sweep pays
 the encode once). Each file is written to a temp name and renamed into place,
 so a concurrent or interrupted run leaves no half-written cache entry behind.
 
