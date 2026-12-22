@@ -15,7 +15,7 @@ use figment::{
 };
 use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
 use loractl_core::{
-    BackendKind, Device, NdArray, Precision, Quant, TaskKind, TrainConfig, TrainEvent,
+    BackendKind, Device, NdArray, Precision, Quant, TaskKind, TrainConfig, TrainEvent, Trainer,
     select_trainer,
 };
 use std::io::Write as _;
@@ -907,9 +907,9 @@ fn phase_sink(bar_hidden: bool, info_enabled: bool, warn_enabled: bool) -> Phase
 ///
 /// Split out of [`train`] so the two lines that carry the "it isn't hung"
 /// signal — the steady tick and the initial message — are reachable from a
-/// test against a capturing draw target. `train()` itself is never executed by
-/// any test (the crate has no `[lib]`, so it cannot even be linked), which is
-/// how a missing `enable_steady_tick` stayed invisible in the first place.
+/// test against a capturing draw target. `train()` itself runs only in tests
+/// that spawn the binary, where the bar is hidden because stderr is not a
+/// terminal.
 fn build_progress_bar(steps: u64, target: ProgressDrawTarget) -> ProgressBar {
     let bar = ProgressBar::with_draw_target(Some(steps.max(1)), target);
     bar.set_style(
@@ -996,14 +996,22 @@ fn train(cmd: TrainCmd) -> Result<()> {
 
     let bar = build_progress_bar(config.steps, ProgressDrawTarget::stderr());
 
-    // Scrollback throttle for `Phase`, kept across the whole run — see
-    // `PhaseLog`. Only the transient bar message is updated per event.
-    let mut phase_log = PhaseLog::default();
-
     // The trainer factory — the constructor seam the load-bearing invariant
     // protects. Routing on `model.base` lives in core (`select_trainer`) so
     // the CLI and the API cannot drift apart.
     let mut trainer = select_trainer(&config);
+    let adapter = run_with(trainer.as_mut(), &config, &bar)?;
+
+    println!("adapter: {}", adapter.display());
+    Ok(())
+}
+
+/// Run `trainer` and render its events. Split from [`train`] so a test can
+/// drive the renderers with a trainer `select_trainer` never returns.
+fn run_with(trainer: &mut dyn Trainer, config: &TrainConfig, bar: &ProgressBar) -> Result<PathBuf> {
+    // Scrollback throttle for `Phase`, kept across the whole run — see
+    // `PhaseLog`. Only the transient bar message is updated per event.
+    let mut phase_log = PhaseLog::default();
 
     // Opt-in (`--features plot`, #215): a second renderer over the same event
     // stream that accumulates (step, loss, lr) and, once the run has finished,
@@ -1012,11 +1020,11 @@ fn train(cmd: TrainCmd) -> Result<()> {
     #[cfg(feature = "plot")]
     let mut curve = crate::plot::CurveRecorder::new();
 
-    let adapter = trainer.train(&config, &mut |event| {
+    let adapter = trainer.train(config, &mut |event| {
         // Observe before `render_event` consumes the event.
         #[cfg(feature = "plot")]
         curve.observe(&event);
-        render_event(&bar, &mut phase_log, event);
+        render_event(bar, &mut phase_log, event);
     })?;
 
     // After the trainer returns, not from the callback: the progress bar has
@@ -1024,8 +1032,7 @@ fn train(cmd: TrainCmd) -> Result<()> {
     #[cfg(feature = "plot")]
     curve.finish();
 
-    println!("adapter: {}", adapter.display());
-    Ok(())
+    Ok(adapter)
 }
 
 fn sample(cmd: SampleCmd) -> Result<()> {
@@ -1704,7 +1711,7 @@ mod tests {
 
     /// A capturing [`indicatif::TermLike`] so the bar's actual draws are
     /// observable — the only way to test the two lines that carry "this run is
-    /// not hung", since `train()` itself is unreachable from any test.
+    /// not hung", since a spawned binary's bar is hidden.
     #[derive(Clone, Debug, Default)]
     struct CaptureTerm(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
 
@@ -1931,5 +1938,90 @@ mod tests {
             );
             Ok(())
         });
+    }
+
+    /// `run_with` driven by trainers `select_trainer` never returns, so the
+    /// `plot` renderer's wiring is tested without the real training loop. The
+    /// binary-level half is `tests/plot_wiring.rs`.
+    #[cfg(feature = "plot")]
+    mod plot_wiring {
+        use super::*;
+        use loractl_core::MockTrainer;
+
+        /// A temp `output.dir`, removed on drop.
+        struct OutDir(PathBuf);
+
+        impl OutDir {
+            fn new(tag: &str) -> Self {
+                let dir = std::env::temp_dir()
+                    .join(format!("loractl-run-with-{tag}-{}", std::process::id()));
+                let _ = std::fs::remove_dir_all(&dir);
+                std::fs::create_dir_all(&dir).unwrap();
+                Self(dir)
+            }
+
+            fn config(&self) -> TrainConfig {
+                let mut config: TrainConfig = Figment::from(Yaml::string(YAML)).extract().unwrap();
+                config.output.dir = self.0.clone();
+                config.output.name = "run".into();
+                config
+            }
+        }
+
+        impl Drop for OutDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        /// Emits the given steps, then finishes or fails.
+        struct Scripted {
+            steps: std::ops::RangeInclusive<u64>,
+            fail: bool,
+        }
+
+        impl Trainer for Scripted {
+            fn train(
+                &mut self,
+                config: &TrainConfig,
+                sink: &mut dyn FnMut(TrainEvent),
+            ) -> Result<PathBuf> {
+                for step in self.steps.clone() {
+                    sink(TrainEvent::Step {
+                        step,
+                        loss: 1.0 / step as f32,
+                        lr: 1e-4,
+                    });
+                }
+                anyhow::ensure!(!self.fail, "scripted failure");
+                let adapter_path = config.output.dir.join("run.safetensors");
+                sink(TrainEvent::Finished {
+                    adapter_path: adapter_path.clone(),
+                });
+                Ok(adapter_path)
+            }
+        }
+
+        #[test]
+        fn a_finished_run_writes_the_curve_beside_the_returned_adapter() {
+            let out = OutDir::new("finished");
+            let adapter = run_with(&mut MockTrainer, &out.config(), &ProgressBar::hidden())
+                .expect("mock run");
+            assert_eq!(adapter, out.0.join("run.safetensors"));
+            assert!(out.0.join("run.curve.png").is_file());
+        }
+
+        #[test]
+        fn a_failed_run_returns_its_error_and_writes_no_curve() {
+            let out = OutDir::new("failed");
+            let mut trainer = Scripted {
+                steps: 1..=2,
+                fail: true,
+            };
+            let err = run_with(&mut trainer, &out.config(), &ProgressBar::hidden())
+                .expect_err("the trainer's error must propagate");
+            assert!(err.to_string().contains("scripted failure"), "{err:#}");
+            assert!(!out.0.join("run.curve.png").exists());
+        }
     }
 }
