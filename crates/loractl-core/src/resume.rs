@@ -362,7 +362,10 @@ pub(crate) fn refuse_newer_checkpoint(
             let artifact = p.source.display();
             (
                 format!("{artifact} is at step {done}"),
-                format!(", `--resume {artifact}` to continue from step {done}"),
+                format!(
+                    ", `--resume {}` to continue from step {done}",
+                    shell_path(&p.source)
+                ),
             )
         }
     };
@@ -390,10 +393,21 @@ pub(crate) fn refuse_newer_checkpoint(
         String::new()
     };
     bail!(
-        "{found} Pass `--resume {checkpoint}` (`resume.from`) to continue from step \
+        "{found} Pass `--resume {}` (`resume.from`) to continue from step \
          {step}{from_artifact}, or --no-resume (`resume.auto: false`) to start \
-         fresh.{leftovers}"
+         fresh.{leftovers}",
+        shell_path(&newest.path)
     )
+}
+
+/// `path` as one shell word, for the commands the errors print.
+fn shell_path(path: &Path) -> String {
+    let path = path.display().to_string();
+    if path.contains(|c: char| c.is_whitespace() || "'\"$&;()`\\*?".contains(c)) {
+        format!("'{}'", path.replace('\'', r"'\''"))
+    } else {
+        path
+    }
 }
 
 /// A `checkpoint-N.safetensors` in `output.dir`.
@@ -476,9 +490,10 @@ pub(crate) fn check_same_run(
              because of its name, and the final export would overwrite it. \
              Change output.name or output.dir to keep both, pass --no-resume \
              (`resume.auto: false`) to start fresh and replace it, or pass \
-             `--resume {source}` (`resume.from`) to continue it with the same \
+             `--resume {}` (`resume.from`) to continue it with the same \
              lora.targets.",
-            differences.join("; ")
+            differences.join("; "),
+            shell_path(&plan.source)
         );
     }
     let meta = read_metadata(&plan.source)?;
@@ -1061,6 +1076,16 @@ mod tests {
             m.set(*k, *v);
         }
         m
+    }
+
+    #[test]
+    fn a_printed_path_is_one_shell_word() {
+        assert_eq!(
+            shell_path(Path::new("out/a-1.safetensors")),
+            "out/a-1.safetensors"
+        );
+        assert_eq!(shell_path(Path::new("my out/a")), "'my out/a'");
+        assert_eq!(shell_path(Path::new("it's/a")), r"'it'\''s/a'");
     }
 
     #[test]

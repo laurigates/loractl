@@ -303,7 +303,9 @@ data: {"type":"finished","adapter_path":"output/lora.safetensors"}
    one), or fail if the first used another dataset folder, base model or set
    of LoRA sites or was interrupted and left checkpoints ahead of its final
    adapter. `resume.from` is confined under the output base exactly as
-   `output.dir` is, so a request cannot name a file outside it.
+   `output.dir` is, so a request cannot name a file outside it. Those failure
+   messages print the server's full path; drop the output base from it before
+   using it as `resume.from`.
 7. A run's history is **not retained forever** — see [Run retention](#run-retention).
 
 ## Run retention
