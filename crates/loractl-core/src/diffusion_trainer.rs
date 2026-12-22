@@ -1333,6 +1333,40 @@ pub fn load_quant_module<B: burn::tensor::backend::Backend>(
     Ok(module)
 }
 
+/// What to check first when a loss or gradient is non-finite, for the precision
+/// and backend this run uses.
+fn non_finite_advice(compute: &ComputeConfig) -> &'static str {
+    match (compute.precision, compute.backend) {
+        (Precision::F16, _) => {
+            "compute.precision is f16, so a value most likely exceeded f16's range; try f32"
+        }
+        (_, BackendKind::Ndarray) => {
+            "Check optim.lr and the other hyperparameters (optim.weight_decay, lora.alpha, \
+             lora.dropout), then the model files and the dataset cache for bad values"
+        }
+        _ => {
+            "First check whether another process holds GPU memory (`nvidia-smi`): failed \
+             allocations leave `Memory page N doesn't exist` lines above this message and \
+             turn the numbers into garbage. Otherwise check optim.lr and the other \
+             hyperparameters (optim.weight_decay, lora.alpha, lora.dropout)"
+        }
+    }
+}
+
+/// The warning for an update skipped over non-finite gradients. On f16 this is
+/// the loss scale working as designed; on any other precision it is a symptom,
+/// so the advice goes with it.
+fn skipped_update_message(step: u64, loss_scale: f32, compute: &ComputeConfig) -> String {
+    let skipped = format!("update skipped, loss scale now {loss_scale}");
+    match compute.precision {
+        Precision::F16 => format!("step {step}: non-finite f16 gradients — {skipped}"),
+        _ => format!(
+            "step {step}: non-finite gradients — {skipped}. {}",
+            non_finite_advice(compute)
+        ),
+    }
+}
+
 /// Refuse to write an artifact once AdamW's state holds a NaN or an infinity.
 ///
 /// A finite gradient whose square overflows leaves an infinite second moment.
@@ -1354,7 +1388,8 @@ fn check_optimizer_state<AB: AutodiffBackend>(
     if let Some((key, bad)) = crate::resume::non_finite_moment(optim, set) {
         bail!(
             "the optimizer state {key} contains {bad} at step {step}, so that weight can \
-             no longer be trained, and the adapter was not written"
+             no longer be trained, and the adapter was not written. {}",
+            non_finite_advice(compute)
         );
     }
     Ok(())
@@ -1383,12 +1418,11 @@ fn check_optimizer_state<AB: AutodiffBackend>(
 ///   training on it, and instead of exporting an adapter from it.
 ///
 /// [ADR-0005]: ../../../docs/adrs/0005-int4-training-vram-bound.md
-fn check_step_loss(loss_value: f32, step: u64) -> Result<()> {
+fn check_step_loss(loss_value: f32, step: u64, compute: &ComputeConfig) -> Result<()> {
     if !loss_value.is_finite() {
         bail!(
-            "non-finite loss ({loss_value}) at step {step} — numeric overflow. \
-             With compute.precision: f16 this means an activation exceeded \
-             f16's range; try f32, or report the model/config combination"
+            "non-finite loss ({loss_value}) at step {step}. {}",
+            non_finite_advice(compute)
         );
     }
     if loss_value < 0.0 {
@@ -1801,7 +1835,7 @@ where
                 loss_scale,
             );
             crate::probe::phase("BACKWARD_END", step);
-            check_step_loss(loss_value, step)?;
+            check_step_loss(loss_value, step, &config.compute)?;
             sink(TrainEvent::Step {
                 step,
                 loss: loss_value,
@@ -1827,7 +1861,7 @@ where
             crate::probe::phase("FORWARD_END", step);
             // Checked BEFORE backward on this arm: a poisoned loss is not worth
             // spending a backward pass on.
-            check_step_loss(loss_value, step)?;
+            check_step_loss(loss_value, step, &config.compute)?;
             sink(TrainEvent::Step {
                 step,
                 loss: loss_value,
@@ -1889,16 +1923,14 @@ where
             }
             loss_scale = (loss_scale / 2.0).max(MIN_LOSS_SCALE);
             sink(TrainEvent::Warning {
-                message: format!(
-                    "step {step}: non-finite f16 gradients — update skipped, \
-                     loss scale halved to {loss_scale}"
-                ),
+                message: skipped_update_message(step, loss_scale, &config.compute),
             });
             if skips_at_min_scale >= MAX_SKIPS_AT_MIN_SCALE {
                 bail!(
                     "step {step}: the last {skips_at_min_scale} updates were skipped for \
                      non-finite gradients with the loss scale already at its minimum \
-                     ({MIN_LOSS_SCALE}), so the run cannot recover"
+                     ({MIN_LOSS_SCALE}), so the run cannot recover. {}",
+                    non_finite_advice(&config.compute)
                 );
             }
         }
@@ -1938,7 +1970,8 @@ where
     if start_step <= total && updates_applied == 0 {
         bail!(
             "every step of this run ({start_step}..={total}) had its update skipped for \
-             non-finite gradients, so nothing was trained and no adapter was exported"
+             non-finite gradients, so nothing was trained and no adapter was exported. {}",
+            non_finite_advice(&config.compute)
         );
     }
 
@@ -2377,8 +2410,12 @@ mod phase_cadence_tests {
 
 #[cfg(test)]
 mod step_loss_tests {
-    use super::check_step_loss;
-    use crate::config::{ComputeConfig, Precision};
+    use super::skipped_update_message;
+    use crate::config::{BackendKind, ComputeConfig, Precision};
+
+    fn check_step_loss(loss: f32, step: u64) -> anyhow::Result<()> {
+        super::check_step_loss(loss, step, &ComputeConfig::default())
+    }
 
     /// One overflowed second moment is fatal where it means divergence, and
     /// ordinary at f16, whose range a squared gradient leaves from 256 on.
@@ -2426,6 +2463,48 @@ mod step_loss_tests {
         }
         assert_eq!(check(&overflowed, Precision::F16), Ok(()));
         assert_eq!(check(&state(1.0), Precision::F32), Ok(()));
+    }
+
+    /// Every numeric-failure message names a cause that is possible on the
+    /// configured precision and backend. Switching to f32 is no help to a run
+    /// that is on it.
+    #[test]
+    fn the_advice_follows_the_configured_precision_and_backend() {
+        let messages = |backend, precision| {
+            let compute = ComputeConfig {
+                backend,
+                precision,
+                ..ComputeConfig::default()
+            };
+            [
+                super::check_step_loss(f32::NAN, 7, &compute)
+                    .expect_err("non-finite")
+                    .to_string(),
+                skipped_update_message(7, 512.0, &compute),
+            ]
+        };
+
+        for msg in messages(BackendKind::Wgpu, Precision::F16) {
+            assert!(msg.contains("f16"), "{msg}");
+            assert!(!msg.contains("optim.lr"), "{msg}");
+        }
+        for (backend, precision) in [
+            (BackendKind::Cuda, Precision::F32),
+            (BackendKind::Candle, Precision::Bf16),
+        ] {
+            for msg in messages(backend, precision) {
+                assert!(!msg.contains("f16"), "{msg}");
+                let contention = msg.find("nvidia-smi").expect("names contention");
+                let lr = msg.find("optim.lr").expect("names the learning rate");
+                assert!(contention < lr, "contention comes first: {msg}");
+                assert!(msg.contains("Memory page"), "{msg}");
+            }
+        }
+        for msg in messages(BackendKind::Ndarray, Precision::F32) {
+            assert!(!msg.contains("f16"), "{msg}");
+            assert!(!msg.contains("nvidia-smi"), "no GPU to contend for: {msg}");
+            assert!(msg.contains("optim.lr"), "{msg}");
+        }
     }
 
     #[test]

@@ -1314,6 +1314,7 @@ fn an_overflowed_optimizer_state_fails_before_anything_is_written() {
             message.contains("exp_avg_sq contains inf at step 2"),
             "{message}"
         );
+        assert!(message.contains("lora.alpha"), "{message}");
         let written: Vec<_> = std::fs::read_dir(&cfg.output.dir)
             .unwrap()
             .map(|entry| entry.unwrap().file_name())

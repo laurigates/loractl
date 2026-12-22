@@ -853,10 +853,8 @@ pub fn load_optimizer_state<AB: AutodiffBackend>(
         // The same finiteness guard `import_adapters` applies to the weights
         // (`export.rs`), at the moment side of the resume. Without it a NaN
         // moment restores cleanly, poisons the first update, and the run dies
-        // one step later inside `check_step_loss` — whose message blames f16
-        // range unconditionally (`.claude/rules/gpu-runner-failure-signatures.md`),
-        // pointing the operator at `compute.precision` rather than at this
-        // file. A truncated file never reaches here: it fails to parse above.
+        // one step later inside `check_step_loss`, which can only suggest the
+        // hyperparameters or the device and not this file. A truncated file never reaches here: it fails to parse above.
         if let Some(bad) = vals.iter().position(|v| !v.is_finite()) {
             bail!(
                 "optimizer state {key} is not finite (element {bad} is {}) — \

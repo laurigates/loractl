@@ -574,9 +574,8 @@ alternatives they were chosen over — are
   `import_adapters` refuses a non-finite factor by tensor name; the sidecar read
   refuses a non-finite *moment* by key, and says "sidecar". The asymmetry
   mattered: a NaN moment restores cleanly and kills the run one step later
-  inside `check_step_loss`, whose message blames f16 range unconditionally —
-  so without the guard the operator is sent to `compute.precision` instead of to
-  the file. A truncated file is a separate failure and does not parse.
+  inside `check_step_loss`, which can only suggest the hyperparameters or the
+  device, not the file. A truncated file is a separate failure and does not parse.
 - **A diverged or untrained adapter is not exported.** `export_adapters` refuses
   a non-finite weight before it opens the file, since an update that diverges
   right before a write has been seen by no loss check. A run whose updates were

@@ -438,9 +438,8 @@ fn a_corrupt_resume_source_is_refused_by_tensor_name() {
 /// The asymmetry is what makes this worth its own test. `import_adapters`
 /// guards the weights, so a corrupt adapter dies at the read with the tensor
 /// named. A corrupt moment restores cleanly, poisons the first update, and the
-/// run dies one step later inside `check_step_loss` — whose message blames f16
-/// range unconditionally (`.claude/rules/gpu-runner-failure-signatures.md`),
-/// sending the operator to `compute.precision` instead of to this file.
+/// run dies one step later inside `check_step_loss`, which can only suggest the
+/// hyperparameters or the device and not this file.
 /// (A *truncated* sidecar is a different failure: it does not parse. See
 /// `a_rewrite_never_touches_the_previous_artifacts_in_place`.)
 #[test]
