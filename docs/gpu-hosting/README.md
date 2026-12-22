@@ -3,9 +3,15 @@
 **Prices collected 2026-08-08.** Data files in this directory: [`providers.csv`](providers.csv)
 (50 providers), [`gpu-instances.csv`](gpu-instances.csv) (221 SKUs, 9 of them deliberately
 price-null), [`scenarios.csv`](scenarios.csv) (179 costed rows — 113 from the study proper plus
-66 added post-hoc for the 24–32 GB tier, see the correction below).
+66 added post-hoc for the 24–32 GB tier, see the correction below). The RunPod Secure Cloud
+`vcpu`/`ram_gb` values were read later, on 2026-12-22, from <https://www.runpod.io/pricing>;
+Community and Serverless rows leave them empty because that page does not publish them.
 
 ## The decision
+
+> **The recommended setup, a Secure Cloud A40 in the EU with a network volume, cannot be built.**
+> See the [2026-12-22 addendum](#addendum--the-recommended-a40-setup-cannot-be-built-2026-12-22).
+> The text and tables below are the study as of 2026-08-08.
 
 loractl's real-GPU proofs currently run on a self-hosted RTX 4090 (24 GB) in the owner's
 apartment, dispatched via `gpu.yml` to a runner that is registered once and lives forever. The
@@ -37,6 +43,8 @@ retired before this study ran — see the correction immediately below.**
 > to capture, and no reason to run at 4 GB of headroom instead of 28. The 24 GB tier only wins on
 > Community Cloud (third-party hosts) or on Salad/Vast.ai, both of which fail the persistent-volume
 > requirement outright.
+> *The [2026-12-22 addendum](#addendum--the-recommended-a40-setup-cannot-be-built-2026-12-22)
+> removes the A40 from this comparison: no EU datacenter was found to offer it with a volume.*
 >
 > **Caveats on the fit itself, from the ADR:** the 19.4 GB figure was measured on an Ada RTX 4090,
 > not on the Ampere A5000/3090 that make the cheap rows cheap; the ADR flags its own provenance as
@@ -51,8 +59,20 @@ entirely and buys throughput headroom this study does not measure.
 
 1. **Per-second or per-minute billing** — no minimum commitment, no whole-hour rounding.
 2. **API/Terraform provisioning** — a GitHub Actions job can create and destroy a machine.
-3. **Persistent volume (or equivalent fast cache)** — the ~20 GB of weights (13 GB denoiser,
-   4 GB text encoder, VAE) must survive between runs.
+3. **Persistent volume (or equivalent fast cache)** — the target's weights must survive between
+   runs: ~20 GB for Krea 2 (13 GB denoiser, 4 GB text encoder, VAE), ~143 GB for MiniMax H3
+   ([#204](https://github.com/laurigates/loractl/issues/204)), or ~77 GB with the projected 4B
+   conditioner of [ADR-0013](../adrs/0013-minimax-h3-conditioner.md). The volume line of every
+   total here is for 50 GB and scales with the target.
+
+**System RAM** was not a requirement of this study. Krea 2 is bound by VRAM
+([ADR-0005](../adrs/0005-int4-training-vram-bound.md)); MiniMax H3's reference trainer reports
+~64 GB of system RAM. By the `ram_gb` column of the two recommended providers:
+
+- **Clear 64 GB:** RunPod Secure L40 and L40S (94), RTX 6000 Ada (167), RTX PRO 6000 (188) and
+  RTX 3090 (125); Verda RTX PRO 6000 (90); every 80 GB and larger card of either.
+- **Do not:** RunPod Secure A40, RTX A6000 and L4 (50), RTX 4090 (41), RTX 5090 (35) and RTX A5000
+  (25); Verda's 48 GB cards (60).
 
 **EU data residency is a bonus, not a gate.** It breaks ties and it matters for the training
 scenario, where private model weights sit on someone else's hardware for hours. This study prices
@@ -63,6 +83,9 @@ it explicitly rather than filtering on it.
 ## Recommendation
 
 ### Primary: RunPod Secure Cloud, EU datacenter
+
+*The A40 with a network volume cannot be built in the EU; see the
+[2026-12-22 addendum](#addendum--the-recommended-a40-setup-cannot-be-built-2026-12-22).*
 
 RunPod is the only provider in this study that passes all three hard requirements with
 **source-verified prices**, in a **named EU member-state datacenter**, across the whole VRAM
@@ -457,9 +480,9 @@ are read from RunPod's **own docs** on 2026-09-17, not from the posts, which are
 docs on every load-bearing detail. Same discipline as the study: where a number could not be
 fetched it is left absent, never recalled.
 
-**Neither changes the recommendation.** RunPod Secure Cloud in an EU datacenter stays primary.
-These refine the *storage* leg of the migration, and add a use for serverless the study did not
-consider.
+**Neither changes the recommendation** (the [2026-12-22 addendum](#addendum--the-recommended-a40-setup-cannot-be-built-2026-12-22)
+does bear on it). RunPod Secure Cloud in an EU datacenter stays primary. These refine the *storage*
+leg of the migration, and add a use for serverless the study did not consider.
 
 ### Global Volumes (beta) — removes the datacenter pin, for the read-only half of the cache only
 
@@ -561,6 +584,55 @@ The migration's top open question is unchanged and still unmeasured: whether a R
 toolchain (MSRV 1.92, `nvcc` at build time for the `cuda` feature) builds and runs on any of these
 providers. A provider that cannot compile the project is free at any price, and no amount of
 storage design moves that.
+
+---
+
+## Addendum — the recommended A40 setup cannot be built (2026-12-22)
+
+**Availability.** RunPod's catalog API, read on 2026-11-08 for
+[#262](https://github.com/laurigates/loractl/issues/262), listed one EU datacenter stocking A40s,
+EU-SE-1, and that datacenter supports no network volumes. The study's primary recommendation needs
+both. This has not been re-read since: the catalog endpoint
+(`https://api.runpod.io/v2/catalog/datacenters`) requires an API key.
+
+**What #262 plans instead.** EU-RO-1, which has network volumes, with an ordered GPU list: RTX 4090,
+then RTX 5090, then RTX PRO 6000. All three were listed as low stock on 2026-11-08, so the list is
+a fallback order and not a capacity guarantee. Whether this replaces the primary recommendation of
+this study is an open maintainer decision.
+
+**Cost.** The same three scenarios as above (88.67 GPU-hours, one 50 GB network volume), at the
+Secure Cloud prices on <https://www.runpod.io/pricing> and the $0.09/GB-month volume rate on
+<https://docs.runpod.io/storage/network-volumes>, both read on 2026-12-22:
+
+| EU-RO-1 candidate | VRAM | System RAM | Secure $/hr | Monthly |
+|---|---|---|---|---|
+| RTX 4090 | 24 GB | 41 GB | $0.89 | **$83.41** |
+| RTX 5090 | 32 GB | 35 GB | $1.39 | **$127.75** |
+| RTX PRO 6000 | 96 GB | 188 GB | $2.69 | **$243.01** |
+
+The documented A40 figure was $42.51. The RTX 4090 row runs in the 24 GB tier, on the card where
+[ADR-0005 Addendum 3](../adrs/0005-int4-training-vram-bound.md) measured the 19.4 GB peak. For
+MiniMax H3, only the RTX PRO 6000 row reaches the ~64 GB of system RAM its reference trainer
+reports. The page shows one RAM figure per GPU; what a pod in EU-RO-1 actually gets is unverified.
+
+**Price drift since 2026-08-08.** The tables above and the CSV price columns keep the first
+snapshot. The second one:
+
+| Item | 2026-08-08 | 2026-12-22 |
+|---|---|---|
+| RunPod Secure A40 | $0.44/hr | $0.59/hr |
+| RunPod Secure RTX A6000 | $0.49/hr | $0.69/hr |
+| RunPod Secure RTX 4090 | $0.69/hr | $0.89/hr |
+| RunPod Secure RTX 5090 | $0.99/hr | $1.39/hr |
+| RunPod Secure RTX PRO 6000 | $1.99/hr | $2.69/hr |
+| RunPod network volume | $0.07/GB-month | $0.09/GB-month |
+| Verda RTX A6000 | $0.61/hr | $0.961/hr |
+| Verda L40S | $1.37/hr | $1.552/hr |
+| Verda RTX 6000 Ada | $1.04/hr | $1.756/hr |
+| Verda RTX PRO 6000 | $1.89/hr | $3.243/hr |
+
+Verda's prices are from <https://verda.com/pricing>. The fallback recommendation has not been
+re-costed.
 
 ---
 
