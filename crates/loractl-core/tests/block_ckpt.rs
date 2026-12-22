@@ -187,6 +187,7 @@ where
         target.inner(),
         S,
     )
+    .expect("the loss reads back")
 }
 
 /// Assert the two GradientsParams agree exactly on every adapter param, and

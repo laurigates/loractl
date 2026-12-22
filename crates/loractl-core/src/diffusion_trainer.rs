@@ -87,7 +87,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use burn::backend::{Autodiff, NdArray};
 use burn::module::{AutodiffModule, Module, Param};
 use burn::optim::{AdamWConfig, GradientsParams, Optimizer};
-use burn::tensor::backend::AutodiffBackend;
+use burn::tensor::backend::{AutodiffBackend, ExecutionError};
 use burn::tensor::quantization::QuantValue;
 use burn::tensor::{DType, Element, ElementConversion, Tensor};
 use burn_store::{
@@ -1333,6 +1333,28 @@ pub fn load_quant_module<B: burn::tensor::backend::Backend>(
     Ok(module)
 }
 
+/// Name the reading and the step in an error the device reported.
+///
+/// A read returns every error the backend recorded since the last one, so this
+/// is where a failed launch ends the run.
+fn checked_read<T>(read: Result<T, ExecutionError>, what: &str, step: u64) -> Result<T> {
+    read.map_err(|err| {
+        anyhow!(
+            "{what} could not be read at step {step}: the device reported an error, so \
+             this step did not compute: {err}"
+        )
+    })
+}
+
+/// Read a one-element tensor back to the host. This drains the device queue.
+fn read_scalar<B: burn::tensor::backend::Backend>(
+    tensor: Tensor<B, 1>,
+    what: &str,
+    step: u64,
+) -> Result<f32> {
+    checked_read(tensor.try_into_scalar(), what, step).map(|value| value.elem())
+}
+
 /// What to check first when a loss or gradient is non-finite, for the precision
 /// and backend this run uses.
 fn non_finite_advice(compute: &ComputeConfig) -> &'static str {
@@ -1416,6 +1438,11 @@ fn check_optimizer_state<AB: AutodiffBackend>(
 ///   surviving one: a survived OOM storm corrupts the forward silently, and a
 ///   negative MSE is that corruption becoming visible. Bail instead of
 ///   training on it, and instead of exporting an adapter from it.
+///
+/// An error cubecl *records* ends the run earlier, at the loss readback
+/// ([`checked_read`]). A swallowed panic is not recorded in cubecl 0.10, and
+/// `Backend::sync` returns `Ok` after one, so these checks are the only signal
+/// for it inside a run (ADR-0005, Addendum 4).
 ///
 /// [ADR-0005]: ../../../docs/adrs/0005-int4-training-vram-bound.md
 fn check_step_loss(loss_value: f32, step: u64, compute: &ComputeConfig) -> Result<()> {
@@ -1823,7 +1850,7 @@ where
             // carries every adapter grad by ParamId, exactly what
             // from_grads produces.
             crate::probe::phase("FORWARD_START", step);
-            let (loss_value, grads) = crate::block_ckpt::checkpointed_step::<AB>(
+            let stepped = crate::block_ckpt::checkpointed_step::<AB>(
                 mmdit_inner,
                 &set,
                 img_tokens.inner(),
@@ -1834,6 +1861,7 @@ where
                 target.inner(),
                 loss_scale,
             );
+            let (loss_value, grads) = checked_read(stepped, "the loss", step)?;
             crate::probe::phase("BACKWARD_END", step);
             check_step_loss(loss_value, step, &config.compute)?;
             sink(TrainEvent::Step {
@@ -1855,8 +1883,8 @@ where
 
             let diff = pred - target;
             let loss = diff.clone().mul(diff).mean();
-            let loss_value: f32 = loss.clone().into_scalar().elem();
-            // The into_scalar above synced the device, so the forward is truly
+            let loss_value = read_scalar(loss.clone(), "the loss", step)?;
+            // The readback above synced the device, so the forward is truly
             // complete here — a meaningful ledger boundary.
             crate::probe::phase("FORWARD_END", step);
             // Checked BEFORE backward on this arm: a poisoned loss is not worth
@@ -1887,7 +1915,9 @@ where
         // gradient (Inf/NaN propagate through the abs-sum). Non-finite ⇒
         // the scaled backward overflowed f16 — skip this update, halve the
         // scale, and continue; the loss itself was finite, so the run is
-        // healthy. Identity-cost on f32 backends (always finite).
+        // healthy. Identity-cost on f32 backends (always finite). The read
+        // also reports a device error from the backward; the env var that
+        // skips this check skips that too.
         let grads_finite = if std::env::var_os("LORACTL_SKIP_GRAD_CHECK").is_some() {
             true
         } else {
@@ -1903,8 +1933,10 @@ where
                     }
                 }
             }
-            acc.map(|a| a.into_scalar().elem::<f32>().is_finite())
-                .unwrap_or(true)
+            match acc {
+                Some(sum) => read_scalar(sum, "the gradient sum", step)?.is_finite(),
+                None => true,
+            }
         };
 
         if grads_finite {
@@ -2415,6 +2447,28 @@ mod step_loss_tests {
 
     fn check_step_loss(loss: f32, step: u64) -> anyhow::Result<()> {
         super::check_step_loss(loss, step, &ComputeConfig::default())
+    }
+
+    /// The device's own reason must survive into the run's error, next to what
+    /// was being read and when. `ndarray` never returns a read error, so the
+    /// failure is built by hand.
+    #[test]
+    fn a_device_error_at_a_readback_names_the_reading_the_step_and_the_reason() {
+        let failed: Result<f32, _> = Err(burn::tensor::backend::ExecutionError::WithContext {
+            reason: "Memory page 0 doesn't exist".into(),
+        });
+        let msg = super::checked_read(failed, "the loss", 12)
+            .expect_err("a failed read is not a value")
+            .to_string();
+        for expected in ["the loss", "step 12", "Memory page 0 doesn't exist"] {
+            assert!(msg.contains(expected), "{expected:?} missing from: {msg}");
+        }
+
+        let healthy = burn::tensor::Tensor::<burn::backend::NdArray, 1>::from_floats(
+            [0.25],
+            &Default::default(),
+        );
+        assert_eq!(super::read_scalar(healthy, "the loss", 1).unwrap(), 0.25);
     }
 
     /// One overflowed second moment is fatal where it means divergence, and

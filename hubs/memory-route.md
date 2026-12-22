@@ -10,10 +10,10 @@ anchors:
       runs without autodiff.
     at:
       - crates/loractl-core/src/block_ckpt.rs > checkpointed_step
-    hash: 2:e7df0cf32803
+    hash: 2:addee4e2f4af
     id: c_18c63b4af2b909e00003
-    verified_at: 2026-07-27T19:11:35Z
-    verified_commit: 069d768374f09c4a8bfe9a8bcbb75ee863132a88
+    verified_at: 2026-12-22T17:39:15Z
+    verified_commit: 733ce0e365f4dac4d9f3619801189085088773c6
   - claim: >
       `track_adapters` re-marks each lifted adapter param with `require_grad()` while
       preserving its id, because burn 0.21's `Param::clone` rebuilds an initialized param via
