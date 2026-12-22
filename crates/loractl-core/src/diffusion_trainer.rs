@@ -78,6 +78,7 @@ use crate::dataset::{CaptionDropout, plan_dataset, plan_for_step, prepare_datase
 use crate::event::{PhaseCounters, PhaseName, TrainEvent};
 use crate::export::{ExportFormat, export_adapters, import_adapters};
 use crate::flow::{interpolate, resolve_shift, sample_timesteps, velocity_target};
+use crate::fp8::WeightFile;
 use crate::mmdit::{BaseLinear, Mmdit, MmditConfig, krea2_positions, patchify};
 use crate::quant::{QuantBackend, quant_value, quantize_linear_weight_chunked};
 use crate::qwen_vae::{QwenVae, QwenVaeConfig};
@@ -92,7 +93,7 @@ use burn::tensor::quantization::QuantValue;
 use burn::tensor::{DType, Distribution, Element, ElementConversion, Tensor};
 use burn_store::{
     KeyRemapper, ModuleAdapter, ModuleSnapshot, PyTorchToBurnAdapter, SafetensorsStore,
-    TensorSnapshot,
+    TensorSnapshot, TensorSnapshotError,
 };
 use regex::Regex;
 use std::cell::RefCell;
@@ -465,6 +466,19 @@ impl Trainer for DiffusionTrainer {
         // for an error that is a config read and two file stats.
         crate::resume::plan_resume(&config.resume, &config.output)?;
 
+        // The same check runs again where each file is loaded, which is after
+        // the dataset encode. A missing file is left to that load to report.
+        let base = PathBuf::from(&config.model.base);
+        let denoiser = (denoiser_path(&config.model, &base), WeightFile::Denoiser);
+        let adapter = training_adapter_path(&config.model, &base)
+            .map(|path| (path, WeightFile::TrainingAdapter));
+        for (path, kind) in std::iter::once(denoiser)
+            .chain(adapter)
+            .filter(|(path, _)| path.is_file())
+        {
+            crate::fp8::refuse_integer_weights(&path, kind)?;
+        }
+
         // Started frames the whole run, encode phase included, so SSE/bar
         // consumers see the run begin before the (potentially long) one-time
         // dataset encode rather than after it.
@@ -636,7 +650,8 @@ fn encode_phase<B: burn::tensor::backend::Backend>(
                         &remap,
                         false,
                         None,
-                        "VAE",
+                        false,
+                        WeightFile::Vae,
                     )?
                     .no_grad(),
                 );
@@ -672,7 +687,8 @@ fn encode_phase<B: burn::tensor::backend::Backend>(
                         &[],
                         true,
                         Some(Qwen3VlEncoder::<B>::load_filter()),
-                        "text encoder",
+                        false,
+                        WeightFile::TextEncoder,
                     )?
                 }
                 .no_grad();
@@ -855,6 +871,11 @@ fn dispatch_checkpointing<B: burn::tensor::backend::Backend + QuantBackend>(
 /// own `HalfPrecisionAdapter` can't close this (it passes BF16 through and
 /// only covers a fixed module-type list), so this adapter converts every
 /// float tensor unconditionally.
+///
+/// A non-float tensor aimed at a parameter becomes a load error naming the
+/// dtype. Passed through, it would panic inside burn's module traversal
+/// (`Expected float dtype`), which aborted the process while unwinding. Only
+/// for modules whose parameters are all float, as every model here is.
 #[derive(Clone)]
 pub struct CastFloatsAdapter {
     /// The dtype every float snapshot is converted to (the loading module's
@@ -868,13 +889,21 @@ impl ModuleAdapter for CastFloatsAdapter {
             snapshot.dtype,
             DType::F64 | DType::F32 | DType::Flex32 | DType::F16 | DType::BF16
         );
-        if !is_float || snapshot.dtype == self.target {
+        if snapshot.dtype == self.target {
             return snapshot.clone();
         }
         let original = snapshot.clone_data_fn();
         let target = self.target;
+        let dtype = snapshot.dtype;
         TensorSnapshot::from_closure(
-            Rc::new(move || Ok(original()?.convert_dtype(target))),
+            Rc::new(move || {
+                if !is_float {
+                    return Err(TensorSnapshotError::DataError(format!(
+                        "the file stores {dtype:?} where the model expects a float tensor"
+                    )));
+                }
+                Ok(original()?.convert_dtype(target))
+            }),
             target,
             snapshot.shape.clone(),
             snapshot.path_stack.clone().unwrap_or_default(),
@@ -889,14 +918,21 @@ impl ModuleAdapter for CastFloatsAdapter {
 }
 
 /// Load a component checkpoint into a freshly-initialized module.
+///
+/// `reject_unused` makes a file tensor that no parameter consumed an error, as
+/// [`load_fp8_module`] and [`load_quant_module`] do.
 fn load_module<B: burn::tensor::backend::Backend, M: ModuleSnapshot<B>>(
     mut module: M,
     path: &Path,
     remap: &[(&str, &str)],
     transpose_linears: bool,
     filter: Option<&str>,
-    what: &str,
+    reject_unused: bool,
+    kind: WeightFile,
 ) -> Result<M> {
+    let what = kind.label();
+    crate::fp8::refuse_integer_weights(path, kind)
+        .with_context(|| format!("loading {what} from {}", path.display()))?;
     let remapper = KeyRemapper::from_patterns(remap.to_vec())
         .unwrap_or_else(|e| panic!("invalid {what} remap patterns: {e}"));
     // Skip enum-variant path segments: `Mmdit`'s `BaseLinear` sites are an
@@ -937,6 +973,13 @@ fn load_module<B: burn::tensor::backend::Backend, M: ModuleSnapshot<B>>(
             "{what} at {} is missing parameters: {:?}",
             path.display(),
             result.missing
+        );
+    }
+    if reject_unused && !result.unused.is_empty() {
+        bail!(
+            "{what} at {} contains tensors the model does not consume: {:?}",
+            path.display(),
+            result.unused
         );
     }
     Ok(module)
@@ -1047,7 +1090,7 @@ pub fn load_fp8_encoder<B: burn::tensor::backend::Backend>(
     path: &Path,
     what: &str,
 ) -> Result<Qwen3VlEncoder<B>> {
-    let snapshots = crate::fp8::load_fp8_snapshots(path)
+    let snapshots = crate::fp8::load_fp8_snapshots_of(path, WeightFile::TextEncoder)
         .with_context(|| format!("loading {what} (scaled fp8) from {}", path.display()))?;
     let remapper = KeyRemapper::from_patterns(COMFY_ENCODER_REMAP.to_vec())
         .unwrap_or_else(|e| panic!("invalid {what} remap patterns: {e}"));
@@ -1166,7 +1209,7 @@ pub fn load_quant_module<B: burn::tensor::backend::Backend>(
         crate::fp8::load_fp8_snapshots(path)
             .with_context(|| format!("loading {what} (scaled fp8) from {}", path.display()))?
     } else {
-        crate::fp8::load_plain_snapshots(path)
+        crate::fp8::load_plain_snapshots(path, WeightFile::Denoiser)
             .with_context(|| format!("loading {what} from {}", path.display()))?
     };
     let remapper = KeyRemapper::from_patterns(remap.to_vec())
@@ -1514,7 +1557,8 @@ where
                 &Mmdit::<AB>::key_remap(),
                 true,
                 None,
-                "MMDiT",
+                true,
+                WeightFile::Denoiser,
             )?
         }
         .to_device(&device)

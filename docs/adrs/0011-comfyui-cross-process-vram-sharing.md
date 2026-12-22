@@ -262,3 +262,30 @@ the source when quoting a size.
   falls under ADR-0008 Decision 3 / ADR-0010 Decision 1 — a lever trading
   throughput cannot land before #110 has a real GPU dispatch, and loractl has
   still never timed a training step on the 4090.
+
+## Addendum (2026-12-22): Decision 5 executed, and integer checkpoints are refused
+
+Decision 5 was written from the source and left the outcome of the load open.
+Run against tiny-krea2 files whose weights were rewritten as `I8`:
+
+| Load path | What happened |
+|---|---|
+| Denoiser, `quant: none`; VAE; text encoder with `language_model.*` keys | Panic `Expected float dtype, got I8` in burn's backend-independent float kind, not a backend-dependent result. The process then usually died while unwinding, which over HTTP took the server down. |
+| Denoiser, `quant: int8\|int4`, with `weight_scale`/`comfy_quant` | Every site quantized from raw integers, then an error about unused tensors that did not name the cause. |
+| Denoiser, `quant: int8\|int4`, without those tensors | No error. The raw integers were quantized and an adapter was exported. |
+| `model.training_adapter` | No error. The raw integers were merged and the scales ignored. |
+
+These loads are now refused from the file header (`fp8::refuse_integer_weights`)
+with the file, tensor, dtype and accepted formats. The denoiser and the training
+adapter are checked before the dataset encode, and every loader checks again. A
+non-float tensor under any other name that reaches a float parameter is a load
+error instead of a panic.
+
+Decision 5 also calls a reader "tractable, pair `weight_scale` in the same
+shape". That is wrong for this file. `convrot` means that before quantization
+each row was split into groups of 256 along `d_in` and multiplied by a
+normalized Hadamard matrix (ComfyUI `comfy/ops.py`, comfy-kitchen
+`convrot_w4a4.py`), so a reader needs the inverse rotation after the scale.
+Scale pairing alone yields plausible values in the wrong basis. The scales are
+`[d_out, 1]`, a shape `fp8.rs` does not accept either. A reader is not planned:
+bf16 and scaled-fp8 files of the same model already load.

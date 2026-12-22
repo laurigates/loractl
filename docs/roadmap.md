@@ -305,10 +305,13 @@ shipped (`config/examples/krea2-comfyui.yaml`).
 
 That ADR's Decision 5 records a separate, closer-to-home gap it turned up: the
 ComfyUI **int8** repack (`krea2_turbo_int8_convrot.safetensors` — `I8` weights +
-`weight_scale` + `comfy_quant`) carries no `F8_E4M3`, so `is_fp8_checkpoint` is
-false and it routes to the plain loader, which never applies the scales — raw
-`I8` values cast to f32, `weight_scale` keys unused, **no error**. Supported
-denoiser inputs remain bf16/f32 or a scaled-**fp8** repack.
+`weight_scale` + `comfy_quant`) is not readable. Such a file, as a denoiser, text
+encoder, VAE or training adapter, is refused with an error naming the tensor and
+its dtype; for the denoiser and the training adapter that happens before the
+encode phase. Before the refusal existed, the full-precision load panicked, and
+`compute.quant` or a training adapter could train on the raw integers without an
+error (ADR-0011's addendum). Supported denoiser inputs are bf16/f16/f32 or a
+scaled-**fp8** repack.
 
 ## First measured throughput on the 4090 (#110, 2026-08-05)
 
