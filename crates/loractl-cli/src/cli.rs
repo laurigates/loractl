@@ -361,7 +361,8 @@ struct TrainCmd {
 enum CaptionsCommand {
     /// Report missing or empty captions, captions without the trigger, files
     /// training skips, and phrases that nearly every caption shares. Changes
-    /// nothing, and exits 0 whatever it finds.
+    /// nothing. Findings do not change the exit code; a folder with no images
+    /// is an error.
     Check {
         /// The dataset folder (`dataset.path`).
         dataset: PathBuf,

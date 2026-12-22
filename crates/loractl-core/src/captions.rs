@@ -80,8 +80,8 @@ pub fn check_captions(dir: &Path, trigger_words: &[String]) -> Result<CaptionRep
             texts.push(path);
         }
     }
-    if images.is_empty() {
-        bail!("no .png/.jpg/.jpeg images found in {}", dir.display());
+    if images.is_empty() && skipped.is_empty() {
+        bail!("no images found in {}", dir.display());
     }
     images.sort();
     skipped.sort();

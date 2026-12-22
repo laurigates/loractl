@@ -54,3 +54,26 @@ fn check_reports_every_kind_of_finding() {
 
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn a_folder_of_only_skipped_formats_is_reported_and_an_empty_one_is_an_error() {
+    let dir = std::env::temp_dir().join(format!("loractl-cli-webp-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let check = || {
+        Command::new(env!("CARGO_BIN_EXE_loractl"))
+            .args(["captions", "check"])
+            .arg(&dir)
+            .output()
+            .expect("run `loractl captions check`")
+    };
+    assert!(!check().status.success());
+
+    std::fs::write(dir.join("a.webp"), "").unwrap();
+    let output = check();
+    assert!(output.status.success());
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.starts_with("0 images, 0 captioned\n"), "{stdout}");
+    assert!(stdout.contains("a.webp"), "{stdout}");
+
+    std::fs::remove_dir_all(&dir).ok();
+}
