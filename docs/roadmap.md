@@ -537,7 +537,13 @@ alternatives they were chosen over — are
   resumed with `steps: 500` runs 201..=500 — which matches what
   `ss_max_train_steps` already meant, and what `Started.total_steps` (emitted
   before the resume source is opened) already reported. Re-running an
-  already-complete config therefore trains **zero** further steps.
+  already-complete config therefore trains **zero** further steps, and leaves
+  the artifact as it was.
+- **The `auto` source must be this run's.** It is found by file name, so its
+  recorded base model version, dataset folder name and trained sites are
+  compared with the config, and a mismatch is refused before the encode phase
+  (`check_same_run`). `import_adapters` refuses LoRA sites the config does not
+  build on the `resume.from` path too.
 - **Provenance is read, not assumed.** The `__metadata__` header this repo
   already writes has three states, not two: finished (`ss_training_finished_at`
   present), unfinished (every mid-run checkpoint, by construction), and
@@ -546,6 +552,12 @@ alternatives they were chosen over — are
   on a completed run, so one there means a checkpoint was copied into place —
   and `resume.allow_unfinished` is the documented way through. `resume.from` is
   explicit and never subject to that check.
+- **An interrupted run is not restarted over its own checkpoints.** The `auto`
+  path stops when `output.dir` holds a `checkpoint-N` of this `output.name`
+  ahead of the final artifact, or without one, and names the `--resume` command
+  for the newest (`refuse_newer_checkpoint`). Checkpoints of a run that started
+  before the final artifact was finished do not count, and one trained on
+  another dataset, base model or set of sites is refused without that hint.
 - **Optimizer state round-trips through a sidecar** (`{name}.optim.safetensors`,
   `crates/loractl-core/src/resume.rs`), keyed by **site path** rather than
   `ParamId` — burn's ids are random per construction, so a `ParamId`-keyed dump
@@ -564,13 +576,28 @@ alternatives they were chosen over — are
   `import_adapters` refuses a non-finite factor by tensor name; the sidecar read
   refuses a non-finite *moment* by key, and says "sidecar". The asymmetry
   mattered: a NaN moment restores cleanly and kills the run one step later
-  inside `check_step_loss`, whose message blames f16 range unconditionally —
-  so without the guard the operator is sent to `compute.precision` instead of to
-  the file. `save_optimizer_state` writes in place with no temp-and-rename, so a
-  truncated sidecar is reachable rather than hypothetical.
-- **Not restored: the RNG stream.** burn 0.21 exposes no save/restore, so a
-  resumed run is a continuation and not a bit-identical replay. The single
-  resume `Warning` says so.
+  inside `check_step_loss`, which can only suggest the hyperparameters or the
+  device, not the file. A truncated file is a separate failure and does not parse.
+- **A diverged or untrained adapter is not exported.** `export_adapters` refuses
+  a non-finite weight before it opens the file, since an update that diverges
+  right before a write has been seen by no loss check. A run whose updates were
+  all skipped for non-finite gradients fails, and one that keeps skipping with
+  the loss scale at its minimum stops early. Finite gradients that overflow when
+  AdamW squares them are applied as zero updates, so its state is checked before
+  every write and a non-finite value ends the run (`check_optimizer_state`). f16
+  is exempt from that last check: a scaled gradient above 256 overflows there,
+  which freezes single weights while the rest trains. A sidecar written from
+  such a state is refused on resume.
+- **Adapters and sidecars are written to a temporary file and renamed**
+  (`crates/loractl-core/src/atomic_file.rs`), so an interrupted write leaves the
+  previous artifact intact. The adapter and its sidecar are still two renames;
+  the step-count check above covers a kill between them.
+- **Timestep and noise draws continue with the step counter.** They are a pure
+  function of `(seed, global step, row)` (`crates/loractl-core/src/draws.rs`),
+  not burn's RNG, which cannot be saved and used to be reseeded at every start,
+  so each resumed segment repeated the same draws. On ndarray a run resumed with
+  its sidecar and `lora.dropout: 0` matches the uninterrupted one exactly. Not
+  restored: LoRA dropout masks, which the resume `Warning` names.
 - **The synthetic/`BurnTrainer` path has no resume, deliberately** — see the
   comment in its training loop for the three reasons, pinned by
   `tests/resume.rs::the_synthetic_trainer_does_not_resume`.

@@ -11,6 +11,8 @@
 //! write one — so the test byte-patches a NaN/Inf into a cleanly-saved
 //! `.safetensors`, which is exactly the "corrupted / hand-edited file" the load
 //! guard exists for.
+//!
+//! The last test pins that a save replaces the previous files by rename.
 
 use burn::module::Param;
 use burn::tensor::TensorData;
@@ -121,4 +123,38 @@ fn save_adapter_refuses_non_finite_weights() {
         !path.exists(),
         "a rejected save must not leave a partial adapter file"
     );
+}
+
+/// Re-saving over an adapter replaces both files by rename, so an interrupted
+/// save cannot destroy the previous pair. A hard link to each old file keeps
+/// its contents only if the save did not truncate the file in place.
+#[test]
+fn save_adapter_does_not_write_in_place() {
+    let device: Device<NdArray> = Default::default();
+    let dir = TempDir::new("adapter-atomic");
+    let path = dir.0.join("adapter.safetensors");
+    let json = dir.0.join("adapter.safetensors.json");
+    let mut model = LoraMlp::<NdArray>::new(8, 6, 4, 2, 8.0, 0.0, &device);
+    save_adapter(&model, &path, 7, TaskKind::Classification).expect("first save");
+
+    let old: Vec<(PathBuf, PathBuf, Vec<u8>)> = [&path, &json]
+        .into_iter()
+        .map(|p| {
+            let link = p.with_extension("old");
+            std::fs::hard_link(p, &link).unwrap();
+            (p.clone(), link, std::fs::read(p).unwrap())
+        })
+        .collect();
+
+    let [rank, out] = model.fc2.lora_b.weight.dims();
+    model.fc2.lora_b.weight = Param::from_data(
+        TensorData::new(vec![1.0f32; rank * out], [rank, out]),
+        &device,
+    );
+    save_adapter(&model, &path, 8, TaskKind::Classification).expect("second save");
+
+    for (path, link, before) in &old {
+        assert_eq!(&std::fs::read(link).unwrap(), before, "{}", path.display());
+        assert_ne!(&std::fs::read(path).unwrap(), before, "{}", path.display());
+    }
 }

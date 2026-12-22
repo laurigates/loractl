@@ -28,6 +28,7 @@
 //! early interop lock (see the milestone plan / ADR-0004).
 
 use crate::adapters::LoraAdapters;
+use crate::atomic_file::write_atomically;
 use crate::metadata::LoraMetadata;
 use anyhow::{Context, Result, bail};
 use burn::module::Param;
@@ -36,6 +37,7 @@ use burn::tensor::{Tensor, TensorData};
 use safetensors::tensor::{Dtype, View};
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
+use std::collections::BTreeSet;
 use std::path::Path;
 
 /// Maps a burn module path (e.g. `transformer.h.0.attn.c_attn`) to an export
@@ -170,6 +172,18 @@ pub(crate) struct OwnedF32Tensor {
     pub(crate) bytes: Vec<u8>,
 }
 
+impl OwnedF32Tensor {
+    /// The first NaN or infinite element, if there is one.
+    pub(crate) fn first_non_finite(&self) -> Option<f32> {
+        self.bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
+            .find(|v| !v.is_finite())
+    }
+}
+
 impl View for &OwnedF32Tensor {
     fn dtype(&self) -> Dtype {
         Dtype::F32
@@ -294,6 +308,11 @@ fn sd_webui_hashes(bytes: &[u8]) -> (String, String) {
 /// tensor ordering to hash the data region without materializing it — would
 /// be a silent-drift hazard for a bounded allocation saving. Revisit if
 /// `import_adapters`-scale files ever grow by an order of magnitude.
+///
+/// # Errors
+///
+/// A non-finite weight is refused before the file is opened, so a diverged run
+/// leaves whatever was at `path` in place.
 pub fn export_adapters<B: Backend>(
     set: &LoraAdapters<B>,
     fmt: ExportFormat,
@@ -325,6 +344,19 @@ pub fn export_adapters<B: Backend>(
         tensors.push((mapper.alpha_key(target), scalar_f32(alpha)));
     }
 
+    // Checked before the file is opened: the loss of a step is checked before
+    // its update, so an update that diverged right before this write has not
+    // been seen by anything yet.
+    for (key, tensor) in &tensors {
+        if let Some(bad) = tensor.first_non_finite() {
+            bail!(
+                "refusing to export an adapter to {}: tensor {key} contains {bad}, \
+                 most likely because training diverged in the last update",
+                path.display()
+            );
+        }
+    }
+
     // Borrow the owned tensors as `View`s for the serializer.
     let views: Vec<(&str, &OwnedF32Tensor)> =
         tensors.iter().map(|(k, t)| (k.as_str(), t)).collect();
@@ -350,10 +382,33 @@ pub fn export_adapters<B: Backend>(
         }
     };
 
-    safetensors::serialize_to_file(views, header, path)
-        .with_context(|| format!("writing adapter export to {}", path.display()))?;
+    // Via a temporary: on a resume `path` is usually the file the run resumed
+    // from, and an interrupted in-place write would destroy it.
+    write_atomically(path, |tmp| {
+        Ok(safetensors::serialize_to_file(views, header, tmp)?)
+    })
+    .with_context(|| format!("writing adapter export to {}", path.display()))
+}
 
-    Ok(())
+/// Compare the LoRA sites in an export (`names` are its tensor keys) with the
+/// sites `targets` builds. Returns the down-factor keys the file lacks and the
+/// ones it has beyond `targets`, both sorted.
+pub(crate) fn site_mismatch<'a>(
+    names: impl IntoIterator<Item = &'a str>,
+    fmt: ExportFormat,
+    targets: &[String],
+) -> (Vec<String>, Vec<String>) {
+    let mapper = fmt.mapper();
+    let in_file: BTreeSet<String> = names
+        .into_iter()
+        .filter(|name| name.ends_with(".lora_down.weight"))
+        .map(str::to_string)
+        .collect();
+    let built: BTreeSet<String> = targets.iter().map(|t| mapper.down_key(t)).collect();
+    (
+        built.difference(&in_file).cloned().collect(),
+        in_file.difference(&built).cloned().collect(),
+    )
 }
 
 /// Load a previously [`export_adapters`]-written file back into a freshly
@@ -367,8 +422,10 @@ pub fn export_adapters<B: Backend>(
 /// interop consumer, so it round-trips through the separate sidecar
 /// [`crate::resume`] writes beside this file (#180).
 ///
-/// Every target in `set` must be present in the file with matching shapes;
-/// extra tensors in the file are ignored.
+/// Every target in `set` must be present in the file with matching shapes, and
+/// the file must hold no LoRA site beyond them: the next export writes only
+/// `set`, so an extra site would be dropped from the adapter. Tensors that are
+/// not LoRA factors are ignored.
 pub fn import_adapters<B: Backend>(
     set: &mut LoraAdapters<B>,
     fmt: ExportFormat,
@@ -379,6 +436,16 @@ pub fn import_adapters<B: Backend>(
         .with_context(|| format!("reading adapter export {}", path.display()))?;
     let st = safetensors::SafeTensors::deserialize(&bytes)
         .with_context(|| format!("parsing adapter export {}", path.display()))?;
+    let (_, extra) = site_mismatch(st.names(), fmt, &set.targets);
+    if let Some(first) = extra.first() {
+        bail!(
+            "{} holds {} LoRA sites this config does not build (first: {first}), \
+             and resuming would drop them from the adapter — did lora.targets \
+             change?",
+            path.display(),
+            extra.len()
+        );
+    }
 
     let read_matrix = |key: &str| -> Result<Tensor<B, 2>> {
         let view = st

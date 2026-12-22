@@ -1075,7 +1075,8 @@ pub struct CaptionDropout {
 /// of the run seed.
 const DROPOUT_DOMAIN: u64 = 0x6361_7074_696f_6e64; // "caption d"
 
-fn splitmix64(mut z: u64) -> u64 {
+/// One step of splitmix64: a bijective mix of `z`.
+pub(crate) fn splitmix64(mut z: u64) -> u64 {
     z = z.wrapping_add(0x9e37_79b9_7f4a_7c15);
     z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);

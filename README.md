@@ -143,14 +143,21 @@ separate, CPU-only binary: `cargo install --path crates/loractl-api`.
   trigger words and training record (see [below](#adapter-metadata--trigger-words-and-the-training-record)).
 - **Resume** (diffusion path). Re-running a config against an output dir that
   already holds an adapter *continues* it: `steps` is a **total**, not a
-  remainder, so a 200-step artifact re-run with `steps: 500` executes
-  201..=500. AdamW's moments, the loss scale and the step counter round-trip
-  through a `{name}.optim.safetensors` sidecar that no LoRA loader keys on; the
-  RNG stream is not restored, so a resumed run is a continuation and not a
-  bit-identical replay, and the run says so. `--resume <file>` names a source
-  explicitly (any `checkpoint-N.safetensors` works), `--no-resume` forces a
-  fresh start, and an artifact whose `__metadata__` says its run did not finish
-  is refused by name unless `--resume-unfinished` is passed.
+  remainder, so a 200-step artifact re-run with `steps: 500` executes 201..=500.
+  AdamW's moments, the loss scale and the step counter round-trip through a
+  `{name}.optim.safetensors` sidecar that no LoRA loader keys on, and the
+  timestep and noise draws are a function of the global step, so a resumed run
+  continues the sequence the uninterrupted run would have drawn. LoRA dropout
+  masks (`lora.dropout`) are not restored, and the run says so.
+
+  `--resume <file>` names a source explicitly (any `checkpoint-N.safetensors`
+  works) and `--no-resume` forces a fresh start. Without them an artifact whose
+  `__metadata__` says its run did not finish is refused by name unless
+  `--resume-unfinished` is passed, and so is one trained on another dataset
+  folder, base model or set of sites. After an interrupted run the output dir
+  holds checkpoints ahead of the final adapter: re-running the config stops and
+  prints the `--resume` command for the newest one instead of overwriting it.
+  Checkpoints left by a run older than the final adapter do not stop it.
 - **Learning-rate schedules** (#212). `optim.lr` is the peak rate; an optional
   `optim.schedule` block adds linear warmup and a `linear` / `cosine` /
   `exponential` / `step` decay (`constant` is the default, so existing configs
