@@ -1273,7 +1273,8 @@ fn a_run_that_never_applies_an_update_fails() {
         &loractl_core::MmditConfig::tiny_krea2().injectable_sites(),
         &cfg.lora,
         &device,
-    );
+    )
+    .expect("targets match");
     for delta in &mut set.deltas {
         let huge = burn::tensor::Tensor::full(delta.lora_a.weight.dims(), 1e30, &device);
         delta.lora_a.weight = burn::module::Param::from_tensor(huge);

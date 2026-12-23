@@ -34,10 +34,10 @@ anchors:
       init. `load_module` is the canonical site.
     at:
       - crates/loractl-core/src/diffusion_trainer.rs > load_module
-    hash: 2:bef0ff04de40
+    hash: 2:d1b189e44d87
     id: c_18c63b4af45c1f080005
-    verified_at: 2026-07-27T19:11:35Z
-    verified_commit: 069d768374f09c4a8bfe9a8bcbb75ee863132a88
+    verified_at: 2026-12-22T19:45:48Z
+    verified_commit: 7a5186cb265abc768a8d24bd1be3f3ed04723402
 refs: []
 ---
 

@@ -94,7 +94,7 @@ mod run {
             }],
         };
         let sites = mmdit.injectable_sites();
-        let mut set = build_adapters::<AB>(&sites, &lora, &device);
+        let mut set = build_adapters::<AB>(&sites, &lora, &device).expect("valid target patterns");
         // Deterministic A-init: build_adapters draws from the backend RNG,
         // whose streams differ across backends — overwrite so every arm
         // trains the identical network and the grad ratios are meaningful.

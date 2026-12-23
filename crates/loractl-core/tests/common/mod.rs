@@ -25,6 +25,9 @@ use std::path::PathBuf;
 /// Panics on a length mismatch rather than comparing a prefix: two staged
 /// activations of different lengths mean the shapes diverged, which is a
 /// bigger failure than any tolerance breach and should not be reported as one.
+///
+/// NaN if any difference is NaN, so that `diff <= tol` fails. `f32::max` would
+/// discard it.
 pub fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
     assert_eq!(
         a.len(),
@@ -36,7 +39,10 @@ pub fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
     a.iter()
         .zip(b)
         .map(|(x, y)| (x - y).abs())
-        .fold(0.0f32, f32::max)
+        .fold(
+            0.0f32,
+            |peak, d| if d.is_nan() || d > peak { d } else { peak },
+        )
 }
 
 /// Cosine similarity, accumulated in f64.

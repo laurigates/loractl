@@ -239,9 +239,23 @@ event stream as the progress bar (core is untouched), pure Rust — `plotters`
 with an embedded font, no system freetype/fontconfig. A failed plot is logged
 as a warning and **never fails the run**: the adapter already exists by then.
 It is only written when the run reaches `Finished`, so an aborted run leaves
-no curve. A resumed run plots only the steps it ran (its x axis starts at the
-resume step), and steps with a NaN/inf loss are omitted with a warning saying
-how many. `just lint-plot` / `just test-plot` cover it in CI.
+no curve. Vertical lines mark where the run wrote a checkpoint (orange) or a
+validation sample (green, half height). Steps with a NaN/inf loss are omitted
+with a warning saying how many. `just lint-plot` / `just test-plot` cover it in
+CI.
+
+While it trains, the same build appends every step, checkpoint and sample event
+to **`<output.dir>/<output.name>.steps.jsonl`**, one line each in the wire shape
+of [`docs/api/events.md`](docs/api/events.md). A resumed run restores the steps
+before its own from the log beside its resume source, so its curve covers the
+whole training. For a final adapter that is the log with the same stem; for a
+`checkpoint-N` file it is `<output.name>.steps.jsonl` under the resuming run's
+`output.name`, so resuming a checkpoint under a new name does not find the
+earlier steps. To keep them, first copy the old log to the new name beside the
+checkpoint. Rows at or after the resume step are dropped: resuming from an
+earlier checkpoint discards the abandoned branch, and a fresh run starts the log
+over. A run with no step left to train plots everything in the log. Steps trained by a build without the feature are missing from the log.
+When earlier steps are missing, the run warns and names the log it looked for.
 
 ### Sampling & adapter I/O
 
@@ -371,10 +385,11 @@ dataset:
   roughly `resolution²` pixels. That crop is **lossy at the edges**: an image
   far from every bucket's aspect loses the overflow, so crop it yourself when
   the subject sits near a border — or see `bucketing: grid` below.
-- **`.png`, `.jpg`, `.jpeg` only** — every other extension is skipped
-  *silently*. A folder of `.webp` therefore reads as empty and fails fast (`no
-  .png/.jpg/.jpeg images found in …`); a folder with a few of them quietly
-  trains on fewer images than you counted.
+- **`.png`, `.jpg`, `.jpeg` only** — images in other formats (`.webp`, `.heic`,
+  `.tiff`, …) are skipped. A run warns once about them before the encode phase,
+  with the count and the first few names, and `loractl captions check` lists
+  them all. A folder holding nothing else fails fast (`no .png/.jpg/.jpeg images
+  found in …`).
 - **`resolution` must be a multiple of 16** (Krea 2's compression × patch
   grid). An unaligned value is a config error, not a panic.
 
@@ -567,12 +582,11 @@ for the configuration it holds for and what it does not license. It is **not**
 comparable to other trainers' published `s/it`: a step time belongs to the
 model and config, not the trainer.
 
-**512px is the only point any of that was measured at.** A config that leaves
-it — a larger `dataset.resolution`, or a dataset big enough that its cached
-conditioning alone eats the headroom — now gets one warning *before* the encode
-phase, naming what changed and by how much (the trunk sequence at both
-resolutions, the retained block inputs at both) and pointing at `just
-step-probe`. It is advisory, not a refusal: a large resolution is legal, merely
+**512px is the only point any of that was measured at.** A config with a larger
+`dataset.resolution` gets one warning *before* the encode phase, naming what
+changed and by how much (the trunk sequence at both resolutions, the retained
+block inputs at both) and pointing at `just step-probe`. The number of images
+does not matter: training loads one batch at a time. The warning is advisory, not a refusal: a large resolution is legal, merely
 unmeasured. There is no knob to silence it.
 
 ## Observability (GlitchTip / Sentry)
