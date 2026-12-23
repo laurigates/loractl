@@ -660,9 +660,8 @@ model; this perturbs the task).
   original `load_batch` path (which draws nothing) — bit-identical default
   trajectories.
 - **The seam is `ConditioningPolicy`** (`PreparedDataset::load_batch_with`,
-  per-row `ConditioningChoice`, `#[non_exhaustive]`). Per-tag dropout (#220) is
-  a separate knob that needs new conditioning per step rather than a choice
-  between cached tensors; it is out of scope here and plugs in at this seam.
+  per-row `ConditioningChoice`, `#[non_exhaustive]`). Per-tag dropout (#220,
+  below) plugs in here.
 - **Env/file only**, no CLI flag (`LORACTL_DATASET__CAPTION_DROPOUT_RATE`). The
   synthetic/MNIST trainers reject a non-zero rate rather than ignore it.
 - **Metadata:** `ss_caption_dropout_rate` is written next to
@@ -672,6 +671,39 @@ model; this perturbs the task).
   batch substitution, resume reproduction, and the diffusion loss trajectory
   changing with a non-zero rate — kill-tested by routing the loop back through
   `load_batch`).
+
+## Per-tag caption dropout (#220)
+
+`dataset.caption_tag_dropout_rate` drops each comma-separated tag independently,
+so tags that are on every caption stop being collinear. Every tag subset is its
+own conditioning tensor (60 MiB on Krea 2), which left three designs:
+
+- **A resident text encoder** (kohya's choice) samples exactly. It is a ~16 GB
+  f32 module, and the training phase takes no encoder by design, so it cannot
+  re-encode at training precision.
+- **Masking a tag's span in the cached embedding** is wrong here: the encoder is
+  causal, so every later token has already attended to the dropped tag.
+- **A bounded cache of variants**, chosen: `caption_tag_dropout_variants`
+  (default 4) subsets per caption, encoded once.
+
+How it works (`crates/loractl-core/src/tag_dropout.rs`):
+
+- **The subsets are a pure function of `(file stem, variant, tag index)`.** The
+  run seed is left out so that a sweep over seeds shares the cache; the price is
+  that every seed sees the same subsets.
+- **Training cycles through the variants, one per epoch**, from the global step,
+  so a resumed run continues the pattern and nothing is stored. A run shorter
+  than the variant count encodes only the ones it reaches.
+- **`caption_keep_tags` defaults to 1**, unlike kohya, because `captions draft`
+  writes the trigger first and dropping it weakens it.
+- **Files** are `{stem}.{caption hash}.{fingerprint}.{variant hash}.tagdrop.safetensors`.
+  They are superseded with their caption, so `cache prune` handles them.
+- **Metadata:** `ss_caption_tag_dropout_rate` and `ss_keep_tokens` are kohya's
+  keys; `ss_loractl_caption_tag_dropout_variants` records the approximation.
+- **Not measured:** whether it makes an adapter more robust to partial prompts,
+  and the encode time per variant on the real encoder.
+- Proof: `tests/tag_dropout.rs`, and
+  `tests/dataset_pipeline.rs::stale_cache_files_keeps_the_variants_of_a_current_caption`.
 
 ## Opt-in loss/LR curve PNG (#215)
 

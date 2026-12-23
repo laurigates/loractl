@@ -56,6 +56,7 @@ fn config(out: &TempDir, steps: u64, lr: f64, compute: ComputeConfig) -> TrainCo
             bucketing: BucketMode::Aspects,
             min_bucket_resolution: None,
             caption_dropout_rate: 0.0,
+            ..Default::default()
         },
         optim: OptimConfig {
             lr,

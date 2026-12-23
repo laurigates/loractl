@@ -74,7 +74,10 @@ use crate::adapters::{LoraAdapters, build_adapters, validate_targets};
 use crate::config::{
     BackendKind, ComputeConfig, ModelConfig, ModelVariant, Precision, Quant, TaskKind, TrainConfig,
 };
-use crate::dataset::{CaptionDropout, plan_dataset, plan_for_step, prepare_dataset};
+use crate::dataset::{
+    TagDropoutCost, plan_dataset, plan_for_step, prepare_dataset, reachable_tag_variants,
+    tag_dropout_cost,
+};
 use crate::event::{PhaseCounters, PhaseName, TrainEvent};
 use crate::export::{ExportFormat, export_adapters, import_adapters};
 use crate::flow::{interpolate, resolve_shift, velocity_target};
@@ -83,6 +86,7 @@ use crate::mmdit::{BaseLinear, Mmdit, MmditConfig, krea2_positions, patchify};
 use crate::quant::{QuantBackend, quant_value, quantize_linear_weight_chunked};
 use crate::qwen_vae::{QwenVae, QwenVaeConfig};
 use crate::qwen3vl::{Qwen3VlConditioner, Qwen3VlConfig, Qwen3VlEncoder};
+use crate::tag_dropout::CaptionPolicy;
 use crate::train::Trainer;
 use anyhow::{Context, Result, anyhow, bail};
 use burn::backend::{Autodiff, NdArray};
@@ -509,6 +513,19 @@ impl Trainer for DiffusionTrainer {
         std::fs::create_dir_all(&config.output.dir)
             .with_context(|| format!("creating output dir {}", config.output.dir.display()))?;
 
+        // Tag dropout uses one variant per epoch, so do not encode the ones
+        // this run cannot reach (#220).
+        let limited;
+        let config = if config.dataset.caption_tag_dropout_rate > 0.0 {
+            let mut c = config.clone();
+            c.dataset.caption_tag_dropout_variants =
+                reachable_tag_variants(&config.dataset, config.steps.max(1))?;
+            limited = c;
+            &limited
+        } else {
+            config
+        };
+
         // The one-time dataset encode ALWAYS runs on the CPU ndarray backend
         // in f32 — the parity-proven encoder path. See the module docs: f16
         // overflows the Qwen encoders' range, and burn 0.21's wgpu f32
@@ -610,9 +627,19 @@ fn encode_phase<B: burn::tensor::backend::Backend>(
         format!("scanning {}", config.dataset.path.display()),
         None,
     );
+    if let Some(cost) = tag_dropout_cost(&config.dataset, &fingerprint)? {
+        let entry_bytes = max_length * enc_cfg.select_layers.len() * enc_cfg.hidden_size * 4;
+        let (warn, detail) = tag_dropout_report(&config.dataset, &cost, entry_bytes);
+        if warn {
+            (sink.borrow_mut())(TrainEvent::Warning { message: detail });
+        } else {
+            emit(PhaseName::Encode, detail, None);
+        }
+    }
 
     let mut seen = 0u64;
     let mut encoded = 0u64;
+    let mut encoded_variants = 0u64;
     let mut vae: Option<QwenVae<B>> = None;
     let mut conditioner: Option<Qwen3VlConditioner<B>> = None;
     // #200: the tokenizer is needed only by the caption closure, but resolved
@@ -719,16 +746,26 @@ fn encode_phase<B: burn::tensor::backend::Backend>(
             // A miss is the expensive case (minutes on the real encoders), so
             // it always reports; hits are throttled — a warm 5000-image pass
             // must not emit 5000 events.
-            if !p.cached {
-                encoded += 1;
+            match p.variant {
+                Some(_) => encoded_variants += 1,
+                None if !p.cached => encoded += 1,
+                None => {}
             }
             if !p.cached || emit_every(p.done, p.total) {
                 emit(
                     PhaseName::Encode,
                     format!(
-                        "{} {}",
+                        "{} {}{}",
                         if p.cached { "cached" } else { "encoding" },
-                        p.name
+                        p.name,
+                        match p.variant {
+                            Some(k) => format!(
+                                " (tag variant {} of {})",
+                                k + 1,
+                                config.dataset.caption_tag_dropout_variants
+                            ),
+                            None => String::new(),
+                        }
                     ),
                     Some(PhaseCounters::new(p.done as u64, p.total as u64)),
                 );
@@ -767,8 +804,13 @@ fn encode_phase<B: burn::tensor::backend::Backend>(
     emit(
         PhaseName::Encode,
         format!(
-            "cache ready — {seen} examples ({encoded} encoded this pass) in {populated} \
-             bucket(s) → {batches} batch(es) at batch_size {batch_size}"
+            "cache ready — {seen} examples ({encoded} encoded this pass{}) in {populated} \
+             bucket(s) → {batches} batch(es) at batch_size {batch_size}",
+            if encoded_variants > 0 {
+                format!(", plus {encoded_variants} tag variants")
+            } else {
+                String::new()
+            }
         ),
         Some(PhaseCounters::new(seen, seen)),
     );
@@ -1511,6 +1553,49 @@ fn check_step_loss(loss_value: f32, step: u64, compute: &ComputeConfig) -> Resul
     Ok(())
 }
 
+/// What to say about tag dropout before the encode phase, and whether it is a
+/// warning: it is when the run is about to encode variants, which can take far
+/// longer than the captions did, or when no caption lost a tag.
+fn tag_dropout_report(
+    config: &crate::config::DatasetConfig,
+    cost: &TagDropoutCost,
+    entry_bytes: usize,
+) -> (bool, String) {
+    let head = format!(
+        "tag dropout {}: {} variants per caption, {} of {} captions have droppable tags",
+        config.caption_tag_dropout_rate,
+        config.caption_tag_dropout_variants,
+        cost.droppable,
+        cost.images
+    );
+    if cost.subsets == 0 {
+        let tail = "no variant dropped a tag, so training runs as if it were off; raise \
+                    dataset.caption_tag_dropout_rate or dataset.caption_tag_dropout_variants";
+        (true, format!("{head}; {tail}"))
+    } else if cost.encodes > 0 {
+        let size = human_bytes((cost.encodes * entry_bytes) as u64);
+        let n = cost.encodes;
+        (
+            true,
+            format!("{head}; {n} extra captions to encode first ({size} of cache)"),
+        )
+    } else {
+        (false, format!("{head}; all {} cached", cost.subsets))
+    }
+}
+
+/// The tag-dropout half of the dataset phase line; empty at rate `0`.
+fn tag_dropout_note(config: &crate::config::DatasetConfig) -> String {
+    if config.caption_tag_dropout_rate > 0.0 {
+        format!(
+            ", tag dropout {} over {} variants",
+            config.caption_tag_dropout_rate, config.caption_tag_dropout_variants
+        )
+    } else {
+        String::new()
+    }
+}
+
 /// One training job on backend `AB`: re-read the cache [`encode_phase`]
 /// populated, load the MMDiT, and train the injected LoRA.
 ///
@@ -1572,12 +1657,15 @@ where
     if plans.is_empty() {
         bail!("the dataset produced no batches");
     }
-    // #219: `None` at the default rate, in which case the step loop takes the
+    // #219/#220: `None` at the default rates, in which case the step loop takes the
     // original `load_batch` path and nothing is drawn at all. A host-side,
     // stateless generator keyed by `(seed, global step, row)` — never
     // `B::seed`, so the burn RNG stream (and every lazily-initialized `Param`
     // against it) is untouched, and a resumed run reproduces the pattern.
-    let caption_dropout = CaptionDropout::from_config(&config.dataset, config.seed)?;
+    let caption_policy = CaptionPolicy::from_config(&config.dataset, config.seed, plans.len())?;
+    let caption_dropout = caption_policy
+        .as_ref()
+        .and_then(CaptionPolicy::whole_caption);
     emit_phase(
         sink,
         PhaseName::Dataset,
@@ -1589,7 +1677,7 @@ where
             match &caption_dropout {
                 Some(d) => format!(", caption dropout {}", d.rate()),
                 None => String::new(),
-            }
+            } + &tag_dropout_note(&config.dataset)
         ),
     );
 
@@ -1726,7 +1814,7 @@ where
     // the first step, is the exact figure the loop below substitutes — and
     // keeps it a setup `Phase` (phases never interleave with steps) rather
     // than a new wire event. A resume counts only the steps it runs.
-    if let Some(dropout) = &caption_dropout {
+    if let Some(dropout) = caption_dropout {
         let tally = dropout.tally(&plans, start_step..=total);
         emit_phase(
             sink,
@@ -1832,11 +1920,11 @@ where
         // Deliberately before the `FORWARD_START` probe boundary so the
         // retention ledger keeps measuring the forward, not the load.
         let plan = plan_for_step(&plans, step);
-        let batch = match &caption_dropout {
+        let batch = match &caption_policy {
             // The substitution is chosen per row from the GLOBAL step, so a
             // resumed run (which starts its counter at `start_step`) draws
             // exactly the pattern the uninterrupted run would have.
-            Some(dropout) => prepared.load_batch_with::<AB>(plan, step, dropout, &device),
+            Some(policy) => prepared.load_batch_with::<AB>(plan, step, policy, &device),
             None => prepared.load_batch::<AB>(plan, &device),
         }
         .with_context(|| format!("loading the batch for step {step}"))?;
@@ -2478,6 +2566,35 @@ mod tests {
 
         let events = encode_events_without_a_model(512, 1, &["0.txt", "notes.md"]);
         assert!(warnings(&events).is_empty(), "{events:#?}");
+    }
+}
+
+#[cfg(test)]
+mod tag_dropout_report_tests {
+    use super::*;
+
+    #[test]
+    fn a_rate_that_dropped_nothing_is_a_warning_and_a_warm_cache_is_not() {
+        let config = crate::config::DatasetConfig {
+            caption_tag_dropout_rate: 0.02,
+            ..Default::default()
+        };
+        let report = |subsets, encodes| {
+            let cost = TagDropoutCost {
+                images: 4,
+                droppable: 4,
+                subsets,
+                encodes,
+            };
+            tag_dropout_report(&config, &cost, 1 << 20)
+        };
+        let (warn, text) = report(0, 0);
+        assert!(warn && text.contains("as if it were off"), "{text}");
+        let (warn, text) = report(5, 3);
+        assert!(warn && text.contains("3 extra captions"), "{text}");
+        assert!(text.contains("3.0 MiB"), "{text}");
+        let (warn, text) = report(5, 0);
+        assert!(!warn && text.contains("all 5 cached"), "{text}");
     }
 }
 

@@ -1942,6 +1942,36 @@ mod tests {
         });
     }
 
+    /// #220: the tag-dropout keys have no CLI flags either.
+    #[test]
+    fn env_layer_reaches_the_tag_dropout_keys() {
+        Jail::expect_with(|jail| {
+            jail.create_file(
+                "tags.yaml",
+                "steps: 10\n\
+                 model:\n  base: synthetic\n\
+                 dataset:\n  path: unused\n  caption_tag_dropout_rate: 0.1\n\
+                 lora: {}\n",
+            )?;
+            let keys = || {
+                let d = resolve_config(&cmd_for("tags.yaml"))
+                    .expect("resolve")
+                    .dataset;
+                (
+                    d.caption_tag_dropout_rate,
+                    d.caption_tag_dropout_variants,
+                    d.caption_keep_tags,
+                )
+            };
+            assert_eq!(keys(), (0.1, 4, 1));
+            jail.set_env("LORACTL_DATASET__CAPTION_TAG_DROPOUT_RATE", "0.4");
+            jail.set_env("LORACTL_DATASET__CAPTION_TAG_DROPOUT_VARIANTS", "8");
+            jail.set_env("LORACTL_DATASET__CAPTION_KEEP_TAGS", "0");
+            assert_eq!(keys(), (0.4, 8, 0));
+            Ok(())
+        });
+    }
+
     /// `run_with` driven by trainers `select_trainer` never returns, so the
     /// `plot` renderer's wiring is tested without the real training loop. The
     /// binary-level half is `tests/plot_wiring.rs`.
