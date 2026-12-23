@@ -1849,6 +1849,22 @@ where
     // computing duration from the pair gets a wrong answer for every
     // checkpoint. `modelspec.date` still lands (the builder falls back to
     // `started_at`), so a checkpoint is dated without claiming completion.
+    // This run's entry in the run history (#296). `history_at` fills in the
+    // last step per write, and leaves the entry out while no step has run.
+    let inherited = plan.as_ref().map_or(&[][..], |p| &p.history);
+    let this_run = crate::history::RunRecord {
+        first_step: Some(start_step),
+        last_step: None,
+        unrecorded: false,
+        started_at,
+        dataset_hash: Some(prepared.content_hash.clone()),
+        images: Some(prepared.entries.len()),
+        learning_rate: Some(config.optim.lr),
+        resumed_from: plan
+            .as_ref()
+            .and_then(|p| p.source.file_name())
+            .map(|n| n.to_string_lossy().into_owned()),
+    };
     let metadata_for = |steps_done: u64, finished: bool| {
         crate::metadata::build_metadata(&crate::metadata::RunFacts {
             config,
@@ -1857,6 +1873,7 @@ where
             base_model_file: base_model_file.clone(),
             started_at,
             finished_at: finished.then(crate::metadata::unix_now).flatten(),
+            history: &crate::history::history_at(inherited, &this_run, steps_done),
         })
     };
 
@@ -1887,15 +1904,20 @@ where
             }
             None => None,
         };
-        sink(TrainEvent::Warning {
-            message: crate::resume::resume_message(
-                plan,
-                resume_deltas,
-                restored.as_ref(),
-                config.lora.dropout,
-                total,
-            ),
-        });
+        let mut message = crate::resume::resume_message(
+            plan,
+            resume_deltas,
+            restored.as_ref(),
+            config.lora.dropout,
+            total,
+        );
+        if start_step <= total
+            && let Some(note) = crate::history::dataset_change_note(inherited, &this_run)
+        {
+            message.push(' ');
+            message.push_str(&note);
+        }
+        sink(TrainEvent::Warning { message });
         if let Some(message) =
             crate::resume::schedule_horizon_warning(plan, &config.optim.schedule, total)
         {
@@ -2116,6 +2138,7 @@ where
                     steps_done: step,
                     loss_scale,
                     clean_streak,
+                    started_at,
                 },
                 &crate::resume::optim_sidecar_path(&path),
             )
@@ -2158,6 +2181,7 @@ where
                 steps_done,
                 loss_scale,
                 clean_streak,
+                started_at,
             },
             &crate::resume::optim_sidecar_path(path),
         )

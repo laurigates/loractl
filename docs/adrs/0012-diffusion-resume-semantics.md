@@ -354,3 +354,35 @@ checkpointer, so `crates/loractl-core/src/resume.rs` was compared with it at
 
 Revisit if burn keys optimizer records by module path on load, or if the kohya
 file stops being the resume source.
+
+## Addendum (2026-12-23)
+
+**The header records every run (#296).** It was built from the current config and
+dataset, so a resumed file claimed that its last run had trained all its steps on
+the current data. `ss_loractl_run_history` now holds one entry per run: first and
+last step, start time, dataset hash, image count, peak learning rate and the
+source's file name. A resume copies the source's list and appends its own entry
+(`crates/loractl-core/src/history.rs`). The rest of the header still describes the
+last run, because the tools that read those keys expect one value.
+
+- The dataset hash covers each image's file name, bytes and caption, not the
+  settings. When it differs from the source's, the resume `Warning` says so. It is
+  not refused: Decision 3's workflow of extending an adapter includes extending
+  its data.
+- The header travels with every shared LoRA, so an entry holds no caption, image
+  name or path.
+- Steps whose run left no history get an entry marked `unrecorded`. A list that
+  does not end at the file's `ss_steps` is treated as missing.
+- A run that trains no step adds no entry.
+
+Not added: a hash of the source's weights, which would let a chain of files be
+verified and not only described. #296 leaves that question open.
+
+**A sidecar must come from the same run (Decision 6, #297).** The step count alone
+let one case through. The adapter is written before its sidecar, so a run
+restarted in a used directory and killed between the two left its `checkpoint-N`
+beside the older run's sidecar for the same N. The sidecar now also records its
+run's start time, and one that differs from the adapter's
+`ss_training_started_at` is skipped and named. Files without a start time are
+compared by step count, as before. Times are whole seconds, so two runs that
+started within the same second are not told apart.
