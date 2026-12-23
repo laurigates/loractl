@@ -15,8 +15,10 @@ Vulkan driver (lavapipe, 2026-12-23), loaded weights, params-only:
 | wgpu f32 | 0.802559 | ratio 1.000, all 14 sites |
 | wgpu f16 | 0.801758 | **all NaN** |
 
-There is no 0.21 run on lavapipe to compare with, so it does not show that f32 is
-fixed.
+`DiffusionTrainer` agrees on the same driver. Twenty f32 steps on tiny-krea2 end
+1.7e-4 (relative) from the CPU loss, with the same loss bits with and without block
+checkpointing; at f16 it skips updates over non-finite gradients from step 1. There
+is no 0.21 run on lavapipe to compare with, so this does not show that f32 is fixed.
 
 On this Apple-Silicon host, burn 0.21's wgpu (Metal) backend produced **silent
 numeric corruption** in exactly the configuration LoRA training uses: a

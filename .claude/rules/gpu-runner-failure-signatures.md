@@ -86,6 +86,11 @@ leaves its handle at the uninitialized `{pool:0,page:0}` default. cubecl
 swallows these (`WARN Task failed`), so the NaN is the only thing that surfaces.
 An exit code of **139** (SIGSEGV) is a second tell.
 
+**That log is from burn 0.21.** Since burn 0.22 a failed allocation should end the
+run with `the loss could not be read at step N: the device reported an error`
+instead (ADR-0005, Addendum 5; not yet seen on this card). A panic that is only
+logged reads `task panicked on device runner thread`.
+
 **Check contention before believing any VRAM number:**
 
 ```sh

@@ -1340,7 +1340,8 @@ fn checked_read<T>(read: Result<T, TensorReadError>, what: &str, step: u64) -> R
     read.map_err(|err| {
         anyhow!(
             "{what} could not be read at step {step}: the device reported an error, so \
-             this step did not compute: {err}"
+             this step did not compute. If an allocation failed, check what else holds \
+             GPU memory (`nvidia-smi`) and the config's fit (`just step-probe`): {err}"
         )
     })
 }
@@ -1362,9 +1363,9 @@ fn non_finite_advice(compute: &ComputeConfig) -> &'static str {
              lora.dropout), then the model files and the dataset cache for bad values"
         }
         _ => {
-            "First check whether another process holds GPU memory (`nvidia-smi`): failed \
-             allocations leave `Memory page N doesn't exist` lines above this message and \
-             turn the numbers into garbage. Otherwise check optim.lr and the other \
+            "First check the log for `panicked on device runner thread`, and whether another \
+             process holds GPU memory (`nvidia-smi`): work that was lost on the device \
+             turns the numbers into garbage. Otherwise check optim.lr and the other \
              hyperparameters (optim.weight_decay, lora.alpha, lora.dropout)"
         }
     }
@@ -1422,17 +1423,10 @@ fn check_optimizer_state(
 ///   wastes hours and exports garbage (observed with f16 on the real 12B
 ///   before the f32 encode split).
 /// - **Negative** — impossible for a mean of squares, so the forward did not
-///   compute what it reported. This is the observable signature of a **device
-///   task that panicked and was swallowed**: cubecl runs each dispatched task
-///   under `catch_unwind` and merely logs `WARN Task failed: Any { .. }`
-///   (`cubecl-common/src/device/handle/channel.rs`), so a `Memory page 0
-///   doesn't exist` panic on the `DS{U,D}-*` device thread does **not** stop
-///   the run — and per [ADR-0005] that panic is OOM fallout (a failed
-///   allocation leaves its handle at the default `{pool: 0, page: 0}`). This
-///   is exactly why the ADR-0005 gate is a *zero-panic* run rather than a
-///   surviving one: a survived OOM storm corrupts the forward silently, and a
-///   negative MSE is that corruption becoming visible. Bail instead of
-///   training on it, and instead of exporting an adapter from it.
+///   compute what it reported. Observed on burn 0.21 (cubecl 0.10), where a
+///   failed allocation panicked on the device thread, cubecl only logged it, and
+///   the run went on over a corrupt buffer (ADR-0005). Bail instead of training
+///   on it, and instead of exporting an adapter from it.
 ///
 /// This is the backstop. Since cubecl 0.11 a buffer whose allocation or launch
 /// failed carries that error, and reading anything computed from it returns it,
@@ -1452,8 +1446,7 @@ fn check_step_loss(loss_value: f32, step: u64, compute: &ComputeConfig) -> Resul
         bail!(
             "negative loss ({loss_value}) at step {step} — impossible for a mean of squares, \
              so the forward did not compute what it reported. Check the run's log for \
-             `Memory page N doesn't exist` panics on a `DS*` thread: cubecl swallows those \
-             (`WARN Task failed`), and they are out-of-memory fallout, so the run was \
+             `panicked on device runner thread`: cubecl only logs those, so the run was \
              producing corrupt numbers rather than training. Re-measure the config's fit \
              with `just step-probe` — the gate is a zero-panic run"
         );
@@ -2547,13 +2540,13 @@ mod step_loss_tests {
     #[test]
     fn a_device_error_at_a_readback_names_the_reading_the_step_and_the_reason() {
         let failed: Result<f32, _> = Err(burn::backend::ExecutionError::WithContext {
-            reason: "Memory page 0 doesn't exist".into(),
+            reason: "out of memory".into(),
         }
         .into());
         let msg = super::checked_read(failed, "the loss", 12)
             .expect_err("a failed read is not a value")
             .to_string();
-        for expected in ["the loss", "step 12", "Memory page 0 doesn't exist"] {
+        for expected in ["the loss", "step 12", "out of memory", "nvidia-smi"] {
             assert!(msg.contains(expected), "{expected:?} missing from: {msg}");
         }
 
@@ -2634,14 +2627,14 @@ mod step_loss_tests {
         }
         for (backend, precision) in [
             (BackendKind::Cuda, Precision::F32),
-            (BackendKind::Candle, Precision::Bf16),
+            (BackendKind::Metal, Precision::Bf16),
         ] {
             for msg in messages(backend, precision) {
                 assert!(!msg.contains("f16"), "{msg}");
                 let contention = msg.find("nvidia-smi").expect("names contention");
                 let lr = msg.find("optim.lr").expect("names the learning rate");
                 assert!(contention < lr, "contention comes first: {msg}");
-                assert!(msg.contains("Memory page"), "{msg}");
+                assert!(msg.contains("device runner thread"), "{msg}");
             }
         }
         for msg in messages(BackendKind::Ndarray, Precision::F32) {
@@ -2671,13 +2664,18 @@ mod step_loss_tests {
 
     #[test]
     fn a_negative_mse_ends_the_run_and_names_the_oom_signature() {
-        // The corruption an OOM storm leaves behind: cubecl swallows the
-        // `Memory page 0 doesn't exist` panics, so the run keeps going and a
-        // mean of squares comes back negative. The message has to point at the
-        // real cause, or the next reader debugs the loss instead of the fit.
+        // The corruption a panic on the device thread leaves behind: cubecl
+        // only logs it, so the run keeps going and a mean of squares comes back
+        // negative. The message has to point at the real cause, or the next
+        // reader debugs the loss instead of the fit.
         let err = check_step_loss(-0.0031, 12).expect_err("a mean of squares cannot be negative");
         let msg = err.to_string();
-        for expected in ["step 12", "Memory page", "step-probe", "zero-panic"] {
+        for expected in [
+            "step 12",
+            "device runner thread",
+            "step-probe",
+            "zero-panic",
+        ] {
             assert!(msg.contains(expected), "{expected:?} missing from: {msg}");
         }
     }
