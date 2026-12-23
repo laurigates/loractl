@@ -35,7 +35,7 @@ just fmt-check && just lint
 ```
 
 CI additionally runs `feature-lints` (clippy over the opt-in
-mnist/gpt2-real/qwen-vae-real/qwen3vl-real/mmdit-real/wgpu paths), `deny`
+mnist/gpt2-real/qwen-vae-real/qwen3vl-real/mmdit-real/wgpu/cuda/flex/plot paths), `deny`
 (`cargo deny check`) and `security-audit` (`cargo audit`). Run the matching
 `just lint-<feature>` / `just deny` / `just audit` locally when a change touches
 a feature-gated path or the dependency graph.

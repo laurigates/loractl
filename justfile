@@ -160,15 +160,17 @@ lint-wgpu:
 
 # Lint the opt-in candle GPU-backend path (Metal via candle-core; the bf16
 # arm). macOS-ONLY: candle-metal pulls objc2, which refuses to compile on
-# non-Apple platforms — so this recipe is local-only, not mirrored in CI
-# (the inverse of the cuda/tch situation).
+# non-Apple platforms — so this recipe is local-only, not mirrored in CI.
 lint-candle:
     cargo clippy -p loractl-core --all-targets --features candle -- -D warnings
 
-# NOTE: cuda/tch are intentionally NOT local lint recipes — burn-cuda needs the
-# CUDA toolkit/nvcc and burn-tch a linked libtorch, neither present on this Mac.
-# They are build-verifiable only on a Linux+NVIDIA / libtorch host; on such a
-# host, `just test-cuda` runs the cuda smoke.
+# Lint the opt-in cuda GPU-backend path. Linux/Windows only. Neither nvcc nor a
+# GPU is needed to COMPILE (the CUDA libraries are loaded at run time) and
+# nothing runs; `just test-cuda` runs the smokes on a real GPU.
+lint-cuda:
+    cargo clippy -p loractl-core --all-targets --features cuda -- -D warnings
+
+# NOTE: tch has no lint recipe: burn-tch needs a linked libtorch.
 
 # Format the workspace.
 fmt:
@@ -287,9 +289,8 @@ test-wgpu:
     cargo test -p loractl-core --features wgpu -- --ignored wgpu
 
 # Run the cuda GPU smokes (the synthetic f32 + grad-checkpointing smoke and
-# the tiny-krea2 diffusion e2e) on a real NVIDIA GPU — Linux + CUDA toolkit
-# at build time; NOT runnable on this Mac (see the cuda/tch note above). The
-# ONLY way the double-gated `#[ignore]`d cuda tests run.
+# the tiny-krea2 diffusion e2e) on a real NVIDIA GPU (Linux). The ONLY way the
+# double-gated `#[ignore]`d cuda tests run; `just lint-cuda` compiles them.
 test-cuda:
     cargo test -p loractl-core --features cuda -- --ignored cuda
 

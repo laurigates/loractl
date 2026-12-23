@@ -16,7 +16,7 @@ The motivation — the problem, the milestone, or the issue it addresses.
 
 - [ ] `just fmt-check && just lint && just test` passes
 - [ ] Touched a feature-gated path? Ran the matching `just lint-mnist` /
-      `lint-gpt2-real` / `lint-wgpu`
+      `lint-gpt2-real` / `lint-wgpu` / `lint-cuda`
 - [ ] Touched dependencies? Ran `just audit` / `just deny`
 - [ ] New ML code is verified against a reference (PyTorch golden), not just
       asserted to run

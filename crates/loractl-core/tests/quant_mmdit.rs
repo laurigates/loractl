@@ -410,7 +410,7 @@ fn chunked_streaming_load_forward_matches_unchunked_exactly() {
 /// blocks live within rows, pinned on ndarray above).
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "requires an NVIDIA GPU (CUDA toolkit at build time); run via `just test-cuda`"]
+#[ignore = "requires an NVIDIA GPU; run via `just test-cuda`"]
 fn cuda_chunked_streaming_load_matches_unchunked() {
     use burn::backend::Cuda;
     use loractl_core::TrainEvent;

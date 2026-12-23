@@ -1,9 +1,9 @@
 //! CUDA portability smoke — the cuda sibling of `wgpu_smoke.rs` (M7, #18).
 //!
 //! Double-gated so it can NEVER run in CI: the whole file is `#![cfg(feature =
-//! "cuda")]` (cuda is never compiled in CI or on macOS — burn-cuda needs nvcc
-//! at build time), and the test is `#[ignore]`d. Run it explicitly on a
-//! Linux + NVIDIA host with the CUDA toolkit:
+//! "cuda")]` (CI compiles it through `just lint-cuda`, and runs nothing), and
+//! the test is `#[ignore]`d. Run it explicitly on a Linux + NVIDIA host with
+//! the CUDA toolkit:
 //!
 //! ```text
 //! just test-cuda
@@ -25,7 +25,7 @@ use common::{run_smoke, smoke_config};
 use loractl_core::config::{BackendKind, ComputeConfig};
 
 #[test]
-#[ignore = "requires an NVIDIA GPU (CUDA toolkit at build time); run via `just test-cuda`"]
+#[ignore = "requires an NVIDIA GPU; run via `just test-cuda`"]
 fn cuda_training_smoke() {
     let steps = 120u64;
     let compute = ComputeConfig {

@@ -641,7 +641,7 @@ fn diffusion_cuda_f16_bails_loudly() {
 /// bit-identity and no loss-decrease bound (12 steps on random tiny weights).
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "requires an NVIDIA GPU (CUDA toolkit at build time); run via `just test-cuda`"]
+#[ignore = "requires an NVIDIA GPU; run via `just test-cuda`"]
 fn tiny_krea2_cuda_f32_trains_e2e() {
     use loractl_core::config::BackendKind;
 

@@ -536,7 +536,7 @@ compute:
   (`just test-wgpu` — an end-to-end training smoke on the small synthetic
   model; burn#5162 needs the MMDiT graph to fire, which this smoke never
   builds — see `.claude/rules/burn-wgpu-metal-numerics.md`).
-- **`cuda`** (needs the CUDA toolkit at build time) is wired into both
+- **`cuda`** (needs the NVIDIA driver and CUDA toolkit to run) is wired into both
   trainers, **f32-only** — burn's non-f32 autodiff produces exactly-zero
   adapter gradients on cuda
   ([burn#5162](https://github.com/tracel-ai/burn/issues/5162)). cuda f32 is

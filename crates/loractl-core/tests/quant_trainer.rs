@@ -626,7 +626,7 @@ fn tiny_krea2_fp8_checkpoint_int8_requant_trains_e2e() {
 /// `just test-cuda`.
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "requires an NVIDIA GPU (CUDA toolkit at build time); run via `just test-cuda`"]
+#[ignore = "requires an NVIDIA GPU; run via `just test-cuda`"]
 fn tiny_krea2_cuda_int8_trains_e2e() {
     const STEPS: u64 = 12;
     let _rng = TRAIN_LOCK
@@ -674,7 +674,7 @@ fn tiny_krea2_cuda_int8_trains_e2e() {
 /// `export_tests` needed, unlike ndarray). Run via `just test-cuda`.
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "requires an NVIDIA GPU (CUDA toolkit at build time); run via `just test-cuda`"]
+#[ignore = "requires an NVIDIA GPU; run via `just test-cuda`"]
 fn tiny_krea2_cuda_int4_trains_e2e() {
     const STEPS: u64 = 12;
     let _rng = TRAIN_LOCK

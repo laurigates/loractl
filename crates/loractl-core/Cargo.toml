@@ -154,8 +154,9 @@ sha2 = "=0.10.9"
 #
 # - `wgpu`: Metal on macOS/Apple-Silicon, Vulkan/DX12 elsewhere. The ONE GPU
 #   backend runnable + verifiable on this dev machine (`just test-wgpu`).
-# - `cuda`: NVIDIA only; needs the CUDA toolkit/nvcc at build time — NOT
-#   buildable or runnable on darwin. Compile-verifiable only on a Linux+NVIDIA host.
+# - `cuda`: NVIDIA only, not buildable on darwin. Compiles on Linux without
+#   nvcc or a GPU (`just lint-cuda`, and CI); running needs the NVIDIA driver
+#   and the CUDA toolkit's libraries.
 # - `tch`: libtorch; needs a linked libtorch binary — NOT exercised here.
 wgpu = ["burn/wgpu"]
 cuda = ["burn/cuda"]
