@@ -1,5 +1,24 @@
 # Changelog
 
+## [1.2.0](https://github.com/laurigates/loractl/compare/v1.1.0...v1.2.0) (2026-12-23)
+
+
+### Features
+
+* **dataset:** add per-tag caption dropout over cached variants ([#306](https://github.com/laurigates/loractl/issues/306)) ([64e0e4a](https://github.com/laurigates/loractl/commit/64e0e4a62617fd234d16f3f1e94f5683202d2c53))
+* **trainer:** keep the final step as a numbered checkpoint ([#301](https://github.com/laurigates/loractl/issues/301)) ([12c8fe7](https://github.com/laurigates/loractl/commit/12c8fe718135539c4d9e0ce53562489ee407a7a0))
+
+
+### Bug Fixes
+
+* **core:** reject bad configs, busy output directories and int8 files up front ([#299](https://github.com/laurigates/loractl/issues/299)) ([0c8fdfd](https://github.com/laurigates/loractl/commit/0c8fdfdea89a23849a2768a4eba6c79199160cc7))
+* **trainer:** protect adapters and checkpoints when a run is resumed or fails ([#298](https://github.com/laurigates/loractl/issues/298)) ([e67e700](https://github.com/laurigates/loractl/commit/e67e7003e103d3f6aa50bf182e037d6c22803383))
+
+
+### Performance Improvements
+
+* **core:** encode only live caption tokens; curves across resume, hosting fixes ([#300](https://github.com/laurigates/loractl/issues/300)) ([13f9715](https://github.com/laurigates/loractl/commit/13f9715c93d41f7d95e4daeed0b10e9b596e0c26))
+
 ## [1.1.0](https://github.com/laurigates/loractl/compare/v1.0.0...v1.1.0) (2026-12-22)
 
 
