@@ -245,6 +245,11 @@ interrupted" as a source of an unfinished file at the final path; that was
 wrong before this change as well, because a short safetensors file does not
 parse. The one remaining source is a copied checkpoint.
 
+A symlink at the output path is followed, so an adapter linked into another
+program's model folder keeps being updated there. A filesystem that cannot sync
+does not fail the write. The final step's checkpoint is written before the final
+artifact, so a kill between them leaves a finished file to resume from.
+
 **The `auto` path checks that the source is this run's (Decisions 2 and 3).**
 Decision 3 kept the implicit trigger on the grounds that its surprise is
 recoverable with `--no-resume`. It is not when the source belongs to another
@@ -262,6 +267,9 @@ also the destination. `resume.from` into a different path still writes one.
 both paths: they used to be ignored on read and were then missing from the next
 export.
 
+The site set is also compared for `resume.from`, before the encode phase: the
+import refuses a different set anyway, and it runs only after the model load.
+
 **The `auto` path does not start behind a checkpoint (Decision 3).** The final
 artifact exists only after a completed run, so after a crash `auto` found
 nothing, trained from step 1 and overwrote the `checkpoint-N` files that were
@@ -271,24 +279,33 @@ this `output.name` with a higher step than the final artifact, or there is no
 final artifact, the run now stops before the encode phase and names the
 `--resume` command for the newest one, and `--no-resume`. Resuming that
 checkpoint automatically was not chosen: it is unfinished by construction, and
-Decision 4 already refuses to pick an unfinished file on the `auto` path. It is
-an error rather than a warning for the reason Decision 4 gives.
+Decision 4 already refuses to pick an unfinished file on the `auto` path. (The
+final step's checkpoint is a finished file, but it is ahead of the final artifact
+only after a kill between the two writes.) It is an error rather than a warning for the reason Decision 4 gives.
 
 Ownership is read from `ss_output_name`. A checkpoint without a header is
 refused only when there is no final artifact.
 
-An unfinished file at the final path is not checked. It is there because someone
-copied a checkpoint over the final artifact, and `allow_unfinished` accepted it,
-so going back behind the newer checkpoints is deliberate.
+An unfinished file at the final path is not refused for this. It is there because
+someone copied a mid-run checkpoint over the final artifact, and
+`allow_unfinished` accepted it, so going back behind the newer checkpoints is
+deliberate. When a later run left one of them, the run warns and names it,
+because repeating the command after a crash would otherwise overwrite it
+unannounced. A finished `checkpoint-N` copied there cannot be told from an
+interrupted extension, so it is refused behind newer checkpoints; `resume.from`
+on the copied file is the way through.
 
-A higher step number is not enough on its own. `--no-resume` does not delete the
+The step number alone does not decide, in either direction. A restart or a
+rewind begins below the final artifact, so a checkpoint of a run that started
+after the artifact was finished counts at any step. `--no-resume` does not delete the
 older run's checkpoints, so after a shorter restart they stay ahead of a finished
 artifact and would block every later run. A checkpoint whose run started
 (`ss_training_started_at`) before the final artifact was finished
 (`ss_training_finished_at`) therefore does not count. The headers are compared
 rather than the file times, which a copied directory does not keep; when either
 is missing the step numbers decide alone. A run with no steps left to train is
-let through, since it writes nothing.
+let through, since it writes nothing, with a warning when a later run was
+interrupted.
 
 The error names the last checkpoint of the run that started last, not the
 highest-numbered one, and says when the higher-numbered ones are leftovers. That

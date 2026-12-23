@@ -195,12 +195,18 @@ not restored.
 Before you extend a run:
 
 - **The final file is overwritten.** The 500-step version stays available as
-  `checkpoint-500.safetensors`. Checkpoint names hold only the step number, so
-  give each experiment its own `output.dir`.
+  `checkpoint-500.safetensors`. Adapters finished with version 1.1.0 or earlier
+  have no such file, so copy theirs (and `<name>.optim.safetensors`) first.
+  Checkpoint names hold only the step number, so give each experiment its own
+  `output.dir`; another `output.name` is not enough.
 - **After an interruption, name the checkpoint.** A plain rerun stops when the
   output dir holds a checkpoint newer than the final file, or checkpoints and no
   final file. It prints the `--resume` command for the newest one and does not
-  pick it up by itself. Checkpoints older than the final file are ignored.
+  pick it up by itself. Checkpoints older than the final file are ignored. Moving
+  a finished adapter out of the output dir has the same effect, because its
+  `checkpoint-N` stays: pass `--no-resume` or use a new `output.dir` to train
+  again. A killed run can leave a `*.tmp<number>-<number>` file, which is safe to
+  delete.
 - **Keep `lora.rank` and `lora.alpha`.** Changing either one is an error.
 - **Keep the base model, the dataset folder's name and `lora.targets`.** If one
   of them differs, a plain rerun stops, because the adapter at that path looks

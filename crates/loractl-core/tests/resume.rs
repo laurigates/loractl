@@ -302,8 +302,25 @@ fn the_final_step_snapshot_survives_extending_the_run() {
 
     // Extending replaces the final export and leaves the snapshot alone.
     run(&config(dir.clone(), dataset.clone(), BASE + 1));
-    assert_ne!(tensor_f32(&adapter, PROBE), trained);
+    let extended = tensor_f32(&adapter, PROBE);
+    assert_ne!(extended, trained);
     assert_eq!(tensor_f32(&snapshot, PROBE), trained);
+    // ...and the extended run keeps its own final step the same way.
+    let second = dir.join("checkpoint-3.safetensors");
+    assert_eq!(tensor_f32(&second, PROBE), extended);
+    assert_eq!(
+        read_metadata(&second).unwrap(),
+        read_metadata(&adapter).unwrap()
+    );
+
+    // What a kill between the snapshot and the final file leaves: the old final
+    // file behind a finished checkpoint. Resuming that one completes the run.
+    std::fs::copy(&snapshot, &adapter).unwrap();
+    let mut killed = config(dir.clone(), dataset.clone(), BASE + 1);
+    killed.resume.from = Some(second.clone());
+    let (steps, _, _) = run(&killed);
+    assert!(steps.is_empty());
+    assert_eq!(tensor_f32(&adapter, PROBE), extended);
 
     // The snapshot is a complete resume source: weights and optimizer state.
     let mut again = config(out.0.join("again"), dataset.clone(), BASE + 1);
@@ -641,14 +658,10 @@ fn auto_resume_refuses_an_adapter_from_another_run() {
     );
 
     // Naming the file skips the provenance check, but a narrower site set would
-    // still drop trained weights, so the import refuses it.
+    // still drop trained weights. Refused as early as the automatic path.
     narrower.resume.from = Some(adapter.clone());
     narrower.output.dir = out.0.join("narrower");
-    let err = DiffusionTrainer
-        .train(&narrower, &mut |_| {})
-        .expect_err("dropping trained sites must be refused");
-    let message = format!("{err:#}");
-    assert!(message.contains("holds 13 LoRA sites"), "{message}");
+    refuse(&narrower, "it trains 13 sites");
 
     // Control: one more image in the same folder, and the same model under
     // another file name. Both continue; nothing is left to train, so the file
@@ -666,10 +679,18 @@ fn auto_resume_refuses_an_adapter_from_another_run() {
     grown.model.denoiser = Some(renamed);
     let mut warnings = Vec::new();
     let mut steps = 0;
+    let mut started = false;
     DiffusionTrainer
         .train(&grown, &mut |event| match event {
-            TrainEvent::Warning { message } => warnings.push(message),
+            TrainEvent::Started { .. } => started = true,
+            TrainEvent::Warning { message } => {
+                assert!(started, "warnings follow `started`: {message}");
+                warnings.push(message);
+            }
             TrainEvent::Step { .. } => steps += 1,
+            TrainEvent::Phase { .. } => {
+                assert!(!warnings.is_empty(), "the file-name warning comes first");
+            }
             _ => {}
         })
         .expect("a grown dataset still resumes");
@@ -691,6 +712,8 @@ fn auto_resume_refuses_an_adapter_from_another_run() {
     let mut copy = own.clone();
     copy.resume.from = Some(adapter);
     copy.output.dir = out.0.join("copy");
+    // Fewer steps than the source has: its own count is what gets recorded.
+    copy.steps = 1;
     let (steps, _, copied) = run(&copy);
     assert!(steps.is_empty());
     assert_eq!(
@@ -799,6 +822,21 @@ fn each_step_on_the_same_batch_gets_its_own_draws() {
             }
         })
         .expect("the run completes");
+    // `lora_up` stays zero at this rate, so the loss depends only on the data
+    // and the draws, and the draws must follow the run's seed.
+    let mut reseeded = cfg.clone();
+    reseeded.seed = 43;
+    reseeded.steps = 1;
+    reseeded.output.dir = out.0.join("reseeded");
+    let mut other = Vec::new();
+    DiffusionTrainer
+        .train(&reseeded, &mut |event| {
+            if let TrainEvent::Step { loss, .. } = event {
+                other.push(loss);
+            }
+        })
+        .expect("the run completes");
+    assert_ne!(losses[0], other[0], "the seed reaches the draws");
     // Four images at batch 2: steps 1 and 3 train one batch, 2 and 4 the other.
     assert_ne!(losses[0], losses[2], "{losses:?}");
     assert_ne!(losses[1], losses[3], "{losses:?}");

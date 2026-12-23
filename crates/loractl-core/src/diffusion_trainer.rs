@@ -482,7 +482,7 @@ impl Trainer for DiffusionTrainer {
             }
             None => None,
         };
-        crate::resume::refuse_newer_checkpoint(config, plan.as_ref())?;
+        let newer_note = crate::resume::refuse_newer_checkpoint(config, plan.as_ref())?;
 
         // The same check runs again where each file is loaded, which is after
         // the dataset encode. A missing file is left to that load to report.
@@ -503,7 +503,7 @@ impl Trainer for DiffusionTrainer {
         sink(TrainEvent::Started {
             total_steps: config.steps.max(1),
         });
-        if let Some(message) = resume_note {
+        for message in [resume_note, newer_note].into_iter().flatten() {
             sink(TrainEvent::Warning { message });
         }
         std::fs::create_dir_all(&config.output.dir)
@@ -2075,24 +2075,25 @@ where
         )
         .with_context(|| format!("writing the final optimizer state for {}", path.display()))
     };
-    // A run that trained nothing has nothing to add to the file it resumed
-    // from, so that file keeps the header of the run that did train it. A
-    // `resume.from` into another path still writes its output.
-    let unchanged = start_step > total && plan.is_some_and(|p| p.source_is(&adapter_path));
-    if !unchanged {
-        check_optimizer_state(&optim, &set, steps_done, &config.compute)?;
-        save_final(&adapter_path)?;
-    }
     // A resumed run overwrites `adapter_path`, so the final step is also kept
-    // under its step number. A rerun that trained no steps has nothing new to
-    // keep.
+    // under its step number. It is written first: a kill between the two then
+    // leaves a finished file to resume from. A rerun that trained no steps has
+    // nothing new to keep.
     if start_step <= total {
+        check_optimizer_state(&optim, &set, steps_done, &config.compute)?;
         let path = config
             .output
             .dir
             .join(format!("checkpoint-{total}.safetensors"));
         save_final(&path)?;
         sink(TrainEvent::Checkpoint { step: total, path });
+    }
+    // A run that trained nothing has nothing to add to the file it resumed
+    // from, so that file keeps the header of the run that did train it. A
+    // `resume.from` into another path still writes its output.
+    let unchanged = start_step > total && plan.is_some_and(|p| p.source_is(&adapter_path));
+    if !unchanged {
+        save_final(&adapter_path)?;
     }
     sink(TrainEvent::Finished {
         adapter_path: adapter_path.clone(),
