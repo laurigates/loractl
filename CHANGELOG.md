@@ -1,5 +1,20 @@
 # Changelog
 
+## [1.1.0](https://github.com/laurigates/loractl/compare/v1.0.0...v1.1.0) (2026-12-22)
+
+
+### Features
+
+* **cli:** add captions check for dataset caption problems ([#291](https://github.com/laurigates/loractl/issues/291)) ([c87224c](https://github.com/laurigates/loractl/commit/c87224caecc3805381c6e9708aebe7ed3ff39e49))
+* **cli:** add captions draft, driven by a user-supplied captioner ([#293](https://github.com/laurigates/loractl/issues/293)) ([c155e9e](https://github.com/laurigates/loractl/commit/c155e9e84b960e4ab2190f0a37726ffa68f9546f))
+* **core:** key the dataset cache by content and add cache prune ([#290](https://github.com/laurigates/loractl/issues/290)) ([3614c88](https://github.com/laurigates/loractl/commit/3614c88131fde89c397b78283089d8cd6009d22a))
+
+
+### Bug Fixes
+
+* **ci:** build Apple Silicon releases on macos-15 ([#295](https://github.com/laurigates/loractl/issues/295)) ([a63c294](https://github.com/laurigates/loractl/commit/a63c2944cda84097bff51b9b3bb57966d606004b))
+* **cli:** refresh zsh completions on just install ([#294](https://github.com/laurigates/loractl/issues/294)) ([db0b059](https://github.com/laurigates/loractl/commit/db0b0599edf932f40f51152b8e6d21691e9ac995))
+
 ## [1.0.0](https://github.com/laurigates/loractl/compare/v0.24.0...v1.0.0) (2026-12-01)
 
 
