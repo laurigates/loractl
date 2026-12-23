@@ -2015,19 +2015,15 @@ where
     // zero steps executed) must not rewrite the header to claim FEWER steps
     // than the file it resumed from.
     let steps_done = total.max(start_step - 1);
-    // A run that trained nothing has nothing to add to the file it resumed
-    // from, so that file keeps the header of the run that did train it. A
-    // `resume.from` into another path still writes its output.
-    let unchanged = start_step > total && plan.is_some_and(|p| p.source_is(&adapter_path));
-    if !unchanged {
-        check_optimizer_state(&optim, &set, steps_done, &config.compute)?;
+    let final_metadata = metadata_for(steps_done, true);
+    let save_final = |path: &Path| -> Result<()> {
         export_adapters(
             &set,
             ExportFormat::Krea2Diffusers,
-            Some(&metadata_for(steps_done, true)),
-            &adapter_path,
+            Some(&final_metadata),
+            path,
         )
-        .context("writing the final adapter export")?;
+        .with_context(|| format!("writing the final adapter export to {}", path.display()))?;
         crate::resume::save_optimizer_state(
             &optim,
             &set,
@@ -2036,9 +2032,28 @@ where
                 loss_scale,
                 clean_streak,
             },
-            &crate::resume::optim_sidecar_path(&adapter_path),
+            &crate::resume::optim_sidecar_path(path),
         )
-        .context("writing the final optimizer state")?;
+        .with_context(|| format!("writing the final optimizer state for {}", path.display()))
+    };
+    // A run that trained nothing has nothing to add to the file it resumed
+    // from, so that file keeps the header of the run that did train it. A
+    // `resume.from` into another path still writes its output.
+    let unchanged = start_step > total && plan.is_some_and(|p| p.source_is(&adapter_path));
+    if !unchanged {
+        check_optimizer_state(&optim, &set, steps_done, &config.compute)?;
+        save_final(&adapter_path)?;
+    }
+    // A resumed run overwrites `adapter_path`, so the final step is also kept
+    // under its step number. A rerun that trained no steps has nothing new to
+    // keep.
+    if start_step <= total {
+        let path = config
+            .output
+            .dir
+            .join(format!("checkpoint-{total}.safetensors"));
+        save_final(&path)?;
+        sink(TrainEvent::Checkpoint { step: total, path });
     }
     sink(TrainEvent::Finished {
         adapter_path: adapter_path.clone(),

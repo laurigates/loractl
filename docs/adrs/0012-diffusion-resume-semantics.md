@@ -89,6 +89,13 @@ Two consequences, both taken deliberately:
   Documented in `docs/api/events.md`; a progress bar that assigns rather than
   increments (already the documented contract) is unaffected.
 
+Amended 2026-12-23: extending a run overwrites the final export it resumed
+from, so the final step is also written as `checkpoint-{step}.safetensors` with
+its optimizer sidecar, whatever `checkpoint_every` is. It carries the final
+export's metadata, finish timestamp included. A hash in the final export's name
+was rejected: `auto` looks for exactly `{name}.safetensors`, and ComfyUI
+workflows refer to a LoRA by file name.
+
 ## Decision 3 — the implicit trigger is kept, as `auto: true`
 
 Removing it was on the table: the whole complaint in #180 is that resume used
@@ -111,7 +118,7 @@ random factors and *look* fine. The fix for "implicit" is that it is now
   guessing wrong is the multi-hour run that follows. A warning scrolls past;
   this does not.
 - Explicit `resume.from` is **never** subject to it. Every
-  `checkpoint-N.safetensors` is unfinished by construction, and naming one is
+  mid-run `checkpoint-N.safetensors` is unfinished by construction, and naming one is
   the statement of intent that the check exists to ask for.
 - **Unrecorded is not unfinished.** `metadata.embed: false` (`--no-metadata`)
   writes no header at all, and neither does a third-party file. Folding that
@@ -269,6 +276,10 @@ an error rather than a warning for the reason Decision 4 gives.
 
 Ownership is read from `ss_output_name`. A checkpoint without a header is
 refused only when there is no final artifact.
+
+An unfinished file at the final path is not checked. It is there because someone
+copied a checkpoint over the final artifact, and `allow_unfinished` accepted it,
+so going back behind the newer checkpoints is deliberate.
 
 A higher step number is not enough on its own. `--no-resume` does not delete the
 older run's checkpoints, so after a shorter restart they stay ahead of a finished

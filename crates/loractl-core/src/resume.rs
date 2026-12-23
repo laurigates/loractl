@@ -220,8 +220,8 @@ impl ResumePlan {
 ///
 /// - **`from` set** — the file must exist (a typo must not silently retrain
 ///   from scratch), and its provenance is reported but never refused. Naming a
-///   `checkpoint-N.safetensors` *is* the statement of intent, and every one of
-///   those is unfinished by construction.
+///   `checkpoint-N.safetensors` *is* the statement of intent, and every mid-run
+///   one is unfinished by construction.
 /// - **`auto`** — an unfinished artifact at the final-export path is anomalous
 ///   (that path is only ever written with a finish timestamp), so it is a hard
 ///   error naming `allow_unfinished`. See the field docs for why an error and
@@ -315,7 +315,9 @@ pub fn plan_resume(resume: &ResumeConfig, output: &OutputConfig) -> Result<Optio
 /// is a leftover of an older run (`--no-resume` does not delete them) and does
 /// not count. The times come from the headers, because copying a directory
 /// changes the file times. Without both of them the step numbers alone decide,
-/// and a final artifact that recorded no step count is let through.
+/// and a final artifact that recorded no step count is let through. So is an
+/// unfinished one: it is a checkpoint someone copied there, and `plan_resume`
+/// accepts it only with `allow_unfinished`, so going back to it is deliberate.
 ///
 /// `plan` is what [`plan_resume`] resolved. The error names the last checkpoint
 /// of the run that started last, which is not always the highest-numbered one.
@@ -328,7 +330,7 @@ pub(crate) fn refuse_newer_checkpoint(
     if config.resume.from.is_some() || !config.resume.auto {
         return Ok(());
     }
-    if plan.is_some_and(|p| p.provenance == ResumeProvenance::Unrecorded) {
+    if plan.is_some_and(|p| !matches!(p.provenance, ResumeProvenance::Finished { .. })) {
         return Ok(());
     }
     let done = plan.map_or(0, |p| p.provenance.steps_done());
@@ -370,7 +372,7 @@ pub(crate) fn refuse_newer_checkpoint(
         }
     };
     let found = format!(
-        "{checkpoint} is not part of the final artifact ({state}). An interrupted \
+        "{checkpoint} is not part of the final artifact ({state}). An earlier \
          run left it there, and this run would overwrite checkpoints in that \
          directory from step {}.",
         done + 1

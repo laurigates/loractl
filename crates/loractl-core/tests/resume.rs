@@ -108,7 +108,8 @@ fn config(dir: PathBuf, dataset: PathBuf, steps: u64) -> TrainConfig {
             dir,
             name: "krea2-lora".into(),
             // Larger than any `steps` here unless a test lowers it, so mid-run
-            // checkpoints only appear where a test wants them.
+            // checkpoints only appear where a test wants them. The final step's
+            // snapshot is written regardless.
             checkpoint_every: 10_000,
             sample_every: 0,
         },
@@ -259,6 +260,64 @@ fn restored_optimizer_moments_change_the_next_update() {
         Some("1"),
         "an unrestored optimizer starts its bias correction over"
     );
+}
+
+/// Extending a run overwrites the final export it resumed from, so the final
+/// step is also saved as `checkpoint-{step}`, whatever `checkpoint_every` is.
+#[test]
+fn the_final_step_snapshot_survives_extending_the_run() {
+    const BASE: u64 = 2;
+    let _lock = TRAIN_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let out = TempDir::new("resume-snapshot");
+    let dataset = staged_dataset(&out);
+    let dir = out.0.join("out");
+    let snapshot = dir.join("checkpoint-2.safetensors");
+
+    let mut events = Vec::new();
+    let adapter = DiffusionTrainer
+        .train(
+            &config(dir.clone(), dataset.clone(), BASE),
+            &mut |event| match event {
+                TrainEvent::Checkpoint { step, path } => events.push((step, path)),
+                TrainEvent::Finished { adapter_path } => events.push((0, adapter_path)),
+                _ => {}
+            },
+        )
+        .expect("the run completes");
+    assert_eq!(
+        events,
+        vec![(BASE, snapshot.clone()), (0, adapter.clone())],
+        "the snapshot is announced once, before `finished`"
+    );
+
+    let trained = tensor_f32(&adapter, PROBE);
+    assert_eq!(tensor_f32(&snapshot, PROBE), trained);
+    assert_eq!(
+        read_metadata(&snapshot).unwrap(),
+        read_metadata(&adapter).unwrap(),
+        "the snapshot carries the final export's own record, finish time included"
+    );
+
+    // Extending replaces the final export and leaves the snapshot alone.
+    run(&config(dir.clone(), dataset.clone(), BASE + 1));
+    assert_ne!(tensor_f32(&adapter, PROBE), trained);
+    assert_eq!(tensor_f32(&snapshot, PROBE), trained);
+
+    // The snapshot is a complete resume source: weights and optimizer state.
+    let mut again = config(out.0.join("again"), dataset.clone(), BASE + 1);
+    again.resume.from = Some(snapshot.clone());
+    let (steps, note, _) = run(&again);
+    assert_eq!(steps, vec![BASE + 1]);
+    let note = note.expect("announced");
+    assert!(note.contains("AdamW moments for"), "{note}");
+
+    // A rerun that trains no steps writes no snapshot.
+    let before = std::fs::read(&snapshot).unwrap();
+    let (steps, _, _) = run(&config(dir.clone(), dataset.clone(), BASE));
+    assert!(steps.is_empty());
+    assert_eq!(std::fs::read(&snapshot).unwrap(), before);
 }
 
 /// An UNFINISHED artifact at the automatic path is refused by name, and the
@@ -655,8 +714,10 @@ fn rerunning_an_interrupted_run_is_refused_before_it_overwrites_its_checkpoints(
     cfg.output.checkpoint_every = 1;
     run(&cfg);
     // What a kill during step 3 leaves behind.
-    std::fs::remove_file(dir.join("krea2-lora.safetensors")).unwrap();
-    std::fs::remove_file(dir.join("krea2-lora.optim.safetensors")).unwrap();
+    for name in ["krea2-lora", "checkpoint-3"] {
+        std::fs::remove_file(dir.join(format!("{name}.safetensors"))).unwrap();
+        std::fs::remove_file(dir.join(format!("{name}.optim.safetensors"))).unwrap();
+    }
     let checkpoint = dir.join("checkpoint-2.safetensors");
     let before = std::fs::read(&checkpoint).unwrap();
 
