@@ -29,7 +29,7 @@
 //! Like the rest of `loractl-core`, this module renders nothing: it returns a
 //! `String` and the caller decides whether anyone sees it.
 
-use crate::config::{BackendKind, ModelVariant, Quant, TrainConfig};
+use crate::config::{ModelVariant, Quant, TrainConfig};
 use crate::mmdit::MmditConfig;
 
 /// The only resolution the block-checkpointed int4 route has ever been
@@ -47,42 +47,6 @@ pub const MEASURED_RESOLUTION: u32 = 512;
 /// pinned.
 pub const MEASURED_PEAK_GB: f64 = 19.4;
 
-/// Headroom left on the 24 GB card at that peak (ADR-0005 Addendum 3).
-/// Same caveat: an anchor, not a budget.
-pub const MEASURED_HEADROOM_GB: f64 = 4.0;
-
-/// VRAM one cached example's conditioning holds for the **whole run**:
-/// `[1, 512, 12, 2560]` f32 = 60 MiB. Fixed-length by construction —
-/// `Qwen3VlConditioner::tokenize` right-pads every caption to `max_length`
-/// regardless of what it says — so this is a rate, not an average
-/// (#175, ADR-0010 claim ledger #5, DERIVED).
-pub const CONDITIONING_MIB_PER_EXAMPLE: u64 = 60;
-
-/// Trip point for the residency half of the advisory: half of
-/// [`MEASURED_HEADROOM_GB`] read as GiB, i.e. ~35 examples.
-///
-/// A judgement call, and the weakest number in this module — so it is pinned
-/// in **both** directions by `residency_advisory_fires_at_49_examples_and_not_at_5`
-/// rather than left free to drift. Half rather than all of the headroom
-/// because ADR-0010 puts *exhaustion* at ~65 examples, and an advisory that
-/// only fires once the card is already full has no one left to advise. The
-/// GB-vs-GiB choice is deliberately unimportant here: this gates a sentence,
-/// it does not predict a fit.
-const RESIDENCY_ADVISORY_MIB: u64 = 2048;
-
-/// VRAM the eager dataset read holds resident for `entries` examples.
-///
-/// This depends on a specific, current behaviour: `dataset::prepare_dataset`
-/// returns a `PreparedDataset` of **live device tensors**, so the whole
-/// cache is resident at once rather than streamed per batch (#175, ADR-0010
-/// ledger #5). If that read ever becomes per-batch, this function — and the
-/// residency half of [`preflight_advisory`] — describe behaviour that no
-/// longer exists and should be deleted together. Kept as one named function
-/// so that deletion is one site.
-fn dataset_residency_mib(entries: usize) -> u64 {
-    entries as u64 * CONDITIONING_MIB_PER_EXAMPLE
-}
-
 /// Bytes `checkpointed_step`'s capture phase retains at the peak: exactly
 /// `layers × [batch, seq, features]` block-input residual streams, f32, all
 /// co-resident because the reverse sweep drains them last-to-first
@@ -99,15 +63,13 @@ fn retained_block_input_bytes(cfg: &MmditConfig, sequence_len: usize, batch: usi
 /// The pre-flight advisory for `config`, or `None` when it is inside the
 /// measured envelope.
 ///
-/// `dataset_entries` is the scanned example count when the caller has one
-/// (the encode phase does, [`Trainer::train`](crate::Trainer::train) does
-/// not); `None` simply skips the residency half.
+/// The size of the dataset does not matter: the step loop loads one batch at a
+/// time, so the footprint is O(batch) (#175).
 ///
-/// Returns **one** message or none — never a list. Two independent findings
-/// concatenate into a single warning, because the failure mode this whole
-/// mechanism has to avoid is becoming a lint that fires on every non-default
-/// config and gets tuned out.
-pub fn preflight_advisory(config: &TrainConfig, dataset_entries: Option<usize>) -> Option<String> {
+/// Returns **one** message or none — never a list, because the failure mode
+/// this whole mechanism has to avoid is becoming a lint that fires on every
+/// non-default config and gets tuned out.
+pub fn preflight_advisory(config: &TrainConfig) -> Option<String> {
     // The envelope is a statement about the real 12.8B model on a 24 GB card.
     // `TinyKrea2` is the offline fixture — a 2-block toy whose whole point is
     // that it fits anywhere — so quoting 28 layers and 6144 features at it
@@ -119,8 +81,6 @@ pub fn preflight_advisory(config: &TrainConfig, dataset_entries: Option<usize>) 
     ) {
         return None;
     }
-
-    let mut parts: Vec<String> = Vec::new();
 
     // The quant conjunct is not redundant. `quant: none` is not "inside the
     // envelope at any resolution" — it is outside it at *every* resolution,
@@ -147,7 +107,7 @@ pub fn preflight_advisory(config: &TrainConfig, dataset_entries: Option<usize>) 
         let here_gb = retained_block_input_bytes(&mmdit, here.sequence_len, batch) as f64 / 1e9;
         let measured_gb =
             retained_block_input_bytes(&mmdit, measured.sequence_len, batch) as f64 / 1e9;
-        parts.push(format!(
+        Some(format!(
             "dataset.resolution {} with compute.quant {} is outside the fit this repo has \
              measured. The one measured point is {MEASURED_RESOLUTION}px \
              ({MEASURED_PEAK_GB} GB peak, zero panics, 196/196 sites — ADR-0005 Addendum 3, \
@@ -168,38 +128,16 @@ pub fn preflight_advisory(config: &TrainConfig, dataset_entries: Option<usize>) 
             here.image_tokens,
             caption_tokens,
             crate::mmdit::SEQUENCE_PAD,
-        ));
-    }
-
-    // Gated on a device backend: on ndarray the "VRAM" this describes is host
-    // RAM against no 24 GB bound at all, so every offline run and every CPU
-    // smoke would carry an advisory about a card it is not using.
-    if let Some(entries) = dataset_entries {
-        let mib = dataset_residency_mib(entries);
-        if mib > RESIDENCY_ADVISORY_MIB && config.compute.backend != BackendKind::Ndarray {
-            parts.push(format!(
-                "The dataset read is eager: all {entries} examples' conditioning stays \
-                 device-resident for the whole run at {CONDITIONING_MIB_PER_EXAMPLE} MiB each \
-                 ([1, 512, 12, 2560] f32, fixed-length however short the caption), \
-                 {:.2} GiB in total — against the ~{MEASURED_HEADROOM_GB} GB of headroom the \
-                 {MEASURED_RESOLUTION}px measurement left, and ~65 examples exhausts that on \
-                 residency alone (#175, ADR-0010 ledger #5, derived).",
-                mib as f64 / 1024.0,
-            ));
-        }
-    }
-
-    if parts.is_empty() {
-        None
+        ))
     } else {
-        Some(parts.join(" "))
+        None
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{ComputeConfig, DatasetConfig, ModelConfig};
+    use crate::config::{BackendKind, ComputeConfig, DatasetConfig, ModelConfig};
     use crate::mmdit::token_geometry;
     use figment::Figment;
     use figment::providers::{Format, Yaml};
@@ -287,7 +225,7 @@ mod tests {
         // The acceptance criterion of #179, asserted as a string contract:
         // the derived sequence at this resolution, the measured point it is
         // being compared against, and the command that settles it.
-        let message = preflight_advisory(&krea2_config(1024, Quant::Int4), None)
+        let message = preflight_advisory(&krea2_config(1024, Quant::Int4))
             .expect("1024px int4 is outside the measured envelope");
         assert!(message.contains("4608"), "{message}");
         assert!(message.contains("1536"), "{message}");
@@ -305,8 +243,7 @@ mod tests {
     fn no_advisory_at_the_measured_resolution() {
         // The false-positive gate at the boundary. `>` not `>=`: 512px IS the
         // measured point, so it is the one config that must never warn.
-        assert!(preflight_advisory(&krea2_config(512, Quant::Int4), None).is_none());
-        assert!(preflight_advisory(&krea2_config(512, Quant::Int4), Some(5)).is_none());
+        assert!(preflight_advisory(&krea2_config(512, Quant::Int4)).is_none());
     }
 
     #[test]
@@ -314,7 +251,7 @@ mod tests {
         // `quant: none` is outside the envelope at every resolution and has
         // its own loud measured record (ADR-0005 Addendum 2); naming the
         // resolution there would name the second-largest problem.
-        assert!(preflight_advisory(&krea2_config(1024, Quant::None), None).is_none());
+        assert!(preflight_advisory(&krea2_config(1024, Quant::None)).is_none());
     }
 
     #[test]
@@ -323,42 +260,7 @@ mod tests {
         // and 6144 features are a lie about a 2-block, 64-feature fixture.
         let mut config = krea2_config(1024, Quant::Int4);
         config.model.variant = ModelVariant::TinyKrea2;
-        assert!(preflight_advisory(&config, Some(49)).is_none());
-    }
-
-    #[test]
-    fn residency_advisory_fires_at_49_examples_and_not_at_5() {
-        // Both directions, so the threshold cannot be quietly widened into
-        // noise (5 examples is krea2-dog's actual DreamBooth set) nor raised
-        // until it never fires. 49 × 60 MiB = 2.87 GiB.
-        let config = krea2_config(512, Quant::Int4);
-        let message = preflight_advisory(&config, Some(49)).expect("49 × 60 MiB is 2.87 GiB");
-        assert!(message.contains("60 MiB"), "{message}");
-        assert!(message.contains("#175"), "{message}");
-        assert!(message.contains("2.87 GiB"), "{message}");
-        assert!(preflight_advisory(&config, Some(5)).is_none());
-
-        // On ndarray there is no card to fill, so the same 49 examples say
-        // nothing. This is what keeps every CPU run and every offline
-        // Krea2-variant test quiet.
-        let cpu = TrainConfig {
-            compute: ComputeConfig {
-                backend: BackendKind::Ndarray,
-                ..config.compute
-            },
-            ..config
-        };
-        assert!(preflight_advisory(&cpu, Some(49)).is_none());
-    }
-
-    #[test]
-    fn both_conditions_produce_one_warning() {
-        // The motivating run. `Option<String>`, not `Vec`: the type is what
-        // stops this becoming a lint that emits a list.
-        let message = preflight_advisory(&krea2_config(1024, Quant::Int4), Some(49))
-            .expect("both halves apply");
-        assert!(message.contains("4608"), "{message}");
-        assert!(message.contains("2.87 GiB"), "{message}");
+        assert!(preflight_advisory(&config).is_none());
     }
 
     #[test]
@@ -366,15 +268,6 @@ mod tests {
         // Reads the real files rather than a copy, so raising a shipped
         // example's resolution fails HERE instead of shipping an example that
         // warns about itself.
-        //
-        // Checked with no dataset knowledge (`None`, the config-only claim
-        // #179 asks for) and with `Some(5)`, krea2-dog's actual DreamBooth
-        // set. Deliberately NOT with #179's 49-image set: residency is a
-        // property of the user's dataset, not of these files, and a 49-image
-        // run on `krea2-lora.yaml`'s wgpu backend genuinely does hold
-        // 2.87 GiB — firing there is the motivating case, not a false
-        // positive. `residency_advisory_fires_at_49_examples_and_not_at_5`
-        // pins that half.
         let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../config/examples");
         let mut checked = 0;
         for entry in std::fs::read_dir(dir).expect("config/examples exists") {
@@ -386,14 +279,12 @@ mod tests {
                 .merge(Yaml::file(&path))
                 .extract()
                 .unwrap_or_else(|e| panic!("{} parses into TrainConfig: {e}", path.display()));
-            for entries in [None, Some(5)] {
-                assert_eq!(
-                    preflight_advisory(&config, entries),
-                    None,
-                    "{} advises at {entries:?} examples",
-                    path.display()
-                );
-            }
+            assert_eq!(
+                preflight_advisory(&config),
+                None,
+                "{} advises",
+                path.display()
+            );
             checked += 1;
         }
         // The loop passes vacuously over an empty or renamed directory.

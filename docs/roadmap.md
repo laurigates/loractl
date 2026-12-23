@@ -107,7 +107,12 @@ VAE, and text encoder were all greenfield in burn.
   ([#163](https://github.com/laurigates/loractl/issues/163)).
   Proven by staged parity vs transformers on a checked-in tiny fixture
   (including a right-padded row) plus an opt-in real-weights + tokenizer-parity
-  proof.
+  proof. The encode phase runs the trunk on each caption's live tokens only
+  (`encode_caption_packed`), at their positions in the padded row, and writes
+  zeros for the padding. The MMDiT masks padded positions out, so entries cached
+  before and after this are interchangeable (`tests/qwen3vl_packed.rs`). The
+  per-caption encode time on the real 4B encoder has not been measured in either
+  form.
 - **M11 — Krea 2 MMDiT denoiser** ([#22](https://github.com/laurigates/loractl/issues/22)).
   `Mmdit` (`src/mmdit.rs`) ports `krea-ai/krea-2`'s ~12B **single-stream**
   `SingleStreamDiT` (text + image tokens concatenated through 28 identical
@@ -149,10 +154,11 @@ VAE, and text encoder were all greenfield in burn.
   phase of 68.6 s/image, so a phase-level delta cannot resolve it
   ([#217](https://github.com/laurigates/loractl/issues/217)). `just
   decode-probe` (`examples/decode_probe.rs`) prices the decode **in
-  isolation** instead — CPU-only, the real `decode_image_for_bucket` serial
-  versus a bounded rayon window mirroring `prepare_dataset`, an
-  identical-output gate, and the absolute per-image delta in the
-  `loractl-bench` `RESULT` schema. Its offline arm (generated synthetic images)
+  isolation** instead — CPU-only, with an identical-output gate. Three arms: the
+  loader from before the rewrite, the current `decode_image_for_bucket` serial,
+  and the same in `prepare_dataset`'s bounded rayon window. The absolute
+  per-image deltas, in the `loractl-bench` `RESULT` schema, separate the rewrite
+  from the pool. Its offline arm (generated synthetic images)
   keeps the harness runnable anywhere; the figure over the pinned Tuxemon set
   (`just dataset-fetch`) is still to be recorded here.
 - **M13 — Single-GPU 12B fit** ([#24](https://github.com/laurigates/loractl/issues/24)).
@@ -305,10 +311,13 @@ shipped (`config/examples/krea2-comfyui.yaml`).
 
 That ADR's Decision 5 records a separate, closer-to-home gap it turned up: the
 ComfyUI **int8** repack (`krea2_turbo_int8_convrot.safetensors` — `I8` weights +
-`weight_scale` + `comfy_quant`) carries no `F8_E4M3`, so `is_fp8_checkpoint` is
-false and it routes to the plain loader, which never applies the scales — raw
-`I8` values cast to f32, `weight_scale` keys unused, **no error**. Supported
-denoiser inputs remain bf16/f32 or a scaled-**fp8** repack.
+`weight_scale` + `comfy_quant`) is not readable. Such a file, as a denoiser, text
+encoder, VAE or training adapter, is refused with an error naming the tensor and
+its dtype; for the denoiser and the training adapter that happens before the
+encode phase. Before the refusal existed, the full-precision load panicked, and
+`compute.quant` or a training adapter could train on the raw integers without an
+error (ADR-0011's addendum). Supported denoiser inputs are bf16/f16/f32 or a
+scaled-**fp8** repack.
 
 ## First measured throughput on the 4090 (#110, 2026-08-05)
 
@@ -482,12 +491,10 @@ what changes and by how much, then handing over to `just step-probe`.
   anchor with its two still-open ambiguities (GB-vs-GiB, total-vs-above-
   baseline) attached. Restating an inference as a measurement is the thing
   ADR-0005's provenance sweep exists to prevent.
-- **The second half is dataset residency**, the fit finding ADR-0010 recorded
-  and the memory work had not accounted for: `prepare_dataset` keeps every
-  example's conditioning device-resident for the whole run at a fixed 60 MiB
-  (`[1, 512, 12, 2560]` f32 — derived from `select_layers`' 12 entries ×
-  2560 × 512 × 4 B, exactly ADR-0010 ledger #5), so 49 images pin 2.87 GiB
-  against ~4 GB of headroom.
+- **Dataset size is not part of it.** The advisory first shipped with a second
+  half about dataset residency (60 MiB of conditioning per example, held on the
+  device for the whole run). #175 made the step loop load one batch at a time,
+  so that half was false from then on and was removed on 2026-12-22.
 - **The token derivation is now shared, not copied.** `mmdit::token_geometry`
   plus `mmdit::SEQUENCE_PAD` are the single home of `resolution / compression /
   patch` and the pad-to-256; `bench::StepWork::for_config` was switched onto
@@ -500,12 +507,10 @@ what changes and by how much, then handing over to `just step-probe`.
   ahead of the first `encode` phase event, and so ahead of the ~16 GB text
   encoder, the VAE, every image decode, the MMDiT load and step 1
   (`diffusion_trainer.rs::encode_phase`, pinned by
-  `the_fit_advisory_reaches_the_sink_before_the_encode_phase`). It costs one
-  extra dataset scan — image headers and caption files, no decode — against a
-  phase that costs minutes per cache miss.
+  `the_fit_advisory_reaches_the_sink_before_the_encode_phase`).
 - **Not noise.** One message, never a list. It is gated on the real Krea 2
-  variants (the tiny fixture never fires), on `quant != none`, on `> 512` and
-  not `>=`, and the residency half additionally on a non-`ndarray` backend. A
+  variants (the tiny fixture never fires), on `quant != none`, and on `> 512`
+  and not `>=`. A
   test enumerates `config/examples/*.yaml` from the directory — rather than a
   hand-picked quiet subset — and asserts every shipped 512px example stays
   silent. There is deliberately **no knob to silence it**: a switch on an
@@ -514,10 +519,7 @@ what changes and by how much, then handing over to `just step-probe`.
 Consciously not done: the eight lines of emit glue are exercised by one
 integration test on the real `encode_phase`, but the pure function under it
 carries the rest of the coverage, and 12 kill-tests were run and reverted
-against it. `RESIDENCY_ADVISORY_MIB = 2048` is a **judgement call, not a
-measurement** — half the ~4 GB headroom read as GiB, tripping at ~35 examples
-against ADR-0010's ~65-example exhaustion — and it is pinned in both directions
-so it cannot drift unnoticed.
+against it.
 
 ## Explicit, lossless resume (#180, 2026-08-07)
 
@@ -658,9 +660,8 @@ model; this perturbs the task).
   original `load_batch` path (which draws nothing) — bit-identical default
   trajectories.
 - **The seam is `ConditioningPolicy`** (`PreparedDataset::load_batch_with`,
-  per-row `ConditioningChoice`, `#[non_exhaustive]`). Per-tag dropout (#220) is
-  a separate knob that needs new conditioning per step rather than a choice
-  between cached tensors; it is out of scope here and plugs in at this seam.
+  per-row `ConditioningChoice`, `#[non_exhaustive]`). Per-tag dropout (#220,
+  below) plugs in here.
 - **Env/file only**, no CLI flag (`LORACTL_DATASET__CAPTION_DROPOUT_RATE`). The
   synthetic/MNIST trainers reject a non-zero rate rather than ignore it.
 - **Metadata:** `ss_caption_dropout_rate` is written next to
@@ -670,6 +671,39 @@ model; this perturbs the task).
   batch substitution, resume reproduction, and the diffusion loss trajectory
   changing with a non-zero rate — kill-tested by routing the loop back through
   `load_batch`).
+
+## Per-tag caption dropout (#220)
+
+`dataset.caption_tag_dropout_rate` drops each comma-separated tag independently,
+so tags that are on every caption stop being collinear. Every tag subset is its
+own conditioning tensor (60 MiB on Krea 2), which left three designs:
+
+- **A resident text encoder** (kohya's choice) samples exactly. It is a ~16 GB
+  f32 module, and the training phase takes no encoder by design, so it cannot
+  re-encode at training precision.
+- **Masking a tag's span in the cached embedding** is wrong here: the encoder is
+  causal, so every later token has already attended to the dropped tag.
+- **A bounded cache of variants**, chosen: `caption_tag_dropout_variants`
+  (default 4) subsets per caption, encoded once.
+
+How it works (`crates/loractl-core/src/tag_dropout.rs`):
+
+- **The subsets are a pure function of `(file stem, variant, tag index)`.** The
+  run seed is left out so that a sweep over seeds shares the cache; the price is
+  that every seed sees the same subsets.
+- **Training cycles through the variants, one per epoch**, from the global step,
+  so a resumed run continues the pattern and nothing is stored. A run shorter
+  than the variant count encodes only the ones it reaches.
+- **`caption_keep_tags` defaults to 1**, unlike kohya, because `captions draft`
+  writes the trigger first and dropping it weakens it.
+- **Files** are `{stem}.{caption hash}.{fingerprint}.{variant hash}.tagdrop.safetensors`.
+  They are superseded with their caption, so `cache prune` handles them.
+- **Metadata:** `ss_caption_tag_dropout_rate` and `ss_keep_tokens` are kohya's
+  keys; `ss_loractl_caption_tag_dropout_variants` records the approximation.
+- **Not measured:** whether it makes an adapter more robust to partial prompts,
+  and the encode time per variant on the real encoder.
+- Proof: `tests/tag_dropout.rs`, and
+  `tests/dataset_pipeline.rs::stale_cache_files_keeps_the_variants_of_a_current_caption`.
 
 ## Opt-in loss/LR curve PNG (#215)
 
@@ -698,6 +732,19 @@ warmup/decay curve; under the default constant schedule it is a flat line.
   render/write error; the fallible `write_to` is what the offline tests drive.
   Empty, single-point, all-NaN and out-of-order series produce a valid image
   rather than panicking; non-finite steps are omitted and counted in a warning.
+- **Covers a resumed training**
+  ([#250](https://github.com/laurigates/loractl/issues/250)).
+  `crates/loractl-cli/src/step_log.rs`, behind the same feature, appends the
+  `step`, `checkpoint` and `sample` events to `<output.name>.steps.jsonl`. The
+  first step's number decides what an earlier log contributes: the rows before
+  it, from the resume source's directory. A checkpoint's log is looked up by
+  the resuming run's `output.name`, so a rename loses the earlier steps, and the
+  run's warning names the path it tried. Nothing is written before that step,
+  so a run that dies in setup keeps the old log. A run with no step left to
+  train plots the logged ones; it used to overwrite the curve with empty axes.
+- **Marks checkpoints and samples.** An orange line per `Checkpoint` and a
+  half-height green one per `Sample`, on both panels, restored across a resume
+  like the steps.
 - **Gated.** `just lint-plot` (CI `feature-lints`) and `just test-plot` (CI
   `test` job) cover the feature.
 - **`rerun` is a separate, later evaluation** (live scalars plus validation

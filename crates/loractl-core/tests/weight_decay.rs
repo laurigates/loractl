@@ -62,6 +62,7 @@ fn run_losses(weight_decay: f64, out: &TempDir) -> Vec<f32> {
             bucketing: BucketMode::Aspects,
             min_bucket_resolution: None,
             caption_dropout_rate: 0.0,
+            ..Default::default()
         },
         optim: OptimConfig {
             lr: 0.01,

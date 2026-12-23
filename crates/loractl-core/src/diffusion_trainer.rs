@@ -70,19 +70,24 @@
 //! renders; the front-ends changed only at their constructor seam (a
 //! two-armed factory on `model.base`).
 
-use crate::adapters::{LoraAdapters, build_adapters};
+use crate::adapters::{LoraAdapters, build_adapters, validate_targets};
 use crate::config::{
     BackendKind, ComputeConfig, ModelConfig, ModelVariant, Precision, Quant, TaskKind, TrainConfig,
 };
-use crate::dataset::{CaptionDropout, plan_dataset, plan_for_step, prepare_dataset};
+use crate::dataset::{
+    TagDropoutCost, plan_dataset, plan_for_step, prepare_dataset, reachable_tag_variants,
+    tag_dropout_cost,
+};
 use crate::device_watch::{DeviceWatch, explain};
 use crate::event::{PhaseCounters, PhaseName, TrainEvent};
 use crate::export::{ExportFormat, export_adapters, import_adapters};
 use crate::flow::{interpolate, resolve_shift, velocity_target};
+use crate::fp8::WeightFile;
 use crate::mmdit::{BaseLinear, Mmdit, MmditConfig, krea2_positions, patchify};
 use crate::quant::{QuantBackend, quant_value, quantize_linear_weight_chunked};
 use crate::qwen_vae::{QwenVae, QwenVaeConfig};
 use crate::qwen3vl::{Qwen3VlConditioner, Qwen3VlConfig, Qwen3VlEncoder};
+use crate::tag_dropout::CaptionPolicy;
 use crate::train::Trainer;
 use anyhow::{Context, Result, anyhow, bail};
 use burn::backend::{Autodiff, NdArray};
@@ -93,7 +98,7 @@ use burn::tensor::quantization::QuantValue;
 use burn::tensor::{DType, Element, ElementConversion, Tensor};
 use burn_store::{
     KeyRemapper, ModuleAdapter, ModuleSnapshot, PyTorchToBurnAdapter, SafetensorsStore,
-    TensorSnapshot,
+    TensorSnapshot, TensorSnapshotError,
 };
 use regex::Regex;
 use std::cell::RefCell;
@@ -311,6 +316,11 @@ const SCALE_GROWTH_INTERVAL: u32 = 50;
 /// is not a reason to keep a cache that may be misaligned. The cost is one
 /// re-encode; a half-warm cache mixing two alignments inside one run has no
 /// cost the operator can see at all.
+///
+/// Encoding only live tokens
+/// ([`Qwen3VlConditioner::encode_caption_packed`]) did not bump it: entries
+/// written before and after differ at padded positions, which the MMDiT masks
+/// out, and at live positions by float rounding (`tests/qwen3vl_packed.rs`).
 pub fn encoder_fingerprint(variant: ModelVariant, max_length: usize) -> String {
     let arch = match variant {
         ModelVariant::Krea2 | ModelVariant::Krea2Turbo => "krea2",
@@ -323,46 +333,8 @@ pub fn encoder_fingerprint(variant: ModelVariant, max_length: usize) -> String {
 pub struct DiffusionTrainer;
 
 impl Trainer for DiffusionTrainer {
-    fn train(&mut self, config: &TrainConfig, sink: &mut dyn FnMut(TrainEvent)) -> Result<PathBuf> {
-        let watch = DeviceWatch::start();
-        let mut last_checkpoint = None;
-        // A device panic inside a blocking read also panics this thread, so the
-        // unwind is caught here to report it like any other device failure.
-        let outcome = catch_unwind(AssertUnwindSafe(|| {
-            self.run(config, &watch, &mut |event| {
-                if let TrainEvent::Checkpoint { path, .. } = &event {
-                    last_checkpoint = Some(path.clone());
-                }
-                sink(event);
-            })
-        }));
-        let failure = watch.failure();
-        match (outcome, failure) {
-            (Ok(Ok(adapter)), _) => Ok(adapter),
-            (Ok(Err(err)), Some(failure)) => {
-                Err(err.context(explain(&failure, config, last_checkpoint.as_deref())))
-            }
-            (Err(_), Some(failure)) => Err(anyhow!("{failure}").context(explain(
-                &failure,
-                config,
-                last_checkpoint.as_deref(),
-            ))),
-            (Ok(Err(err)), None) => Err(err),
-            (Err(panic), None) => resume_unwind(panic),
-        }
-    }
-}
-
-impl DiffusionTrainer {
-    fn run(
-        &mut self,
-        config: &TrainConfig,
-        watch: &DeviceWatch,
-        sink: &mut dyn FnMut(TrainEvent),
-    ) -> Result<PathBuf> {
-        // Validate before any backend work, identically on every backend.
-        config.optim.validate(config.steps)?;
-        config.dataset.validate()?;
+    fn validate(&self, config: &TrainConfig) -> Result<()> {
+        config.validate()?;
         if config.task != TaskKind::FlowMatching {
             bail!(
                 "the diffusion trainer trains the rectified-flow objective only; \
@@ -383,6 +355,10 @@ impl DiffusionTrainer {
                  every MMDiT trunk projection"
             );
         }
+        validate_targets(
+            &MmditConfig::for_variant(config.model.variant).injectable_sites(),
+            &config.lora,
+        )?;
         // #134: block checkpointing replays block interiors in backward, and
         // its capture forward runs on a non-autodiff backend where Dropout is
         // identity — a replay would draw dropout masks the stored forward
@@ -394,35 +370,6 @@ impl DiffusionTrainer {
                  lora.dropout: 0.0 or disable compute.grad_checkpointing"
             );
         }
-
-        // Resolve the resume plan HERE purely to fail fast (#180). The real
-        // one is built in `run_training`, after the adapters exist; this call
-        // is discarded. Without it a typo'd `resume.from`, or an unfinished
-        // artifact at the auto path, would not surface until after the dataset
-        // encode and a multi-gigabyte MMDiT load — minutes on the real model,
-        // for an error that is a config read and one small file.
-        let plan = crate::resume::plan_resume(&config.resume, &config.output)?;
-        let resume_note = match &plan {
-            Some(plan) => {
-                let denoiser = denoiser_path(&config.model, Path::new(&config.model.base));
-                let file = denoiser.file_name().map(|n| n.to_string_lossy());
-                crate::resume::check_same_run(plan, config, file.as_deref())?
-            }
-            None => None,
-        };
-        crate::resume::refuse_newer_checkpoint(config, plan.as_ref())?;
-
-        // Started frames the whole run, encode phase included, so SSE/bar
-        // consumers see the run begin before the (potentially long) one-time
-        // dataset encode rather than after it.
-        sink(TrainEvent::Started {
-            total_steps: config.steps.max(1),
-        });
-        if let Some(message) = resume_note {
-            sink(TrainEvent::Warning { message });
-        }
-        std::fs::create_dir_all(&config.output.dir)
-            .with_context(|| format!("creating output dir {}", config.output.dir.display()))?;
 
         // Frozen-base quantization (int8/int4, #96) is validated only on the two
         // numerically-clean f32 paths — ndarray (the offline/CI path) and cuda
@@ -519,6 +466,103 @@ impl DiffusionTrainer {
             ),
             _ => {}
         }
+        Ok(())
+    }
+
+    fn train(&mut self, config: &TrainConfig, sink: &mut dyn FnMut(TrainEvent)) -> Result<PathBuf> {
+        let watch = DeviceWatch::start();
+        let mut last_checkpoint = None;
+        // A device panic inside a blocking read also panics this thread, so the
+        // unwind is caught here to report it like any other device failure.
+        let outcome = catch_unwind(AssertUnwindSafe(|| {
+            self.run(config, &watch, &mut |event| {
+                if let TrainEvent::Checkpoint { path, .. } = &event {
+                    last_checkpoint = Some(path.clone());
+                }
+                sink(event);
+            })
+        }));
+        let failure = watch.failure();
+        match (outcome, failure) {
+            (Ok(Ok(adapter)), _) => Ok(adapter),
+            (Ok(Err(err)), Some(failure)) => {
+                Err(err.context(explain(&failure, config, last_checkpoint.as_deref())))
+            }
+            (Err(_), Some(failure)) => Err(anyhow!("{failure}").context(explain(
+                &failure,
+                config,
+                last_checkpoint.as_deref(),
+            ))),
+            (Ok(Err(err)), None) => Err(err),
+            (Err(panic), None) => resume_unwind(panic),
+        }
+    }
+}
+
+impl DiffusionTrainer {
+    fn run(
+        &mut self,
+        config: &TrainConfig,
+        watch: &DeviceWatch,
+        sink: &mut dyn FnMut(TrainEvent),
+    ) -> Result<PathBuf> {
+        // Validate before any backend work, identically on every backend.
+        self.validate(config)?;
+
+        // Resolve the resume plan HERE purely to fail fast (#180). The real
+        // one is built in `run_training`, after the adapters exist; this call
+        // is discarded. Without it a typo'd `resume.from`, or an unfinished
+        // artifact at the auto path, would not surface until after the dataset
+        // encode and a multi-gigabyte MMDiT load — minutes on the real model,
+        // for an error that is a config read and one small file.
+        let plan = crate::resume::plan_resume(&config.resume, &config.output)?;
+        let resume_note = match &plan {
+            Some(plan) => {
+                let denoiser = denoiser_path(&config.model, Path::new(&config.model.base));
+                let file = denoiser.file_name().map(|n| n.to_string_lossy());
+                crate::resume::check_same_run(plan, config, file.as_deref())?
+            }
+            None => None,
+        };
+        let newer_note = crate::resume::refuse_newer_checkpoint(config, plan.as_ref())?;
+
+        // The same check runs again where each file is loaded, which is after
+        // the dataset encode. A missing file is left to that load to report.
+        let base = PathBuf::from(&config.model.base);
+        let denoiser = (denoiser_path(&config.model, &base), WeightFile::Denoiser);
+        let adapter = training_adapter_path(&config.model, &base)
+            .map(|path| (path, WeightFile::TrainingAdapter));
+        for (path, kind) in std::iter::once(denoiser)
+            .chain(adapter)
+            .filter(|(path, _)| path.is_file())
+        {
+            crate::fp8::refuse_integer_weights(&path, kind)?;
+        }
+
+        // Started frames the whole run, encode phase included, so SSE/bar
+        // consumers see the run begin before the (potentially long) one-time
+        // dataset encode rather than after it.
+        sink(TrainEvent::Started {
+            total_steps: config.steps.max(1),
+        });
+        for message in [resume_note, newer_note].into_iter().flatten() {
+            sink(TrainEvent::Warning { message });
+        }
+        std::fs::create_dir_all(&config.output.dir)
+            .with_context(|| format!("creating output dir {}", config.output.dir.display()))?;
+
+        // Tag dropout uses one variant per epoch, so do not encode the ones
+        // this run cannot reach (#220).
+        let limited;
+        let config = if config.dataset.caption_tag_dropout_rate > 0.0 {
+            let mut c = config.clone();
+            c.dataset.caption_tag_dropout_variants =
+                reachable_tag_variants(&config.dataset, config.steps.max(1))?;
+            limited = c;
+            &limited
+        } else {
+            config
+        };
 
         // The one-time dataset encode ALWAYS runs on the CPU ndarray backend
         // in f32 — the parity-proven encoder path. See the module docs: f16
@@ -614,21 +658,11 @@ fn encode_phase<B: burn::tensor::backend::Backend>(
     };
     // #179: the fit advisory goes out BEFORE the first Encode event, and so
     // before everything expensive behind it — the ~16 GB f32 text encoder, the
-    // VAE, every image decode, the MMDiT load, step 1. It needs the example
-    // count (the residency half), which is why the scan happens here instead
-    // of the count being read out of `prepare_dataset`'s progress callback:
-    // emitting from inside that closure put the advisory *after* the phase it
-    // warns about, and made its delivery depend on when another module's
-    // callback fires relative to its own per-entry work — an invariant nothing
-    // pinned. The cost is one extra scan (image headers and caption files, no
-    // decode) against a phase that costs minutes per cache miss.
-    let mut advisory_buckets = crate::dataset::bucket_set(&config.dataset)?;
-    let entries = crate::dataset::scan_dataset(
-        &config.dataset.path,
-        &mut advisory_buckets,
-        config.dataset.no_upscale,
-    )?;
-    if let Some(message) = crate::envelope::preflight_advisory(config, Some(entries.len())) {
+    // VAE, every image decode, the MMDiT load, step 1.
+    if let Some(message) = crate::envelope::preflight_advisory(config) {
+        (sink.borrow_mut())(TrainEvent::Warning { message });
+    }
+    if let Some(message) = crate::dataset::skipped_images_warning(&config.dataset.path)? {
         (sink.borrow_mut())(TrainEvent::Warning { message });
     }
 
@@ -637,9 +671,19 @@ fn encode_phase<B: burn::tensor::backend::Backend>(
         format!("scanning {}", config.dataset.path.display()),
         None,
     );
+    if let Some(cost) = tag_dropout_cost(&config.dataset, &fingerprint)? {
+        let entry_bytes = max_length * enc_cfg.select_layers.len() * enc_cfg.hidden_size * 4;
+        let (warn, detail) = tag_dropout_report(&config.dataset, &cost, entry_bytes);
+        if warn {
+            (sink.borrow_mut())(TrainEvent::Warning { message: detail });
+        } else {
+            emit(PhaseName::Encode, detail, None);
+        }
+    }
 
     let mut seen = 0u64;
     let mut encoded = 0u64;
+    let mut encoded_variants = 0u64;
     let mut vae: Option<QwenVae<B>> = None;
     let mut conditioner: Option<Qwen3VlConditioner<B>> = None;
     // #200: the tokenizer is needed only by the caption closure, but resolved
@@ -688,7 +732,8 @@ fn encode_phase<B: burn::tensor::backend::Backend>(
                         &remap,
                         false,
                         None,
-                        "VAE",
+                        false,
+                        WeightFile::Vae,
                     )?
                     .no_grad(),
                 );
@@ -724,7 +769,8 @@ fn encode_phase<B: burn::tensor::backend::Backend>(
                         &[],
                         true,
                         Some(Qwen3VlEncoder::<B>::load_filter()),
-                        "text encoder",
+                        false,
+                        WeightFile::TextEncoder,
                     )?
                 }
                 .no_grad();
@@ -737,23 +783,33 @@ fn encode_phase<B: burn::tensor::backend::Backend>(
             conditioner
                 .as_ref()
                 .expect("just initialized")
-                .encode_captions(&[caption], &device)
+                .encode_caption_packed(caption, &device)
         },
         |p| {
             seen = p.total as u64;
             // A miss is the expensive case (minutes on the real encoders), so
             // it always reports; hits are throttled — a warm 5000-image pass
             // must not emit 5000 events.
-            if !p.cached {
-                encoded += 1;
+            match p.variant {
+                Some(_) => encoded_variants += 1,
+                None if !p.cached => encoded += 1,
+                None => {}
             }
             if !p.cached || emit_every(p.done, p.total) {
                 emit(
                     PhaseName::Encode,
                     format!(
-                        "{} {}",
+                        "{} {}{}",
                         if p.cached { "cached" } else { "encoding" },
-                        p.name
+                        p.name,
+                        match p.variant {
+                            Some(k) => format!(
+                                " (tag variant {} of {})",
+                                k + 1,
+                                config.dataset.caption_tag_dropout_variants
+                            ),
+                            None => String::new(),
+                        }
                     ),
                     Some(PhaseCounters::new(p.done as u64, p.total as u64)),
                 );
@@ -792,8 +848,13 @@ fn encode_phase<B: burn::tensor::backend::Backend>(
     emit(
         PhaseName::Encode,
         format!(
-            "cache ready — {seen} examples ({encoded} encoded this pass) in {populated} \
-             bucket(s) → {batches} batch(es) at batch_size {batch_size}"
+            "cache ready — {seen} examples ({encoded} encoded this pass{}) in {populated} \
+             bucket(s) → {batches} batch(es) at batch_size {batch_size}",
+            if encoded_variants > 0 {
+                format!(", plus {encoded_variants} tag variants")
+            } else {
+                String::new()
+            }
         ),
         Some(PhaseCounters::new(seen, seen)),
     );
@@ -908,6 +969,11 @@ fn dispatch_checkpointing<B: burn::tensor::backend::Backend + QuantBackend>(
 /// own `HalfPrecisionAdapter` can't close this (it passes BF16 through and
 /// only covers a fixed module-type list), so this adapter converts every
 /// float tensor unconditionally.
+///
+/// A non-float tensor aimed at a parameter becomes a load error naming the
+/// dtype. Passed through, it would panic inside burn's module traversal
+/// (`Expected float dtype`), which aborted the process while unwinding. Only
+/// for modules whose parameters are all float, as every model here is.
 #[derive(Clone)]
 pub struct CastFloatsAdapter {
     /// The dtype every float snapshot is converted to (the loading module's
@@ -921,13 +987,21 @@ impl ModuleAdapter for CastFloatsAdapter {
             snapshot.dtype,
             DType::F64 | DType::F32 | DType::Flex32 | DType::F16 | DType::BF16
         );
-        if !is_float || snapshot.dtype == self.target {
+        if snapshot.dtype == self.target {
             return snapshot.clone();
         }
         let original = snapshot.clone_data_fn();
         let target = self.target;
+        let dtype = snapshot.dtype;
         TensorSnapshot::from_closure(
-            Rc::new(move || Ok(original()?.convert_dtype(target))),
+            Rc::new(move || {
+                if !is_float {
+                    return Err(TensorSnapshotError::DataError(format!(
+                        "the file stores {dtype:?} where the model expects a float tensor"
+                    )));
+                }
+                Ok(original()?.convert_dtype(target))
+            }),
             target,
             snapshot.shape.clone(),
             snapshot.path_stack.clone().unwrap_or_default(),
@@ -942,14 +1016,21 @@ impl ModuleAdapter for CastFloatsAdapter {
 }
 
 /// Load a component checkpoint into a freshly-initialized module.
+///
+/// `reject_unused` makes a file tensor that no parameter consumed an error, as
+/// [`load_fp8_module`] and [`load_quant_module`] do.
 fn load_module<B: burn::tensor::backend::Backend, M: ModuleSnapshot<B>>(
     mut module: M,
     path: &Path,
     remap: &[(&str, &str)],
     transpose_linears: bool,
     filter: Option<&str>,
-    what: &str,
+    reject_unused: bool,
+    kind: WeightFile,
 ) -> Result<M> {
+    let what = kind.label();
+    crate::fp8::refuse_integer_weights(path, kind)
+        .with_context(|| format!("loading {what} from {}", path.display()))?;
     let remapper = KeyRemapper::from_patterns(remap.to_vec())
         .unwrap_or_else(|e| panic!("invalid {what} remap patterns: {e}"));
     // Skip enum-variant path segments: `Mmdit`'s `BaseLinear` sites are an
@@ -990,6 +1071,13 @@ fn load_module<B: burn::tensor::backend::Backend, M: ModuleSnapshot<B>>(
             "{what} at {} is missing parameters: {:?}",
             path.display(),
             result.missing
+        );
+    }
+    if reject_unused && !result.unused.is_empty() {
+        bail!(
+            "{what} at {} contains tensors the model does not consume: {:?}",
+            path.display(),
+            result.unused
         );
     }
     Ok(module)
@@ -1100,7 +1188,7 @@ pub fn load_fp8_encoder<B: burn::tensor::backend::Backend>(
     path: &Path,
     what: &str,
 ) -> Result<Qwen3VlEncoder<B>> {
-    let snapshots = crate::fp8::load_fp8_snapshots(path)
+    let snapshots = crate::fp8::load_fp8_snapshots_of(path, WeightFile::TextEncoder)
         .with_context(|| format!("loading {what} (scaled fp8) from {}", path.display()))?;
     let remapper = KeyRemapper::from_patterns(COMFY_ENCODER_REMAP.to_vec())
         .unwrap_or_else(|e| panic!("invalid {what} remap patterns: {e}"));
@@ -1219,7 +1307,7 @@ pub fn load_quant_module<B: burn::tensor::backend::Backend>(
         crate::fp8::load_fp8_snapshots(path)
             .with_context(|| format!("loading {what} (scaled fp8) from {}", path.display()))?
     } else {
-        crate::fp8::load_plain_snapshots(path)
+        crate::fp8::load_plain_snapshots(path, WeightFile::Denoiser)
             .with_context(|| format!("loading {what} from {}", path.display()))?
     };
     let remapper = KeyRemapper::from_patterns(remap.to_vec())
@@ -1523,6 +1611,49 @@ fn check_step_loss(loss_value: f32, step: u64, compute: &ComputeConfig) -> Resul
     Ok(())
 }
 
+/// What to say about tag dropout before the encode phase, and whether it is a
+/// warning: it is when the run is about to encode variants, which can take far
+/// longer than the captions did, or when no caption lost a tag.
+fn tag_dropout_report(
+    config: &crate::config::DatasetConfig,
+    cost: &TagDropoutCost,
+    entry_bytes: usize,
+) -> (bool, String) {
+    let head = format!(
+        "tag dropout {}: {} variants per caption, {} of {} captions have droppable tags",
+        config.caption_tag_dropout_rate,
+        config.caption_tag_dropout_variants,
+        cost.droppable,
+        cost.images
+    );
+    if cost.subsets == 0 {
+        let tail = "no variant dropped a tag, so training runs as if it were off; raise \
+                    dataset.caption_tag_dropout_rate or dataset.caption_tag_dropout_variants";
+        (true, format!("{head}; {tail}"))
+    } else if cost.encodes > 0 {
+        let size = human_bytes((cost.encodes * entry_bytes) as u64);
+        let n = cost.encodes;
+        (
+            true,
+            format!("{head}; {n} extra captions to encode first ({size} of cache)"),
+        )
+    } else {
+        (false, format!("{head}; all {} cached", cost.subsets))
+    }
+}
+
+/// The tag-dropout half of the dataset phase line; empty at rate `0`.
+fn tag_dropout_note(config: &crate::config::DatasetConfig) -> String {
+    if config.caption_tag_dropout_rate > 0.0 {
+        format!(
+            ", tag dropout {} over {} variants",
+            config.caption_tag_dropout_rate, config.caption_tag_dropout_variants
+        )
+    } else {
+        String::new()
+    }
+}
+
 /// One training job on backend `AB`: re-read the cache [`encode_phase`]
 /// populated, load the MMDiT, and train the injected LoRA.
 ///
@@ -1585,12 +1716,15 @@ where
     if plans.is_empty() {
         bail!("the dataset produced no batches");
     }
-    // #219: `None` at the default rate, in which case the step loop takes the
+    // #219/#220: `None` at the default rates, in which case the step loop takes the
     // original `load_batch` path and nothing is drawn at all. A host-side,
     // stateless generator keyed by `(seed, global step, row)` — never
     // `B::seed`, so the burn RNG stream (and every lazily-initialized `Param`
     // against it) is untouched, and a resumed run reproduces the pattern.
-    let caption_dropout = CaptionDropout::from_config(&config.dataset, config.seed)?;
+    let caption_policy = CaptionPolicy::from_config(&config.dataset, config.seed, plans.len())?;
+    let caption_dropout = caption_policy
+        .as_ref()
+        .and_then(CaptionPolicy::whole_caption);
     emit_phase(
         sink,
         PhaseName::Dataset,
@@ -1602,7 +1736,7 @@ where
             match &caption_dropout {
                 Some(d) => format!(", caption dropout {}", d.rate()),
                 None => String::new(),
-            }
+            } + &tag_dropout_note(&config.dataset)
         ),
     );
 
@@ -1671,7 +1805,8 @@ where
                 &Mmdit::<AB>::key_remap(),
                 true,
                 None,
-                "MMDiT",
+                true,
+                WeightFile::Denoiser,
             )?
         }
         .to_device(&device)
@@ -1692,7 +1827,7 @@ where
     }
 
     let sites = mmdit.injectable_sites();
-    let mut set = build_adapters::<AB>(&sites, &config.lora, &device);
+    let mut set = build_adapters::<AB>(&sites, &config.lora, &device)?;
     emit_phase(
         sink,
         PhaseName::Inject,
@@ -1703,14 +1838,6 @@ where
             config.lora.rank
         ),
     );
-    if set.deltas.is_empty() {
-        bail!(
-            "no injectable site matched lora.targets — the MMDiT advertises \
-             paths like blocks.0.attn.wq; a pattern such as \"blocks\\\\.\" \
-             matches all {} sites",
-            sites.len()
-        );
-    }
 
     let adapter_path = config
         .output
@@ -1746,7 +1873,7 @@ where
     // the first step, is the exact figure the loop below substitutes — and
     // keeps it a setup `Phase` (phases never interleave with steps) rather
     // than a new wire event. A resume counts only the steps it runs.
-    if let Some(dropout) = &caption_dropout {
+    if let Some(dropout) = caption_dropout {
         let tally = dropout.tally(&plans, start_step..=total);
         emit_phase(
             sink,
@@ -1854,11 +1981,11 @@ where
         // Deliberately before the `FORWARD_START` probe boundary so the
         // retention ledger keeps measuring the forward, not the load.
         let plan = plan_for_step(&plans, step);
-        let batch = match &caption_dropout {
+        let batch = match &caption_policy {
             // The substitution is chosen per row from the GLOBAL step, so a
             // resumed run (which starts its counter at `start_step`) draws
             // exactly the pattern the uninterrupted run would have.
-            Some(dropout) => prepared.load_batch_with::<AB>(plan, step, dropout, &device),
+            Some(policy) => prepared.load_batch_with::<AB>(plan, step, policy, &device),
             None => prepared.load_batch::<AB>(plan, &device),
         }
         .with_context(|| format!("loading the batch for step {step}"))?;
@@ -2105,25 +2232,26 @@ where
         )
         .with_context(|| format!("writing the final optimizer state for {}", path.display()))
     };
-    // A run that trained nothing has nothing to add to the file it resumed
-    // from, so that file keeps the header of the run that did train it. A
-    // `resume.from` into another path still writes its output.
-    let unchanged = start_step > total && plan.is_some_and(|p| p.source_is(&adapter_path));
     check_device::<AB>(watch, &device, &format!("step {steps_done}"))?;
-    if !unchanged {
-        check_optimizer_state(&optim, &set, steps_done, &config.compute)?;
-        save_final(&adapter_path)?;
-    }
     // A resumed run overwrites `adapter_path`, so the final step is also kept
-    // under its step number. A rerun that trained no steps has nothing new to
-    // keep.
+    // under its step number. It is written first: a kill between the two then
+    // leaves a finished file to resume from. A rerun that trained no steps has
+    // nothing new to keep.
     if start_step <= total {
+        check_optimizer_state(&optim, &set, steps_done, &config.compute)?;
         let path = config
             .output
             .dir
             .join(format!("checkpoint-{total}.safetensors"));
         save_final(&path)?;
         sink(TrainEvent::Checkpoint { step: total, path });
+    }
+    // A run that trained nothing has nothing to add to the file it resumed
+    // from, so that file keeps the header of the run that did train it. A
+    // `resume.from` into another path still writes its output.
+    let unchanged = start_step > total && plan.is_some_and(|p| p.source_is(&adapter_path));
+    if !unchanged {
+        save_final(&adapter_path)?;
     }
     sink(TrainEvent::Finished {
         adapter_path: adapter_path.clone(),
@@ -2376,41 +2504,38 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// #179's *delivery*, not just its decision: the advisory has to reach the
-    /// sink, and it has to get there before the first `Encode` event — which is
-    /// what makes it precede the ~16 GB text-encoder load, the VAE, and every
-    /// image decode behind that phase.
-    ///
-    /// Driven through the real `encode_phase`, because the wiring is the part
-    /// no other test could see: `preflight_advisory` returns `None` for
-    /// `TinyKrea2` by design, and every test that drives this trainer uses
-    /// `TinyKrea2`, so the emit site was dead in the whole workspace — deleting
-    /// it failed nothing.
-    ///
-    /// The call then fails (there is no model under `model.base`), and that is
-    /// the assertion's point rather than a wart: the warning is already out
-    /// before anything tries to load a checkpoint.
-    #[test]
-    fn the_fit_advisory_reaches_the_sink_before_the_encode_phase() {
-        use crate::config::{ComputeConfig, DatasetConfig, Quant};
+    /// Drives the real `encode_phase` for the real `Krea2` variant at
+    /// `resolution`, int4 on a GPU backend, over a folder of `images` PNGs plus
+    /// `extra` empty files. There is no model under `model.base`, so the call
+    /// fails when it loads the VAE; returns the events emitted before that.
+    fn encode_events_without_a_model(
+        resolution: u32,
+        images: usize,
+        extra: &[&str],
+    ) -> Vec<TrainEvent> {
+        use crate::config::{BackendKind, ComputeConfig, DatasetConfig, Quant};
         use burn::backend::NdArray;
+        use std::sync::atomic::{AtomicU64, Ordering};
 
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir =
-            std::env::temp_dir().join(format!("loractl-advisory-{}-{nanos}", std::process::id()));
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "loractl-advisory-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
         std::fs::create_dir_all(&dir).unwrap();
-        image::RgbImage::from_fn(8, 8, |x, y| image::Rgb([(x * 8) as u8, (y * 8) as u8, 7]))
-            .save(dir.join("a.png"))
-            .unwrap();
-        std::fs::write(dir.join("a.txt"), "a tiny gradient").unwrap();
-        // #200: the tokenizer is now resolved BEFORE the VAE, and with none
-        // under the (absent) base the resolver would fetch from the network.
-        // An existing override file resolves offline (only its existence is
-        // checked here); the run then still fails on the missing VAE, which is
-        // what this test asserts.
+        for i in 0..images {
+            image::RgbImage::from_fn(8, 8, |x, y| image::Rgb([(x * 8) as u8, (y * 8) as u8, 7]))
+                .save(dir.join(format!("{i}.png")))
+                .unwrap();
+        }
+        for name in extra {
+            std::fs::write(dir.join(name), "").unwrap();
+        }
+        // #200: the tokenizer is resolved BEFORE the VAE, and with none under
+        // the (absent) base the resolver would fetch from the network. An
+        // existing override file resolves offline (only its existence is
+        // checked here).
         let tokenizer = dir.join("stub-tokenizer.json");
         std::fs::write(&tokenizer, "{}").unwrap();
 
@@ -2424,11 +2549,12 @@ mod tests {
             },
             dataset: DatasetConfig {
                 path: dir.clone(),
-                resolution: 1024,
+                resolution,
                 batch_size: 1,
                 ..Default::default()
             },
             compute: ComputeConfig {
+                backend: BackendKind::Cuda,
                 quant: Quant::Int4,
                 grad_checkpointing: true,
                 ..Default::default()
@@ -2440,17 +2566,29 @@ mod tests {
         let err = encode_phase::<NdArray>(&config, Default::default(), &mut |e| events.push(e))
             .expect_err("there is no model to encode with");
         // Named so a future refactor that makes this Ok(()) — and quietly stops
-        // exercising the ordering below — fails here instead.
+        // exercising the callers' assertions — fails here instead.
         assert!(
             format!("{err:#}").contains("no-such-bundle/vae/"),
             "expected the missing VAE checkpoint to be what fails: {err:#}"
         );
+        std::fs::remove_dir_all(&dir).unwrap();
+        events
+    }
 
-        let warning = events
+    fn warnings(events: &[TrainEvent]) -> Vec<(usize, &str)> {
+        events
             .iter()
-            .position(|e| matches!(e, TrainEvent::Warning { .. }))
-            .expect("the 1024px int4 config must be warned about");
-        let encode = events
+            .enumerate()
+            .filter_map(|(i, e)| match e {
+                TrainEvent::Warning { message } => Some((i, message.as_str())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The index of the first `Encode` phase event.
+    fn first_encode(events: &[TrainEvent]) -> usize {
+        events
             .iter()
             .position(|e| {
                 matches!(
@@ -2461,17 +2599,88 @@ mod tests {
                     }
                 )
             })
-            .expect("the encode phase announces itself");
+            .expect("the encode phase announces itself")
+    }
+
+    /// #179's *delivery*, not just its decision: the advisory has to reach the
+    /// sink, and it has to get there before the first `Encode` event — which is
+    /// what makes it precede the ~16 GB text-encoder load, the VAE, and every
+    /// image decode behind that phase.
+    ///
+    /// Driven through the real `encode_phase`, because the wiring is the part
+    /// no other test could see: `preflight_advisory` returns `None` for
+    /// `TinyKrea2` by design, and every test that drives this trainer uses
+    /// `TinyKrea2`, so the emit site was dead in the whole workspace — deleting
+    /// it failed nothing.
+    #[test]
+    fn the_fit_advisory_reaches_the_sink_before_the_encode_phase() {
+        let events = encode_events_without_a_model(1024, 1, &[]);
+        let [(at, message)] = warnings(&events)[..] else {
+            panic!("the 1024px int4 config must be warned about once: {events:#?}");
+        };
         assert!(
-            warning < encode,
+            at < first_encode(&events),
             "the advisory must precede the encode phase: {events:#?}"
         );
-        let TrainEvent::Warning { message } = &events[warning] else {
-            unreachable!()
-        };
         assert!(message.contains("4608"), "{message}");
+    }
 
-        std::fs::remove_dir_all(&dir).unwrap();
+    /// The step loop loads one batch at a time (#175), so the number of images
+    /// says nothing about the fit and a large dataset is not warned about.
+    #[test]
+    fn a_large_dataset_at_the_measured_resolution_is_not_warned_about() {
+        let events = encode_events_without_a_model(512, 49, &[]);
+        assert!(warnings(&events).is_empty(), "{events:#?}");
+    }
+
+    /// Images the scan skips because of their format get one warning, before
+    /// the encode phase. Files that are not images do not count.
+    #[test]
+    fn skipped_image_formats_are_warned_about_once() {
+        let events = encode_events_without_a_model(
+            512,
+            1,
+            &["d.webp", "b.HEIC", "a.webp", "c.tiff", "0.txt", "notes.md"],
+        );
+        let [(at, message)] = warnings(&events)[..] else {
+            panic!("expected one warning: {events:#?}");
+        };
+        assert!(at < first_encode(&events), "{events:#?}");
+        assert!(message.contains("4 image(s)"), "{message}");
+        assert!(message.contains("(a.webp, b.HEIC, c.tiff, …)"), "{message}");
+        assert!(message.contains("loractl captions check"), "{message}");
+
+        let events = encode_events_without_a_model(512, 1, &["0.txt", "notes.md"]);
+        assert!(warnings(&events).is_empty(), "{events:#?}");
+    }
+}
+
+#[cfg(test)]
+mod tag_dropout_report_tests {
+    use super::*;
+
+    #[test]
+    fn a_rate_that_dropped_nothing_is_a_warning_and_a_warm_cache_is_not() {
+        let config = crate::config::DatasetConfig {
+            caption_tag_dropout_rate: 0.02,
+            ..Default::default()
+        };
+        let report = |subsets, encodes| {
+            let cost = TagDropoutCost {
+                images: 4,
+                droppable: 4,
+                subsets,
+                encodes,
+            };
+            tag_dropout_report(&config, &cost, 1 << 20)
+        };
+        let (warn, text) = report(0, 0);
+        assert!(warn && text.contains("as if it were off"), "{text}");
+        let (warn, text) = report(5, 3);
+        assert!(warn && text.contains("3 extra captions"), "{text}");
+        assert!(text.contains("3.0 MiB"), "{text}");
+        let (warn, text) = report(5, 0);
+        assert!(!warn && text.contains("all 5 cached"), "{text}");
     }
 }
 
@@ -2643,7 +2852,8 @@ mod step_loss_tests {
         };
         let sites = crate::mmdit::MmditConfig::tiny_krea2().injectable_sites();
         let state = |grad: f32| {
-            let set = crate::adapters::build_adapters::<AB>(&sites, &lora, &device);
+            let set = crate::adapters::build_adapters::<AB>(&sites, &lora, &device)
+                .expect("targets match");
             let up = &set.deltas[0].lora_b.weight;
             let mut grads = GradientsParams::new();
             grads.register(

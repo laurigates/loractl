@@ -131,6 +131,7 @@ fn config(out: &TempDir, dataset: PathBuf) -> TrainConfig {
             bucketing: BucketMode::Aspects,
             min_bucket_resolution: None,
             caption_dropout_rate: 0.0,
+            ..Default::default()
         },
         optim: OptimConfig {
             lr: 0.01,
@@ -1273,7 +1274,8 @@ fn a_run_that_never_applies_an_update_fails() {
         &loractl_core::MmditConfig::tiny_krea2().injectable_sites(),
         &cfg.lora,
         &device,
-    );
+    )
+    .expect("targets match");
     for delta in &mut set.deltas {
         let huge = burn::tensor::Tensor::full(delta.lora_a.weight.dims(), 1e30, &device);
         delta.lora_a.weight = burn::module::Param::from_tensor(huge);
@@ -1323,6 +1325,38 @@ fn an_overflowed_optimizer_state_fails_before_anything_is_written() {
             .collect();
         assert!(written.is_empty(), "{written:?}");
     }
+}
+
+/// When the cadence lands on the final step, that step is still saved once, as
+/// the finished file.
+#[test]
+fn a_cadence_that_hits_the_final_step_announces_it_once() {
+    let _rng = TRAIN_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let out = TempDir::new("diffusion-ckpt-last");
+    let mut cfg = config(&out, staged_dataset(&out));
+    cfg.steps = 2;
+    cfg.output.checkpoint_every = 1;
+    let mut order = Vec::new();
+    DiffusionTrainer
+        .train(&cfg, &mut |event| match event {
+            TrainEvent::Step { step, .. } => order.push(format!("step {step}")),
+            TrainEvent::Checkpoint { step, .. } => order.push(format!("checkpoint {step}")),
+            TrainEvent::Finished { .. } => order.push("finished".into()),
+            _ => {}
+        })
+        .expect("the run completes");
+    assert_eq!(
+        order,
+        [
+            "step 1",
+            "checkpoint 1",
+            "step 2",
+            "checkpoint 2",
+            "finished"
+        ]
+    );
 }
 
 /// `checkpoint_every: 0` writes none during the run; the final step is still

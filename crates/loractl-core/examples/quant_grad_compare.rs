@@ -119,7 +119,7 @@ mod run {
             }],
         };
         let sites = mmdit.injectable_sites();
-        let mut set = build_adapters::<AB>(&sites, &lora, &device);
+        let mut set = build_adapters::<AB>(&sites, &lora, &device).expect("valid target patterns");
         // Deterministic A-init so every arm trains the identical network.
         for (i, delta) in set.deltas.iter_mut().enumerate() {
             let [d_in, rank] = delta.lora_a.weight.dims();

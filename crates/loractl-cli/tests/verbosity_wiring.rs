@@ -144,3 +144,57 @@ fn quiet_suppresses_warnings() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A run whose stderr is not a terminal has no progress bar, so its phase lines
+/// are printed even without `-v`. The Sentry layer listens at INFO whatever the
+/// console filter is, and must not make the CLI think the console does too.
+#[test]
+fn a_run_without_a_terminal_prints_its_phases() {
+    let dir = std::env::temp_dir().join(format!("loractl-phases-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let core = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../loractl-core/tests/fixtures"
+    );
+    let dataset = dir.join("dataset");
+    std::fs::create_dir_all(&dataset).unwrap();
+    for entry in std::fs::read_dir(format!("{core}/dataset-tiny")).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_file() {
+            std::fs::copy(&path, dataset.join(path.file_name().unwrap())).unwrap();
+        }
+    }
+    let config = dir.join("run.yaml");
+    std::fs::write(
+        &config,
+        format!(
+            "steps: 1\ntask: flow-matching\n\
+             model:\n  base: {core}/tiny-krea2\n  variant: tiny-krea2\n\
+             dataset:\n  path: {}\n  resolution: 32\n\
+             lora:\n  rank: 2\n  targets:\n    - pattern: 'blocks\\.0\\.attn\\.wq$'\n\
+             output:\n  dir: {}\n",
+            dataset.display(),
+            dir.join("out").display()
+        ),
+    )
+    .unwrap();
+    let run = |flags: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_loractl"))
+            .args(flags)
+            .args(["train", config.to_str().unwrap(), "--no-resume"])
+            .env_remove("RUST_LOG")
+            .output()
+            .expect("run `loractl train`");
+        assert!(out.status.success(), "{}", console(&out));
+        out
+    };
+
+    let plain = run(&[]);
+    let stderr = String::from_utf8_lossy(&plain.stderr);
+    assert!(stderr.contains("load: MMDiT"), "{}", console(&plain));
+    let verbose = console(&run(&["-v"]));
+    assert_eq!(verbose.matches("load: MMDiT").count(), 1, "{verbose}");
+    let quiet = console(&run(&["-q"]));
+    assert!(!quiet.contains("load: MMDiT"), "{quiet}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

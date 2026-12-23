@@ -29,8 +29,9 @@
 //! Like the rest of `loractl-core`, this module emits no output and imports no
 //! CLI — it is pure `Module` + functions.
 
-use crate::config::LoraConfig;
+use crate::config::{LoraConfig, TargetSpec};
 use crate::lora::LoraDelta;
+use anyhow::{Context, Result, bail};
 use burn::module::Module;
 use burn::tensor::{Tensor, backend::Backend};
 use regex::Regex;
@@ -101,6 +102,41 @@ pub struct LoraSite {
     pub d_out: usize,
 }
 
+/// Each target spec with its pattern compiled, in config order. An invalid
+/// pattern is an error naming its index and text.
+fn compile_targets(cfg: &LoraConfig) -> Result<Vec<(Regex, &TargetSpec)>> {
+    cfg.targets
+        .iter()
+        .enumerate()
+        .map(|(i, spec)| {
+            let re = Regex::new(&spec.pattern).with_context(|| {
+                format!(
+                    "lora.targets[{i}].pattern = {:?} is not a valid regex",
+                    spec.pattern
+                )
+            })?;
+            Ok((re, spec))
+        })
+        .collect()
+}
+
+/// Reject `cfg.targets` when a pattern is not a valid regex or when no pattern
+/// matches any of `sites`. Needs only the site list, so it runs before a model
+/// is loaded.
+pub fn validate_targets(sites: &[LoraSite], cfg: &LoraConfig) -> Result<()> {
+    let compiled = compile_targets(cfg)?;
+    let matched = |site: &LoraSite| compiled.iter().any(|(re, _)| re.is_match(&site.path));
+    if !sites.iter().any(matched) {
+        bail!(
+            "no injectable site matched lora.targets — the model advertises {} sites with \
+             paths like {}",
+            sites.len(),
+            sites.first().map_or("(none)", |s| s.path.as_str())
+        );
+    }
+    Ok(())
+}
+
 /// Build the adapter set for a base model from its injectable `sites` and the
 /// run's [`LoraConfig`].
 ///
@@ -111,22 +147,14 @@ pub struct LoraSite {
 /// no pattern get no adapter. Registration order follows `sites`, so the
 /// resulting `deltas`/`targets` are aligned with the model's site enumeration.
 ///
-/// Panics if a target pattern is not a valid regex — an invalid pattern is a
-/// config error that should surface immediately, not silently drop a target.
+/// Errors if a target pattern is not a valid regex. [`validate_targets`] makes
+/// the same check without a device, and also rejects a set that matches no site.
 pub fn build_adapters<B: Backend>(
     sites: &[LoraSite],
     cfg: &LoraConfig,
     device: &B::Device,
-) -> LoraAdapters<B> {
-    let compiled: Vec<(Regex, &crate::config::TargetSpec)> = cfg
-        .targets
-        .iter()
-        .map(|spec| {
-            let re = Regex::new(&spec.pattern)
-                .unwrap_or_else(|e| panic!("invalid LoRA target pattern {:?}: {e}", spec.pattern));
-            (re, spec)
-        })
-        .collect();
+) -> Result<LoraAdapters<B>> {
+    let compiled = compile_targets(cfg)?;
 
     let mut deltas = Vec::new();
     let mut targets = Vec::new();
@@ -141,7 +169,7 @@ pub fn build_adapters<B: Backend>(
             targets.push(site.path.clone());
         }
     }
-    LoraAdapters { deltas, targets }
+    Ok(LoraAdapters { deltas, targets })
 }
 
 #[cfg(test)]
@@ -189,7 +217,7 @@ mod tests {
             },
         ];
 
-        let set = build_adapters::<B>(&sites, &cfg, &device);
+        let set = build_adapters::<B>(&sites, &cfg, &device).unwrap();
         assert_eq!(set.deltas.len(), 2);
         assert_eq!(set.targets, vec!["foo".to_string(), "bar".to_string()]);
 
@@ -201,5 +229,41 @@ mod tests {
         // bar: no override → global rank 4 / alpha 8 → A is [d_in, 4], scaling 2.
         assert_eq!(set.deltas[1].lora_a.weight.dims(), [10, 4]);
         assert_eq!(set.deltas[1].scaling, 8.0 / 4.0);
+    }
+
+    fn config(pattern: &str) -> LoraConfig {
+        LoraConfig {
+            targets: vec![TargetSpec {
+                pattern: pattern.into(),
+                rank: None,
+                alpha: None,
+            }],
+            ..LoraConfig::default()
+        }
+    }
+
+    /// An invalid pattern is an error from both entry points, not a panic, and
+    /// a pattern that matches nothing is refused with an example path.
+    #[test]
+    fn bad_target_patterns_are_errors() {
+        let sites = [LoraSite {
+            path: "blocks.0.attn.wq".into(),
+            d_in: 4,
+            d_out: 4,
+        }];
+        validate_targets(&sites, &config(r"blocks\.")).unwrap();
+
+        let invalid = config("blocks.(");
+        for err in [
+            validate_targets(&sites, &invalid).unwrap_err(),
+            build_adapters::<B>(&sites, &invalid, &Default::default()).unwrap_err(),
+        ] {
+            let msg = format!("{err:#}");
+            assert!(msg.contains("lora.targets[0].pattern"), "{msg}");
+            assert!(msg.contains("blocks.("), "{msg}");
+        }
+
+        let err = validate_targets(&sites, &config("nothing")).unwrap_err();
+        assert!(err.to_string().contains("blocks.0.attn.wq"), "{err}");
     }
 }

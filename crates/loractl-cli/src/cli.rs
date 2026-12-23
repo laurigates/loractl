@@ -15,14 +15,22 @@ use figment::{
 };
 use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
 use loractl_core::{
-    BackendKind, Device, NdArray, Precision, Quant, TaskKind, TrainConfig, TrainEvent,
+    BackendKind, Device, NdArray, Precision, Quant, TaskKind, TrainConfig, TrainEvent, Trainer,
     select_trainer,
 };
+use sentry::integrations::tracing::{BreadcrumbLayer, ErrorLayer, SpanLayer};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+use tracing::Level;
+use tracing_subscriber::Layer;
 use tracing_subscriber::prelude::*;
-use tracing_subscriber::{EnvFilter, filter::LevelFilter, fmt};
+use tracing_subscriber::registry::LookupSpan;
+use tracing_subscriber::{
+    EnvFilter,
+    filter::{FilterExt, LevelFilter, filter_fn},
+    fmt,
+};
 
 #[derive(Parser)]
 #[command(
@@ -443,19 +451,23 @@ struct SampleCmd {
     prompt: Option<String>,
 }
 
+/// Target for asking whether the *console* shows a level. `tracing::enabled!`
+/// is true when any layer wants the event, and the Sentry layer wants every INFO
+/// one, so [`init_telemetry`] excludes this target there. The console filter's
+/// `loractl` directives match it by prefix.
+const CONSOLE_PROBE: &str = "loractl::console_probe";
+
 /// Initialize GlitchTip telemetry (via the Sentry-compatible SDK) and tracing.
 ///
 /// Returns a guard that must be held for the lifetime of the process —
 /// dropping it flushes any buffered events on exit. Telemetry is a no-op when
 /// `SENTRY_DSN` is unset, so this is always safe to call.
 ///
-/// Two tracing layers are installed:
+/// These tracing layers are installed:
 /// - a `fmt` layer renders human-readable logs, gated by the [`Verbosity`] the
 ///   caller resolved from `-v`/`-q`/`RUST_LOG` (default: warnings and above);
-/// - a Sentry layer forwards `INFO`-and-above tracing events to GlitchTip —
-///   `ERROR` events become issues, `WARN`/`INFO` attach as breadcrumbs for
-///   context — independent of the console filter so telemetry doesn't hinge on
-///   log verbosity.
+/// - [`sentry_layers`] forward to GlitchTip, independent of the console filter
+///   so telemetry doesn't hinge on log verbosity.
 ///
 /// Called *after* `Cli::parse()` (the flags are an input), which is why it is
 /// a separate step from [`run`] rather than something `main` can do first.
@@ -477,7 +489,7 @@ pub fn init_telemetry(verbosity: Verbosity) -> sentry::ClientInitGuard {
 
     tracing_subscriber::registry()
         .with(fmt::layer().with_target(false).with_filter(filter))
-        .with(sentry::integrations::tracing::layer().with_filter(LevelFilter::INFO))
+        .with(sentry_layers())
         .init();
 
     if guard.is_enabled() {
@@ -487,6 +499,21 @@ pub fn init_telemetry(verbosity: Verbosity) -> sentry::ClientInitGuard {
     }
 
     guard
+}
+
+/// What reaches GlitchTip: `ERROR` events become issues, `WARN`/`INFO` events
+/// attach to the next issue as breadcrumbs, and spans give it a trace. Every
+/// layer ignores [`CONSOLE_PROBE`].
+fn sentry_layers<S>() -> impl Layer<S>
+where
+    S: tracing::Subscriber + for<'a> LookupSpan<'a>,
+{
+    let not_probe = || filter_fn(|meta| meta.target() != CONSOLE_PROBE);
+    let breadcrumb = filter_fn(|meta| matches!(*meta.level(), Level::WARN | Level::INFO));
+    SpanLayer::new()
+        .with_filter(LevelFilter::INFO.and(not_probe()))
+        .and_then(BreadcrumbLayer::new().with_filter(breadcrumb.and(not_probe())))
+        .and_then(ErrorLayer::new().with_filter(LevelFilter::ERROR.and(not_probe())))
 }
 
 /// Parse arguments. Split from [`run`] so `main` can bring telemetry up with
@@ -693,6 +720,7 @@ fn resolve_config(cmd: &TrainCmd) -> Result<TrainConfig> {
     }
     if cmd.no_resume {
         config.resume.auto = false;
+        config.resume.from = None;
     }
     if cmd.resume_unfinished {
         config.resume.allow_unfinished = true;
@@ -845,7 +873,7 @@ impl PhaseLog {
     ) -> bool {
         // Everything is worth a line at DEBUG and above; the throttle exists
         // only to keep the default `-v` (INFO) ladder readable.
-        let verbose = tracing::enabled!(tracing::Level::DEBUG);
+        let verbose = tracing::enabled!(target: CONSOLE_PROBE, tracing::Level::DEBUG);
         let decile = match (done, total) {
             (Some(done), Some(total)) if total > 0 => {
                 Some((done.saturating_mul(10) / total).min(10))
@@ -908,9 +936,9 @@ fn phase_sink(bar_hidden: bool, info_enabled: bool, warn_enabled: bool) -> Phase
 ///
 /// Split out of [`train`] so the two lines that carry the "it isn't hung"
 /// signal — the steady tick and the initial message — are reachable from a
-/// test against a capturing draw target. `train()` itself is never executed by
-/// any test (the crate has no `[lib]`, so it cannot even be linked), which is
-/// how a missing `enable_steady_tick` stayed invisible in the first place.
+/// test against a capturing draw target. `train()` itself runs only in tests
+/// that spawn the binary, where the bar is hidden because stderr is not a
+/// terminal.
 fn build_progress_bar(steps: u64, target: ProgressDrawTarget) -> ProgressBar {
     let bar = ProgressBar::with_draw_target(Some(steps.max(1)), target);
     bar.set_style(
@@ -956,8 +984,8 @@ fn render_event(bar: &ProgressBar, phase_log: &mut PhaseLog, event: TrainEvent) 
             if phase_log.should_log(name.as_str(), &detail, done, total) {
                 match phase_sink(
                     bar.is_hidden(),
-                    tracing::enabled!(tracing::Level::INFO),
-                    tracing::enabled!(tracing::Level::WARN),
+                    tracing::enabled!(target: CONSOLE_PROBE, tracing::Level::INFO),
+                    tracing::enabled!(target: CONSOLE_PROBE, tracing::Level::WARN),
                 ) {
                     PhaseSink::Log => bar.suspend(|| tracing::info!("{message}")),
                     // stderr, NOT stdout: the bar and the tracing fmt layer both
@@ -997,36 +1025,44 @@ fn train(cmd: TrainCmd) -> Result<()> {
 
     let bar = build_progress_bar(config.steps, ProgressDrawTarget::stderr());
 
-    // Scrollback throttle for `Phase`, kept across the whole run — see
-    // `PhaseLog`. Only the transient bar message is updated per event.
-    let mut phase_log = PhaseLog::default();
-
     // The trainer factory — the constructor seam the load-bearing invariant
     // protects. Routing on `model.base` lives in core (`select_trainer`) so
     // the CLI and the API cannot drift apart.
     let mut trainer = select_trainer(&config);
+    let adapter = run_with(trainer.as_mut(), &config, &bar)?;
+
+    println!("adapter: {}", adapter.display());
+    Ok(())
+}
+
+/// Run `trainer` and render its events. Split from [`train`] so a test can
+/// drive the renderers with a trainer `select_trainer` never returns.
+fn run_with(trainer: &mut dyn Trainer, config: &TrainConfig, bar: &ProgressBar) -> Result<PathBuf> {
+    // Scrollback throttle for `Phase`, kept across the whole run — see
+    // `PhaseLog`. Only the transient bar message is updated per event.
+    let mut phase_log = PhaseLog::default();
 
     // Opt-in (`--features plot`, #215): a second renderer over the same event
     // stream that accumulates (step, loss, lr) and, once the run has finished,
     // writes `<adapter stem>.curve.png` beside the adapter. Its failures are
     // logged and swallowed — the adapter already exists by then.
     #[cfg(feature = "plot")]
-    let mut curve = crate::plot::CurveRecorder::new();
+    let mut curve = crate::plot::CurveRecorder::new(config);
 
-    let adapter = trainer.train(&config, &mut |event| {
+    let result = trainer.train(config, &mut |event| {
         // Observe before `render_event` consumes the event.
         #[cfg(feature = "plot")]
         curve.observe(&event);
-        render_event(&bar, &mut phase_log, event);
-    })?;
+        render_event(bar, &mut phase_log, event);
+    });
 
     // After the trainer returns, not from the callback: the progress bar has
-    // finished, so the recorder's `tracing` lines cannot tear a live bar.
+    // finished, so the recorder's `tracing` lines cannot tear a live bar. Also
+    // on a failed run, which has no curve but may have step-log problems.
     #[cfg(feature = "plot")]
     curve.finish();
 
-    println!("adapter: {}", adapter.display());
-    Ok(())
+    result
 }
 
 fn sample(cmd: SampleCmd) -> Result<()> {
@@ -1147,6 +1183,40 @@ mod tests {
             no_resume: false,
             resume_unfinished: false,
         }
+    }
+
+    /// A layer that stops forwarding fails silently: the run still works and
+    /// the error tracker just stays empty.
+    #[test]
+    fn errors_reach_the_tracker_with_earlier_warnings_attached() {
+        let events = sentry::test::with_captured_events(|| {
+            let subscriber = tracing_subscriber::registry().with(sentry_layers());
+            tracing::subscriber::with_default(subscriber, || {
+                tracing::debug!("too quiet");
+                tracing::info!("loading");
+                tracing::warn!("nearly full");
+                tracing::error!("out of memory");
+                tracing::info!("afterwards");
+            });
+        });
+
+        let [event] = &events[..] else {
+            panic!("one issue, from the error alone: {events:?}");
+        };
+        assert_eq!(event.level, sentry::Level::Error);
+        assert_eq!(event.message.as_deref(), Some("out of memory"));
+        let trail: Vec<_> = event
+            .breadcrumbs
+            .iter()
+            .map(|b| (b.level, b.message.as_deref()))
+            .collect();
+        assert_eq!(
+            trail,
+            [
+                (sentry::Level::Info, Some("loading")),
+                (sentry::Level::Warning, Some("nearly full")),
+            ]
+        );
     }
 
     #[test]
@@ -1435,7 +1505,6 @@ mod tests {
 
             let mut cmd = cmd_for("config.yaml");
             cmd.resume = Some("flag.safetensors".into());
-            cmd.no_resume = true; // against auto: true in BOTH lower layers
             cmd.resume_unfinished = true; // against allow_unfinished: false in both
 
             let config = resolve_config(&cmd).expect("resolve");
@@ -1445,12 +1514,21 @@ mod tests {
                 "flag must win over env and file"
             );
             assert!(
+                config.resume.allow_unfinished,
+                "--resume-unfinished must beat `allow_unfinished: false` from both"
+            );
+
+            // Apart, because clap refuses it together with `--resume`.
+            let mut cmd = cmd_for("config.yaml");
+            cmd.no_resume = true;
+            let config = resolve_config(&cmd).expect("resolve");
+            assert!(
                 !config.resume.auto,
                 "--no-resume must beat `auto: true` from the file and the env layer"
             );
-            assert!(
-                config.resume.allow_unfinished,
-                "--resume-unfinished must beat `allow_unfinished: false` from both"
+            assert_eq!(
+                config.resume.from, None,
+                "--no-resume starts over even when a lower layer names a source"
             );
             Ok(())
         });
@@ -1705,7 +1783,7 @@ mod tests {
 
     /// A capturing [`indicatif::TermLike`] so the bar's actual draws are
     /// observable — the only way to test the two lines that carry "this run is
-    /// not hung", since `train()` itself is unreachable from any test.
+    /// not hung", since a spawned binary's bar is hidden.
     #[derive(Clone, Debug, Default)]
     struct CaptureTerm(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
 
@@ -1932,5 +2010,139 @@ mod tests {
             );
             Ok(())
         });
+    }
+
+    /// #220: the tag-dropout keys have no CLI flags either.
+    #[test]
+    fn env_layer_reaches_the_tag_dropout_keys() {
+        Jail::expect_with(|jail| {
+            jail.create_file(
+                "tags.yaml",
+                "steps: 10\n\
+                 model:\n  base: synthetic\n\
+                 dataset:\n  path: unused\n  caption_tag_dropout_rate: 0.1\n\
+                 lora: {}\n",
+            )?;
+            let keys = || {
+                let d = resolve_config(&cmd_for("tags.yaml"))
+                    .expect("resolve")
+                    .dataset;
+                (
+                    d.caption_tag_dropout_rate,
+                    d.caption_tag_dropout_variants,
+                    d.caption_keep_tags,
+                )
+            };
+            assert_eq!(keys(), (0.1, 4, 1));
+            jail.set_env("LORACTL_DATASET__CAPTION_TAG_DROPOUT_RATE", "0.4");
+            jail.set_env("LORACTL_DATASET__CAPTION_TAG_DROPOUT_VARIANTS", "8");
+            jail.set_env("LORACTL_DATASET__CAPTION_KEEP_TAGS", "0");
+            assert_eq!(keys(), (0.4, 8, 0));
+            Ok(())
+        });
+    }
+
+    /// `run_with` driven by trainers `select_trainer` never returns, so the
+    /// `plot` renderer's wiring is tested without the real training loop. The
+    /// binary-level half is `tests/plot_wiring.rs`.
+    #[cfg(feature = "plot")]
+    mod plot_wiring {
+        use super::*;
+        use loractl_core::MockTrainer;
+
+        /// A temp `output.dir`, removed on drop.
+        struct OutDir(PathBuf);
+
+        impl OutDir {
+            fn new(tag: &str) -> Self {
+                let dir = std::env::temp_dir()
+                    .join(format!("loractl-run-with-{tag}-{}", std::process::id()));
+                let _ = std::fs::remove_dir_all(&dir);
+                std::fs::create_dir_all(&dir).unwrap();
+                Self(dir)
+            }
+
+            fn config(&self) -> TrainConfig {
+                let mut config: TrainConfig = Figment::from(Yaml::string(YAML)).extract().unwrap();
+                config.output.dir = self.0.clone();
+                config.output.name = "run".into();
+                config
+            }
+
+            fn logged_steps(&self) -> Vec<u64> {
+                let text = std::fs::read_to_string(self.0.join("run.steps.jsonl")).unwrap();
+                text.lines()
+                    .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+                    .map(|v| v["step"].as_u64().unwrap())
+                    .collect()
+            }
+        }
+
+        impl Drop for OutDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        /// Emits the given steps, then finishes or fails.
+        struct Scripted {
+            steps: std::ops::RangeInclusive<u64>,
+            fail: bool,
+        }
+
+        impl Trainer for Scripted {
+            fn train(
+                &mut self,
+                config: &TrainConfig,
+                sink: &mut dyn FnMut(TrainEvent),
+            ) -> Result<PathBuf> {
+                for step in self.steps.clone() {
+                    sink(TrainEvent::Step {
+                        step,
+                        loss: 1.0 / step as f32,
+                        lr: 1e-4,
+                    });
+                }
+                anyhow::ensure!(!self.fail, "scripted failure");
+                let adapter_path = config.output.dir.join("run.safetensors");
+                sink(TrainEvent::Finished {
+                    adapter_path: adapter_path.clone(),
+                });
+                Ok(adapter_path)
+            }
+        }
+
+        #[test]
+        fn a_finished_run_writes_the_curve_beside_the_returned_adapter() {
+            let out = OutDir::new("finished");
+            let adapter = run_with(&mut MockTrainer, &out.config(), &ProgressBar::hidden())
+                .expect("mock run");
+            assert_eq!(adapter, out.0.join("run.safetensors"));
+            assert!(out.0.join("run.curve.png").is_file());
+        }
+
+        #[test]
+        fn a_failed_run_returns_its_error_and_writes_no_curve() {
+            let out = OutDir::new("failed");
+            let mut trainer = Scripted {
+                steps: 1..=2,
+                fail: true,
+            };
+            let err = run_with(&mut trainer, &out.config(), &ProgressBar::hidden())
+                .expect_err("the trainer's error must propagate");
+            assert!(err.to_string().contains("scripted failure"), "{err:#}");
+            assert!(!out.0.join("run.curve.png").exists());
+            assert_eq!(out.logged_steps(), [1, 2]);
+        }
+
+        #[test]
+        fn a_resumed_run_extends_the_step_log() {
+            let out = OutDir::new("resumed");
+            for steps in [1..=4, 5..=6] {
+                let mut trainer = Scripted { steps, fail: false };
+                run_with(&mut trainer, &out.config(), &ProgressBar::hidden()).expect("run");
+            }
+            assert_eq!(out.logged_steps(), [1, 2, 3, 4, 5, 6]);
+        }
     }
 }

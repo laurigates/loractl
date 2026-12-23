@@ -370,7 +370,8 @@ zero-panic vs OOM, not a specific byte count — but the number is quoted
 downstream (README, roadmap, example configs, and since #179 in code —
 `crates/loractl-core/src/envelope.rs` carries it as `MEASURED_PEAK_GB` /
 `MEASURED_HEADROOM_GB` and prints it in the pre-flight advisory), so its basis
-should be pinned on the next probe run.
+should be pinned on the next probe run. *(2026-12-22: `MEASURED_HEADROOM_GB` is
+gone; only the removed dataset-residency half of the advisory used it.)*
 
 Numerics: `tests/block_ckpt.rs` pins the checkpointed loss and **every**
 per-`ParamId` adapter gradient bit-identical to the monolithic path on the

@@ -66,6 +66,11 @@ dataset:
   #                            # [0, 1], default 0 (off); style adapters more
   #                            # than subject adapters. One extra cached
   #                            # conditioning per run.
+  # caption_tag_dropout_rate: 0.2   # (#220) probability that each comma-separated
+  #                                 # tag is missing. Default 0 (off).
+  # caption_tag_dropout_variants: 4 # subsets cached per caption, up to 60 MiB
+  #                                 # each; see the README for the cost
+  # caption_keep_tags: 1            # leading tags that never drop (the trigger)
 
 lora:
   rank: 16

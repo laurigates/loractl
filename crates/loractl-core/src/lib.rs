@@ -98,6 +98,7 @@ pub mod qwen_vae;
 pub mod resume;
 pub mod sample;
 pub mod schedule;
+pub mod tag_dropout;
 pub mod train;
 pub mod training_adapter;
 
