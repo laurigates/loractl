@@ -17,10 +17,14 @@ use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
 use loractl_core::{
     BackendKind, Precision, Quant, TaskKind, TrainConfig, TrainEvent, Trainer, select_trainer,
 };
+use sentry::integrations::tracing::{BreadcrumbLayer, ErrorLayer, SpanLayer};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+use tracing::Level;
+use tracing_subscriber::Layer;
 use tracing_subscriber::prelude::*;
+use tracing_subscriber::registry::LookupSpan;
 use tracing_subscriber::{
     EnvFilter,
     filter::{FilterExt, LevelFilter, filter_fn},
@@ -459,13 +463,11 @@ const CONSOLE_PROBE: &str = "loractl::console_probe";
 /// dropping it flushes any buffered events on exit. Telemetry is a no-op when
 /// `SENTRY_DSN` is unset, so this is always safe to call.
 ///
-/// Two tracing layers are installed:
+/// These tracing layers are installed:
 /// - a `fmt` layer renders human-readable logs, gated by the [`Verbosity`] the
 ///   caller resolved from `-v`/`-q`/`RUST_LOG` (default: warnings and above);
-/// - a Sentry layer forwards `INFO`-and-above tracing events to GlitchTip —
-///   `ERROR` events become issues, `WARN`/`INFO` attach as breadcrumbs for
-///   context — independent of the console filter so telemetry doesn't hinge on
-///   log verbosity.
+/// - [`sentry_layers`] forward to GlitchTip, independent of the console filter
+///   so telemetry doesn't hinge on log verbosity.
 ///
 /// Called *after* `Cli::parse()` (the flags are an input), which is why it is
 /// a separate step from [`run`] rather than something `main` can do first.
@@ -487,11 +489,7 @@ pub fn init_telemetry(verbosity: Verbosity) -> sentry::ClientInitGuard {
 
     tracing_subscriber::registry()
         .with(fmt::layer().with_target(false).with_filter(filter))
-        .with(
-            sentry::integrations::tracing::layer().with_filter(
-                LevelFilter::INFO.and(filter_fn(|meta| meta.target() != CONSOLE_PROBE)),
-            ),
-        )
+        .with(sentry_layers())
         .init();
 
     if guard.is_enabled() {
@@ -501,6 +499,21 @@ pub fn init_telemetry(verbosity: Verbosity) -> sentry::ClientInitGuard {
     }
 
     guard
+}
+
+/// What reaches GlitchTip: `ERROR` events become issues, `WARN`/`INFO` events
+/// attach to the next issue as breadcrumbs, and spans give it a trace. Every
+/// layer ignores [`CONSOLE_PROBE`].
+fn sentry_layers<S>() -> impl Layer<S>
+where
+    S: tracing::Subscriber + for<'a> LookupSpan<'a>,
+{
+    let not_probe = || filter_fn(|meta| meta.target() != CONSOLE_PROBE);
+    let breadcrumb = filter_fn(|meta| matches!(*meta.level(), Level::WARN | Level::INFO));
+    SpanLayer::new()
+        .with_filter(LevelFilter::INFO.and(not_probe()))
+        .and_then(BreadcrumbLayer::new().with_filter(breadcrumb.and(not_probe())))
+        .and_then(ErrorLayer::new().with_filter(LevelFilter::ERROR.and(not_probe())))
 }
 
 /// Parse arguments. Split from [`run`] so `main` can bring telemetry up with
@@ -1165,6 +1178,40 @@ mod tests {
             no_resume: false,
             resume_unfinished: false,
         }
+    }
+
+    /// A layer that stops forwarding fails silently: the run still works and
+    /// the error tracker just stays empty.
+    #[test]
+    fn errors_reach_the_tracker_with_earlier_warnings_attached() {
+        let events = sentry::test::with_captured_events(|| {
+            let subscriber = tracing_subscriber::registry().with(sentry_layers());
+            tracing::subscriber::with_default(subscriber, || {
+                tracing::debug!("too quiet");
+                tracing::info!("loading");
+                tracing::warn!("nearly full");
+                tracing::error!("out of memory");
+                tracing::info!("afterwards");
+            });
+        });
+
+        let [event] = &events[..] else {
+            panic!("one issue, from the error alone: {events:?}");
+        };
+        assert_eq!(event.level, sentry::Level::Error);
+        assert_eq!(event.message.as_deref(), Some("out of memory"));
+        let trail: Vec<_> = event
+            .breadcrumbs
+            .iter()
+            .map(|b| (b.level, b.message.as_deref()))
+            .collect();
+        assert_eq!(
+            trail,
+            [
+                (sentry::Level::Info, Some("loading")),
+                (sentry::Level::Warning, Some("nearly full")),
+            ]
+        );
     }
 
     #[test]
