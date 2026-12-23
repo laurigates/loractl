@@ -66,7 +66,10 @@ output:
   checkpoint_every: 250
   sample_every: 0 # write a validation sample every N steps (0 = disabled)
 
-# Resume (#180). Optional — omitting this block keeps the historical
+# Resume (#180). Diffusion trainer only: with `base: synthetic` (above) or
+# `mnist`, this block does nothing and every run starts over.
+#
+# Optional — omitting this block keeps the historical
 # behaviour: if `{output.dir}/{output.name}.safetensors` already exists it is
 # loaded and training CONTINUES from it.
 #

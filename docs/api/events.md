@@ -278,6 +278,11 @@ it from the `step` events, whose numbering continues rather than restarting.
 Note the consequence for progress: `started.total_steps` is the run's **total**
 target, so a resumed run emits fewer `step` events than that number.
 
+On the diffusion path the final step also emits a `checkpoint`, just before
+`finished`, whatever `checkpoint_every` is: the file is a copy of the final
+adapter that a later, extended run does not overwrite. A rerun that trains no
+steps emits none.
+
 The eighth type is the API-layer terminal event, produced by `loractl-api`
 itself (in `crates/loractl-api/src/state.rs`, not by core) when a run fails —
 whether the trainer returned an error or panicked:
