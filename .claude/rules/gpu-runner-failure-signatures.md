@@ -56,6 +56,12 @@ survives, which is what a failing smoke is read for, and codegen is untouched.
 consecutive failures. `--release` builds were never affected, which is why the
 bench compiled cleanly throughout.
 
+**Test binaries are larger on burn 0.22** (2026-12-23, `line-tables-only`): about
+500 MB each with `cuda`, and the crate has over 70, so building all of them takes
+tens of GB. `just test-cuda` and `just test-wgpu` build only the files that hold
+GPU tests; the five cuda ones leave a 5.3 GB target directory. Do not run
+`cargo test --features cuda` without `--test` on this box.
+
 Since burn 0.22 the `cuda` build also downloads a prebuilt LLVM into
 `~/.local/share/tracel` (320 MB, once per LLVM version). It is outside the target
 directory, so clearing that does not free it, and it needs network access to
