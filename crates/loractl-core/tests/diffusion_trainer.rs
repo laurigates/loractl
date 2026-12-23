@@ -201,14 +201,14 @@ fn tiny_krea2_lora_trains_end_to_end_and_exports_kohya() {
         assert!(keys.contains(&expect.to_string()), "missing key {expect}");
     }
 
-    // Mid-run checkpoints are the SAME kohya export, not just files that
+    // Checkpoints are the SAME kohya export, not just files that
     // exist: each must deserialize to the identical key layout (review — a
     // checkpoint that silently switched to a native/resume format would
     // otherwise pass).
     assert_eq!(
         checkpoints.len(),
-        2,
-        "steps 5 and 10 (12 is the final save)"
+        3,
+        "steps 5 and 10, plus the final step 12: {checkpoints:?}"
     );
     for (step, path) in &checkpoints {
         assert_eq!(
@@ -287,7 +287,8 @@ fn tiny_krea2_lora_trains_end_to_end_and_exports_kohya() {
         "the portrait must be bucketed apart from the square images: {buckets}"
     );
 
-    // Each checkpoint records ITS OWN step, and does not claim a finish time.
+    // Each checkpoint records ITS OWN step. Only the final step's snapshot
+    // claims a finish time.
     for (step, path) in &checkpoints {
         let meta = read_metadata(path).expect("checkpoints carry a header too");
         assert_eq!(
@@ -299,9 +300,10 @@ fn tiny_krea2_lora_trains_end_to_end_and_exports_kohya() {
             meta.get("ss_max_train_steps"),
             Some(STEPS.to_string().as_str())
         );
-        assert!(
-            meta.get("ss_training_finished_at").is_none(),
-            "a mid-run checkpoint must not claim the run finished"
+        assert_eq!(
+            meta.get("ss_training_finished_at").is_some(),
+            *step == STEPS,
+            "only the final step's snapshot claims the run finished (step {step})"
         );
     }
 
@@ -480,8 +482,8 @@ fn tiny_krea2_fp8_checkpoint_override_trains_e2e() {
     );
     assert_eq!(
         checkpoints.len(),
-        1,
-        "step 5 (6 is the final save): {checkpoints:?}"
+        2,
+        "step 5, plus the final step 6: {checkpoints:?}"
     );
 
     // The override actually took: fp8 quantization perturbs the weights, so
