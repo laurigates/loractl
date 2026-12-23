@@ -302,8 +302,25 @@ fn the_final_step_snapshot_survives_extending_the_run() {
 
     // Extending replaces the final export and leaves the snapshot alone.
     run(&config(dir.clone(), dataset.clone(), BASE + 1));
-    assert_ne!(tensor_f32(&adapter, PROBE), trained);
+    let extended = tensor_f32(&adapter, PROBE);
+    assert_ne!(extended, trained);
     assert_eq!(tensor_f32(&snapshot, PROBE), trained);
+    // ...and the extended run keeps its own final step the same way.
+    let second = dir.join("checkpoint-3.safetensors");
+    assert_eq!(tensor_f32(&second, PROBE), extended);
+    assert_eq!(
+        read_metadata(&second).unwrap(),
+        read_metadata(&adapter).unwrap()
+    );
+
+    // What a kill between the snapshot and the final file leaves: the old final
+    // file behind a finished checkpoint. Resuming that one completes the run.
+    std::fs::copy(&snapshot, &adapter).unwrap();
+    let mut killed = config(dir.clone(), dataset.clone(), BASE + 1);
+    killed.resume.from = Some(second.clone());
+    let (steps, _, _) = run(&killed);
+    assert!(steps.is_empty());
+    assert_eq!(tensor_f32(&adapter, PROBE), extended);
 
     // The snapshot is a complete resume source: weights and optimizer state.
     let mut again = config(out.0.join("again"), dataset.clone(), BASE + 1);
@@ -325,9 +342,8 @@ fn the_final_step_snapshot_survives_extending_the_run() {
 ///
 /// The final export is only ever written with a finish timestamp, so an
 /// unfinished file there means a checkpoint was copied into place (exactly the
-/// recovery workflow the issue describes) or a write was interrupted. Refusing
-/// costs one flag; not refusing costs a run that silently trains on a file
-/// nobody chose.
+/// recovery workflow the issue describes). Refusing costs one flag; not
+/// refusing costs a run that silently trains on a file nobody chose.
 #[test]
 fn an_unfinished_auto_target_is_refused_by_name_with_a_documented_way_through() {
     const BASE: u64 = 4;
@@ -498,12 +514,10 @@ fn a_corrupt_resume_source_is_refused_by_tensor_name() {
 /// The asymmetry is what makes this worth its own test. `import_adapters`
 /// guards the weights, so a corrupt adapter dies at the read with the tensor
 /// named. A corrupt moment restores cleanly, poisons the first update, and the
-/// run dies one step later inside `check_step_loss` — whose message blames f16
-/// range unconditionally (`.claude/rules/gpu-runner-failure-signatures.md`),
-/// sending the operator to `compute.precision` instead of to this file. The
-/// source is reachable: `save_optimizer_state` writes in place with no
-/// temp-and-rename, so an interrupted write leaves a structurally valid file
-/// with garbage in it.
+/// run dies one step later inside `check_step_loss`, which can only suggest the
+/// hyperparameters or the device and not this file.
+/// (A *truncated* sidecar is a different failure: it does not parse. See
+/// `a_rewrite_never_touches_the_previous_artifacts_in_place`.)
 #[test]
 fn a_corrupt_optimizer_sidecar_is_refused_by_key() {
     const BASE: u64 = 2;
@@ -535,6 +549,297 @@ fn a_corrupt_optimizer_sidecar_is_refused_by_key() {
     // Named as the sidecar, not as the adapter: the whole point is that the
     // operator is sent to the right file.
     assert!(message.contains("sidecar"), "{message}");
+}
+
+/// The final export of a resumed run replaces the file it resumed from, so
+/// both artifacts must be written beside the old ones and renamed into place:
+/// an interrupted in-place write would lose the only finished adapter.
+///
+/// A hard link to each old artifact is the detector. A rename gives the path a
+/// new inode and leaves the link's contents alone; a truncating write goes
+/// through to the link.
+#[test]
+fn a_rewrite_never_touches_the_previous_artifacts_in_place() {
+    const BASE: u64 = 2;
+    let _lock = TRAIN_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let out = TempDir::new("resume-atomic");
+    let dataset = staged_dataset(&out);
+    let dir = out.0.join("out");
+    run(&config(dir.clone(), dataset.clone(), BASE));
+
+    let artifacts = ["krea2-lora.safetensors", "krea2-lora.optim.safetensors"];
+    let before: Vec<Vec<u8>> = artifacts
+        .iter()
+        .map(|name| {
+            std::fs::hard_link(dir.join(name), out.0.join(name)).unwrap();
+            std::fs::read(dir.join(name)).unwrap()
+        })
+        .collect();
+
+    run(&config(dir.clone(), dataset.clone(), BASE + 1));
+    for (name, before) in artifacts.iter().zip(&before) {
+        assert_eq!(
+            &std::fs::read(out.0.join(name)).unwrap(),
+            before,
+            "{name} was rewritten in place"
+        );
+        assert_ne!(&std::fs::read(dir.join(name)).unwrap(), before, "{name}");
+    }
+
+    // A short sidecar is a parse error, not a silently partial restore.
+    let sidecar = dir.join(artifacts[1]);
+    let bytes = std::fs::read(&sidecar).unwrap();
+    std::fs::write(&sidecar, &bytes[..bytes.len() - 1]).unwrap();
+    let err = DiffusionTrainer
+        .train(&config(dir, dataset, BASE + 2), &mut |_| {})
+        .expect_err("a truncated sidecar must not be resumed from");
+    let message = format!("{err:#}");
+    assert!(message.contains("parsing optimizer state"), "{message}");
+}
+
+/// `resume.auto` finds its source by name, so a second, unrelated config with
+/// the same (often default) output would continue and overwrite the first run's
+/// adapter. It is refused, and the file is left as it was.
+///
+/// The controls share the one trained adapter: a dataset that only grew still
+/// resumes, a run with nothing left to train rewrites nothing, and naming the
+/// file explicitly is a statement of intent.
+#[test]
+fn auto_resume_refuses_an_adapter_from_another_run() {
+    const BASE: u64 = 2;
+    let _lock = TRAIN_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let out = TempDir::new("resume-foreign");
+    let dataset = staged_dataset(&out);
+    let dir = out.0.join("out");
+    let own = config(dir.clone(), dataset.clone(), BASE);
+    let (_, _, adapter) = run(&own);
+    let trained = std::fs::read(&adapter).unwrap();
+
+    let refuse = |cfg: &TrainConfig, needle: &str| {
+        let mut events = 0;
+        let err = DiffusionTrainer
+            .train(cfg, &mut |_| events += 1)
+            .expect_err("another run's adapter must be refused");
+        let message = format!("{err:#}");
+        assert!(message.contains(needle), "{needle}: {message}");
+        assert_eq!(events, 0, "refused before the encode phase");
+        assert_eq!(std::fs::read(&adapter).unwrap(), trained, "{needle}");
+        message
+    };
+
+    let cats = out.0.join("cats");
+    fork_state(&dataset, &cats);
+    let message = refuse(
+        &config(dir.clone(), cats, BASE),
+        "its dataset is dataset and this run's is cats",
+    );
+    assert!(message.contains("--no-resume"), "{message}");
+    assert!(
+        message.contains(&format!("--resume {}", adapter.display())),
+        "{message}"
+    );
+
+    let mut turbo = own.clone();
+    turbo.model.variant = ModelVariant::Krea2Turbo;
+    refuse(
+        &turbo,
+        "trained on tiny-krea2 and this run uses krea-2-turbo",
+    );
+
+    let mut narrower = own.clone();
+    narrower.lora.targets[0].pattern = r"blocks\.0\.attn\.wq$".into();
+    refuse(
+        &narrower,
+        "it trains 13 sites that lora.targets here does not match",
+    );
+
+    // Naming the file skips the provenance check, but a narrower site set would
+    // still drop trained weights. Refused as early as the automatic path.
+    narrower.resume.from = Some(adapter.clone());
+    narrower.output.dir = out.0.join("narrower");
+    refuse(&narrower, "it trains 13 sites");
+
+    // Control: one more image in the same folder, and the same model under
+    // another file name. Both continue; nothing is left to train, so the file
+    // stays byte-identical instead of being restamped by this config.
+    let first_image = std::fs::read_dir(&dataset)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.extension().is_some_and(|e| e == "png"))
+        .expect("a fixture image");
+    std::fs::copy(&first_image, dataset.join("added.png")).unwrap();
+    std::fs::write(dataset.join("added.txt"), "an added image").unwrap();
+    let renamed = out.0.join("raw-fp8.safetensors");
+    std::fs::copy(Path::new(BUNDLE).join("raw.safetensors"), &renamed).unwrap();
+    let mut grown = own.clone();
+    grown.model.denoiser = Some(renamed);
+    let mut warnings = Vec::new();
+    let mut steps = 0;
+    let mut started = false;
+    DiffusionTrainer
+        .train(&grown, &mut |event| match event {
+            TrainEvent::Started { .. } => started = true,
+            TrainEvent::Warning { message } => {
+                assert!(started, "warnings follow `started`: {message}");
+                warnings.push(message);
+            }
+            TrainEvent::Step { .. } => steps += 1,
+            TrainEvent::Phase { .. } => {
+                assert!(!warnings.is_empty(), "the file-name warning comes first");
+            }
+            _ => {}
+        })
+        .expect("a grown dataset still resumes");
+    assert_eq!(steps, 0);
+    assert_eq!(std::fs::read(&adapter).unwrap(), trained);
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.contains("raw.safetensors") && w.contains("raw-fp8.safetensors")),
+        "{warnings:?}"
+    );
+    assert!(
+        warnings.iter().any(|w| w.contains("trains nothing")),
+        "{warnings:?}"
+    );
+
+    // An explicit source into another directory has an output to write even
+    // when there is nothing to train.
+    let mut copy = own.clone();
+    copy.resume.from = Some(adapter);
+    copy.output.dir = out.0.join("copy");
+    // Fewer steps than the source has: its own count is what gets recorded.
+    copy.steps = 1;
+    let (steps, _, copied) = run(&copy);
+    assert!(steps.is_empty());
+    assert_eq!(
+        read_metadata(&copied).unwrap().get("ss_steps"),
+        Some("2"),
+        "the destination is written"
+    );
+}
+
+/// A crash leaves checkpoints and no final artifact. Re-running the same
+/// command used to train from step 1 in silence and overwrite them.
+#[test]
+fn rerunning_an_interrupted_run_is_refused_before_it_overwrites_its_checkpoints() {
+    let _lock = TRAIN_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let out = TempDir::new("resume-interrupted");
+    let dataset = staged_dataset(&out);
+    let dir = out.0.join("out");
+    let mut cfg = config(dir.clone(), dataset, 3);
+    cfg.output.checkpoint_every = 1;
+    run(&cfg);
+    // What a kill during step 3 leaves behind.
+    for name in ["krea2-lora", "checkpoint-3"] {
+        std::fs::remove_file(dir.join(format!("{name}.safetensors"))).unwrap();
+        std::fs::remove_file(dir.join(format!("{name}.optim.safetensors"))).unwrap();
+    }
+    let checkpoint = dir.join("checkpoint-2.safetensors");
+    let before = std::fs::read(&checkpoint).unwrap();
+
+    let mut events = 0;
+    let err = DiffusionTrainer
+        .train(&cfg, &mut |_| events += 1)
+        .expect_err("starting over would overwrite the checkpoints");
+    let message = format!("{err:#}");
+    assert!(
+        message.contains(&format!("--resume {}", checkpoint.display())),
+        "{message}"
+    );
+    assert_eq!(events, 0, "refused before the encode phase");
+    assert_eq!(std::fs::read(&checkpoint).unwrap(), before);
+
+    // The command the message names finishes the run.
+    cfg.resume.from = Some(checkpoint);
+    let (steps, _, _) = run(&cfg);
+    assert_eq!(steps, vec![3]);
+}
+
+/// A run trained in sessions is the run trained in one go: same losses at the
+/// same steps, same final weights.
+///
+/// Every start used to reseed one RNG, so each resumed segment repeated the
+/// timesteps and noise of the one before it. The draws are now a function of
+/// the global step, and with the moments restored nothing else differs.
+#[test]
+fn a_run_resumed_twice_matches_the_uninterrupted_run() {
+    let _lock = TRAIN_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let out = TempDir::new("resume-exact");
+    let dataset = staged_dataset(&out);
+    let losses = |dir: &str, steps: u64| {
+        let mut losses = Vec::new();
+        let adapter = DiffusionTrainer
+            .train(
+                &config(out.0.join(dir), dataset.clone(), steps),
+                &mut |event| {
+                    if let TrainEvent::Step { step, loss, .. } = event {
+                        losses.push((step, loss));
+                    }
+                },
+            )
+            .expect("the run completes");
+        (losses, adapter)
+    };
+
+    let (whole, whole_adapter) = losses("whole", 6);
+    let first = losses("sessions", 2).0;
+    let second = losses("sessions", 4).0;
+    let (third, sessions_adapter) = losses("sessions", 6);
+
+    assert_eq!([first, second, third].concat(), whole);
+    assert_eq!(
+        tensor_f32(&sessions_adapter, PROBE),
+        tensor_f32(&whole_adapter, PROBE)
+    );
+}
+
+/// The other half of the test above, which a trainer that drew the same values
+/// at every step would also pass. A learning rate too small to move the weights
+/// leaves the draws as the only difference between two steps on one batch.
+#[test]
+fn each_step_on_the_same_batch_gets_its_own_draws() {
+    let _lock = TRAIN_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let out = TempDir::new("resume-fresh-draws");
+    let dataset = staged_dataset(&out);
+    let mut cfg = config(out.0.join("out"), dataset, 4);
+    cfg.optim.lr = 1e-30;
+    let mut losses = Vec::new();
+    DiffusionTrainer
+        .train(&cfg, &mut |event| {
+            if let TrainEvent::Step { loss, .. } = event {
+                losses.push(loss);
+            }
+        })
+        .expect("the run completes");
+    // `lora_up` stays zero at this rate, so the loss depends only on the data
+    // and the draws, and the draws must follow the run's seed.
+    let mut reseeded = cfg.clone();
+    reseeded.seed = 43;
+    reseeded.steps = 1;
+    reseeded.output.dir = out.0.join("reseeded");
+    let mut other = Vec::new();
+    DiffusionTrainer
+        .train(&reseeded, &mut |event| {
+            if let TrainEvent::Step { loss, .. } = event {
+                other.push(loss);
+            }
+        })
+        .expect("the run completes");
+    assert_ne!(losses[0], other[0], "the seed reaches the draws");
+    // Four images at batch 2: steps 1 and 3 train one batch, 2 and 4 the other.
+    assert_ne!(losses[0], losses[2], "{losses:?}");
+    assert_ne!(losses[1], losses[3], "{losses:?}");
 }
 
 /// `resume.auto: false` (`--no-resume`) forces a fresh start into a directory

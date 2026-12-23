@@ -23,10 +23,10 @@ anchors:
     at:
       - crates/loractl-core/src/export.rs > export_adapters
       - crates/loractl-core/src/export.rs > import_adapters
-    hash: 2:7569189f1def
+    hash: 2:8ca83d410bb5
     id: c_18c63b4af1e172780002
-    verified_at: 2026-08-26T11:54:29Z
-    verified_commit: 649acfffdace4b49b9eaf50839bba3cf22bf909e
+    verified_at: 2026-12-22T20:31:33Z
+    verified_commit: 711ec8a32eee834853a837d8aea536f80fb379d4
 refs: []
 ---
 

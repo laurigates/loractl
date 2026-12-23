@@ -72,12 +72,12 @@
 
 use crate::adapters::{LoraAdapters, build_adapters, validate_targets};
 use crate::config::{
-    BackendKind, ModelConfig, ModelVariant, Precision, Quant, TaskKind, TrainConfig,
+    BackendKind, ComputeConfig, ModelConfig, ModelVariant, Precision, Quant, TaskKind, TrainConfig,
 };
 use crate::dataset::{CaptionDropout, plan_dataset, plan_for_step, prepare_dataset};
 use crate::event::{PhaseCounters, PhaseName, TrainEvent};
 use crate::export::{ExportFormat, export_adapters, import_adapters};
-use crate::flow::{interpolate, resolve_shift, sample_timesteps, velocity_target};
+use crate::flow::{interpolate, resolve_shift, velocity_target};
 use crate::fp8::WeightFile;
 use crate::mmdit::{BaseLinear, Mmdit, MmditConfig, krea2_positions, patchify};
 use crate::quant::{QuantBackend, quant_value, quantize_linear_weight_chunked};
@@ -88,9 +88,9 @@ use anyhow::{Context, Result, anyhow, bail};
 use burn::backend::{Autodiff, NdArray};
 use burn::module::{AutodiffModule, Module, Param};
 use burn::optim::{AdamWConfig, GradientsParams, Optimizer};
-use burn::tensor::backend::AutodiffBackend;
+use burn::tensor::backend::{AutodiffBackend, ExecutionError};
 use burn::tensor::quantization::QuantValue;
-use burn::tensor::{DType, Distribution, Element, ElementConversion, Tensor};
+use burn::tensor::{DType, Element, ElementConversion, Tensor};
 use burn_store::{
     KeyRemapper, ModuleAdapter, ModuleSnapshot, PyTorchToBurnAdapter, SafetensorsStore,
     TensorSnapshot, TensorSnapshotError,
@@ -277,6 +277,10 @@ const INITIAL_LOSS_SCALE: f32 = 16384.0;
 const MAX_LOSS_SCALE: f32 = 65536.0;
 /// See [`INITIAL_LOSS_SCALE`].
 const MIN_LOSS_SCALE: f32 = 1.0;
+/// Consecutive skipped updates at [`MIN_LOSS_SCALE`] that end the run. Above the
+/// floor a skip lowers the scale and may cure the next step; at the floor there
+/// is nothing left to lower.
+const MAX_SKIPS_AT_MIN_SCALE: u32 = 10;
 /// Clean steps before the scale doubles.
 const SCALE_GROWTH_INTERVAL: u32 = 50;
 
@@ -468,8 +472,17 @@ impl Trainer for DiffusionTrainer {
         // is discarded. Without it a typo'd `resume.from`, or an unfinished
         // artifact at the auto path, would not surface until after the dataset
         // encode and a multi-gigabyte MMDiT load — minutes on the real model,
-        // for an error that is a config read and two file stats.
-        crate::resume::plan_resume(&config.resume, &config.output)?;
+        // for an error that is a config read and one small file.
+        let plan = crate::resume::plan_resume(&config.resume, &config.output)?;
+        let resume_note = match &plan {
+            Some(plan) => {
+                let denoiser = denoiser_path(&config.model, Path::new(&config.model.base));
+                let file = denoiser.file_name().map(|n| n.to_string_lossy());
+                crate::resume::check_same_run(plan, config, file.as_deref())?
+            }
+            None => None,
+        };
+        let newer_note = crate::resume::refuse_newer_checkpoint(config, plan.as_ref())?;
 
         // The same check runs again where each file is loaded, which is after
         // the dataset encode. A missing file is left to that load to report.
@@ -490,6 +503,9 @@ impl Trainer for DiffusionTrainer {
         sink(TrainEvent::Started {
             total_steps: config.steps.max(1),
         });
+        for message in [resume_note, newer_note].into_iter().flatten() {
+            sink(TrainEvent::Warning { message });
+        }
         std::fs::create_dir_all(&config.output.dir)
             .with_context(|| format!("creating output dir {}", config.output.dir.display()))?;
 
@@ -1363,6 +1379,90 @@ pub fn load_quant_module<B: burn::tensor::backend::Backend>(
     Ok(module)
 }
 
+/// Name the reading and the step in an error the device reported.
+///
+/// A read returns every error the backend recorded since the last one, so this
+/// is where a failed launch ends the run.
+fn checked_read<T>(read: Result<T, ExecutionError>, what: &str, step: u64) -> Result<T> {
+    read.map_err(|err| {
+        anyhow!(
+            "{what} could not be read at step {step}: the device reported an error, so \
+             this step did not compute: {err}"
+        )
+    })
+}
+
+/// Read a one-element tensor back to the host. This drains the device queue.
+fn read_scalar<B: burn::tensor::backend::Backend>(
+    tensor: Tensor<B, 1>,
+    what: &str,
+    step: u64,
+) -> Result<f32> {
+    checked_read(tensor.try_into_scalar(), what, step).map(|value| value.elem())
+}
+
+/// What to check first when a loss or gradient is non-finite, for the precision
+/// and backend this run uses.
+fn non_finite_advice(compute: &ComputeConfig) -> &'static str {
+    match (compute.precision, compute.backend) {
+        (Precision::F16, _) => {
+            "compute.precision is f16, so a value most likely exceeded f16's range; try f32"
+        }
+        (_, BackendKind::Ndarray) => {
+            "Check optim.lr and the other hyperparameters (optim.weight_decay, lora.alpha, \
+             lora.dropout), then the model files and the dataset cache for bad values"
+        }
+        _ => {
+            "First check whether another process holds GPU memory (`nvidia-smi`): failed \
+             allocations leave `Memory page N doesn't exist` lines above this message and \
+             turn the numbers into garbage. Otherwise check optim.lr and the other \
+             hyperparameters (optim.weight_decay, lora.alpha, lora.dropout)"
+        }
+    }
+}
+
+/// The warning for an update skipped over non-finite gradients. On f16 this is
+/// the loss scale working as designed; on any other precision it is a symptom,
+/// so the advice goes with it.
+fn skipped_update_message(step: u64, loss_scale: f32, compute: &ComputeConfig) -> String {
+    let skipped = format!("update skipped, loss scale now {loss_scale}");
+    match compute.precision {
+        Precision::F16 => format!("step {step}: non-finite f16 gradients — {skipped}"),
+        _ => format!(
+            "step {step}: non-finite gradients — {skipped}. {}",
+            non_finite_advice(compute)
+        ),
+    }
+}
+
+/// Refuse to write an artifact once AdamW's state holds a NaN or an infinity.
+///
+/// A finite gradient whose square overflows leaves an infinite second moment.
+/// Every later update of that weight is then zero, while the loss and the
+/// gradients stay finite and no update is skipped.
+///
+/// f16 is exempt. There a gradient overflows when squared from 256 on, far
+/// below what the loss scale admits, so single frozen weights are expected and
+/// the rest still trains.
+fn check_optimizer_state<AB: AutodiffBackend>(
+    optim: &crate::resume::LoraOptimizer<AB>,
+    set: &LoraAdapters<AB>,
+    step: u64,
+    compute: &ComputeConfig,
+) -> Result<()> {
+    if compute.precision == Precision::F16 {
+        return Ok(());
+    }
+    if let Some((key, bad)) = crate::resume::non_finite_moment(optim, set) {
+        bail!(
+            "the optimizer state {key} contains {bad} at step {step}, so that weight can \
+             no longer be trained, and the adapter was not written. {}",
+            non_finite_advice(compute)
+        );
+    }
+    Ok(())
+}
+
 /// The per-step loss invariants, shared by both step arms (block-checkpointed
 /// and monolithic) since both report the same MSE, `mean(diff²)`. A healthy
 /// value is finite **and** non-negative; each violation is a different bug and
@@ -1385,13 +1485,17 @@ pub fn load_quant_module<B: burn::tensor::backend::Backend>(
 ///   negative MSE is that corruption becoming visible. Bail instead of
 ///   training on it, and instead of exporting an adapter from it.
 ///
+/// An error cubecl *records* ends the run earlier, at the loss readback
+/// ([`checked_read`]). A swallowed panic is not recorded in cubecl 0.10, and
+/// `Backend::sync` returns `Ok` after one, so these checks are the only signal
+/// for it inside a run (ADR-0005, Addendum 4).
+///
 /// [ADR-0005]: ../../../docs/adrs/0005-int4-training-vram-bound.md
-fn check_step_loss(loss_value: f32, step: u64) -> Result<()> {
+fn check_step_loss(loss_value: f32, step: u64, compute: &ComputeConfig) -> Result<()> {
     if !loss_value.is_finite() {
         bail!(
-            "non-finite loss ({loss_value}) at step {step} — numeric overflow. \
-             With compute.precision: f16 this means an activation exceeded \
-             f16's range; try f32, or report the model/config combination"
+            "non-finite loss ({loss_value}) at step {step}. {}",
+            non_finite_advice(compute)
         );
     }
     if loss_value < 0.0 {
@@ -1422,6 +1526,8 @@ fn run_diffusion<AB: AutodiffBackend + QuantBackend>(
 where
     AB::InnerBackend: QuantBackend,
 {
+    // Seeds the adapter init and LoRA dropout. Timesteps and noise come from
+    // `crate::draws`, which is keyed by the step.
     AB::seed(&device, config.seed);
 
     let total = config.steps.max(1);
@@ -1642,12 +1748,7 @@ where
     // (slow) model load, so it times the training loop rather than the setup.
     let started_at = crate::metadata::unix_now();
     let dataset_facts = crate::metadata::DatasetFacts {
-        name: config
-            .dataset
-            .path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "dataset".to_string()),
+        name: crate::metadata::dataset_name(&config.dataset.path),
         entries: &prepared.entries,
         buckets: &prepared.buckets,
         batches_per_epoch: plans.len(),
@@ -1676,7 +1777,9 @@ where
         .init::<AB, LoraAdapters<AB>>();
     let mut loss_scale = INITIAL_LOSS_SCALE;
     let mut clean_streak = 0u32;
-    let checkpoint_every = config.output.checkpoint_every.max(1);
+    let mut skips_at_min_scale = 0u32;
+    let mut updates_applied = 0u64;
+    let checkpoint_every = config.output.checkpoint_every;
 
     // Optimizer state must be loaded AFTER `import_adapters`, which replaces
     // every factor and so mints fresh `ParamId`s — the ids the optimizer will
@@ -1697,7 +1800,13 @@ where
             None => None,
         };
         sink(TrainEvent::Warning {
-            message: crate::resume::resume_message(plan, resume_deltas, restored.as_ref(), total),
+            message: crate::resume::resume_message(
+                plan,
+                resume_deltas,
+                restored.as_ref(),
+                config.lora.dropout,
+                total,
+            ),
         });
         if let Some(message) =
             crate::resume::schedule_horizon_warning(plan, &config.optim.schedule, total)
@@ -1738,8 +1847,15 @@ where
         // The M8 objective over the cached latents. Under `flow.shift_mode:
         // resolution` the sampler's shift follows this batch's bucket —
         // `exp(μ(gh·gw))`, ai-toolkit's Krea 2 dynamic shifting (#84).
-        let t = sample_timesteps::<AB>(b, resolve_shift(config.flow, gh * gw), &device);
-        let eps = Tensor::<AB, 4>::random([b, z, h, w], Distribution::Normal(0.0, 1.0), &device);
+        // Both draws are keyed by the GLOBAL step, so a resumed run gets the
+        // ones the uninterrupted run would have used.
+        let (t, eps) = crate::draws::step_draws::<AB>(
+            config.seed,
+            step,
+            [b, z, h, w],
+            resolve_shift(config.flow, gh * gw),
+            &device,
+        );
         let x0 = batch.latents.clone();
         let xt = interpolate(
             x0.clone().reshape([b, flat]),
@@ -1773,7 +1889,7 @@ where
             // carries every adapter grad by ParamId, exactly what
             // from_grads produces.
             crate::probe::phase("FORWARD_START", step);
-            let (loss_value, grads) = crate::block_ckpt::checkpointed_step::<AB>(
+            let stepped = crate::block_ckpt::checkpointed_step::<AB>(
                 mmdit_inner,
                 &set,
                 img_tokens.inner(),
@@ -1784,8 +1900,9 @@ where
                 target.inner(),
                 loss_scale,
             );
+            let (loss_value, grads) = checked_read(stepped, "the loss", step)?;
             crate::probe::phase("BACKWARD_END", step);
-            check_step_loss(loss_value, step)?;
+            check_step_loss(loss_value, step, &config.compute)?;
             sink(TrainEvent::Step {
                 step,
                 loss: loss_value,
@@ -1805,13 +1922,13 @@ where
 
             let diff = pred - target;
             let loss = diff.clone().mul(diff).mean();
-            let loss_value: f32 = loss.clone().into_scalar().elem();
-            // The into_scalar above synced the device, so the forward is truly
+            let loss_value = read_scalar(loss.clone(), "the loss", step)?;
+            // The readback above synced the device, so the forward is truly
             // complete here — a meaningful ledger boundary.
             crate::probe::phase("FORWARD_END", step);
             // Checked BEFORE backward on this arm: a poisoned loss is not worth
             // spending a backward pass on.
-            check_step_loss(loss_value, step)?;
+            check_step_loss(loss_value, step, &config.compute)?;
             sink(TrainEvent::Step {
                 step,
                 loss: loss_value,
@@ -1837,7 +1954,9 @@ where
         // gradient (Inf/NaN propagate through the abs-sum). Non-finite ⇒
         // the scaled backward overflowed f16 — skip this update, halve the
         // scale, and continue; the loss itself was finite, so the run is
-        // healthy. Identity-cost on f32 backends (always finite).
+        // healthy. Identity-cost on f32 backends (always finite). The read
+        // also reports a device error from the backward; the env var that
+        // skips this check skips that too.
         let grads_finite = if std::env::var_os("LORACTL_SKIP_GRAD_CHECK").is_some() {
             true
         } else {
@@ -1853,12 +1972,16 @@ where
                     }
                 }
             }
-            acc.map(|a| a.into_scalar().elem::<f32>().is_finite())
-                .unwrap_or(true)
+            match acc {
+                Some(sum) => read_scalar(sum, "the gradient sum", step)?.is_finite(),
+                None => true,
+            }
         };
 
         if grads_finite {
             set = optim.step(lr, set, grads);
+            updates_applied += 1;
+            skips_at_min_scale = 0;
             clean_streak += 1;
             if clean_streak >= SCALE_GROWTH_INTERVAL && loss_scale < MAX_LOSS_SCALE {
                 loss_scale = (loss_scale * 2.0).min(MAX_LOSS_SCALE);
@@ -1866,18 +1989,27 @@ where
             }
         } else {
             clean_streak = 0;
+            if loss_scale <= MIN_LOSS_SCALE {
+                skips_at_min_scale += 1;
+            }
             loss_scale = (loss_scale / 2.0).max(MIN_LOSS_SCALE);
             sink(TrainEvent::Warning {
-                message: format!(
-                    "step {step}: non-finite f16 gradients — update skipped, \
-                     loss scale halved to {loss_scale}"
-                ),
+                message: skipped_update_message(step, loss_scale, &config.compute),
             });
+            if skips_at_min_scale >= MAX_SKIPS_AT_MIN_SCALE {
+                bail!(
+                    "step {step}: the last {skips_at_min_scale} updates were skipped for \
+                     non-finite gradients with the loss scale already at its minimum \
+                     ({MIN_LOSS_SCALE}), so the run cannot recover. {}",
+                    non_finite_advice(&config.compute)
+                );
+            }
         }
 
         crate::probe::phase("STEP_END", step);
 
-        if step % checkpoint_every == 0 && step != total {
+        if checkpoint_every > 0 && step % checkpoint_every == 0 && step != total {
+            check_optimizer_state(&optim, &set, step, &config.compute)?;
             let path = config
                 .output
                 .dir
@@ -1902,6 +2034,16 @@ where
             .with_context(|| format!("writing optimizer state at step {step}"))?;
             sink(TrainEvent::Checkpoint { step, path });
         }
+    }
+
+    // A zero-step resume runs no step and is not a failure. A warmup step at
+    // rate 0 counts as applied.
+    if start_step <= total && updates_applied == 0 {
+        bail!(
+            "every step of this run ({start_step}..={total}) had its update skipped for \
+             non-finite gradients, so nothing was trained and no adapter was exported. {}",
+            non_finite_advice(&config.compute)
+        );
     }
 
     // The final artifact IS the interop artifact: a kohya-ss export, carrying
@@ -1933,17 +2075,25 @@ where
         )
         .with_context(|| format!("writing the final optimizer state for {}", path.display()))
     };
-    save_final(&adapter_path)?;
     // A resumed run overwrites `adapter_path`, so the final step is also kept
-    // under its step number. A rerun that trained no steps has nothing new to
-    // keep.
+    // under its step number. It is written first: a kill between the two then
+    // leaves a finished file to resume from. A rerun that trained no steps has
+    // nothing new to keep.
     if start_step <= total {
+        check_optimizer_state(&optim, &set, steps_done, &config.compute)?;
         let path = config
             .output
             .dir
             .join(format!("checkpoint-{total}.safetensors"));
         save_final(&path)?;
         sink(TrainEvent::Checkpoint { step: total, path });
+    }
+    // A run that trained nothing has nothing to add to the file it resumed
+    // from, so that file keeps the header of the run that did train it. A
+    // `resume.from` into another path still writes its output.
+    let unchanged = start_step > total && plan.is_some_and(|p| p.source_is(&adapter_path));
+    if !unchanged {
+        save_final(&adapter_path)?;
     }
     sink(TrainEvent::Finished {
         adapter_path: adapter_path.clone(),
@@ -2399,7 +2549,125 @@ mod phase_cadence_tests {
 
 #[cfg(test)]
 mod step_loss_tests {
-    use super::check_step_loss;
+    use super::skipped_update_message;
+    use crate::config::{BackendKind, ComputeConfig, Precision};
+
+    fn check_step_loss(loss: f32, step: u64) -> anyhow::Result<()> {
+        super::check_step_loss(loss, step, &ComputeConfig::default())
+    }
+
+    /// The device's own reason must survive into the run's error, next to what
+    /// was being read and when. `ndarray` never returns a read error, so the
+    /// failure is built by hand.
+    #[test]
+    fn a_device_error_at_a_readback_names_the_reading_the_step_and_the_reason() {
+        let failed: Result<f32, _> = Err(burn::tensor::backend::ExecutionError::WithContext {
+            reason: "Memory page 0 doesn't exist".into(),
+        });
+        let msg = super::checked_read(failed, "the loss", 12)
+            .expect_err("a failed read is not a value")
+            .to_string();
+        for expected in ["the loss", "step 12", "Memory page 0 doesn't exist"] {
+            assert!(msg.contains(expected), "{expected:?} missing from: {msg}");
+        }
+
+        let healthy = burn::tensor::Tensor::<burn::backend::NdArray, 1>::from_floats(
+            [0.25],
+            &Default::default(),
+        );
+        assert_eq!(super::read_scalar(healthy, "the loss", 1).unwrap(), 0.25);
+    }
+
+    /// One overflowed second moment is fatal where it means divergence, and
+    /// ordinary at f16, whose range a squared gradient leaves from 256 on.
+    #[test]
+    fn a_non_finite_optimizer_state_is_refused_except_at_f16() {
+        use burn::optim::{AdamWConfig, GradientsParams, Optimizer};
+        type AB = burn::backend::Autodiff<burn::backend::NdArray>;
+        let device = Default::default();
+        let lora = crate::config::LoraConfig {
+            targets: vec![crate::config::TargetSpec {
+                pattern: r"blocks\.0\.attn\.wq$".into(),
+                rank: None,
+                alpha: None,
+            }],
+            ..Default::default()
+        };
+        let sites = crate::mmdit::MmditConfig::tiny_krea2().injectable_sites();
+        let state = |grad: f32| {
+            let set = crate::adapters::build_adapters::<AB>(&sites, &lora, &device)
+                .expect("targets match");
+            let up = &set.deltas[0].lora_b.weight;
+            let mut grads = GradientsParams::new();
+            grads.register(
+                up.id,
+                burn::tensor::Tensor::<burn::backend::NdArray, 2>::full(up.dims(), grad, &device),
+            );
+            let mut optim = AdamWConfig::new().init::<AB, crate::adapters::LoraAdapters<AB>>();
+            let set = optim.step(1e-3, set, grads);
+            (optim, set)
+        };
+        let check = |(optim, set): &(_, _), precision| {
+            let compute = ComputeConfig {
+                precision,
+                ..ComputeConfig::default()
+            };
+            super::check_optimizer_state::<AB>(optim, set, 9, &compute).map_err(|e| e.to_string())
+        };
+
+        let overflowed = state(1e25);
+        for precision in [Precision::F32, Precision::Bf16] {
+            let msg = check(&overflowed, precision).expect_err("1e25 squared is not an f32");
+            assert!(
+                msg.contains("blocks.0.attn.wq.lora_up.exp_avg_sq contains inf at step 9"),
+                "{msg}"
+            );
+        }
+        assert_eq!(check(&overflowed, Precision::F16), Ok(()));
+        assert_eq!(check(&state(1.0), Precision::F32), Ok(()));
+    }
+
+    /// Every numeric-failure message names a cause that is possible on the
+    /// configured precision and backend. Switching to f32 is no help to a run
+    /// that is on it.
+    #[test]
+    fn the_advice_follows_the_configured_precision_and_backend() {
+        let messages = |backend, precision| {
+            let compute = ComputeConfig {
+                backend,
+                precision,
+                ..ComputeConfig::default()
+            };
+            [
+                super::check_step_loss(f32::NAN, 7, &compute)
+                    .expect_err("non-finite")
+                    .to_string(),
+                skipped_update_message(7, 512.0, &compute),
+            ]
+        };
+
+        for msg in messages(BackendKind::Wgpu, Precision::F16) {
+            assert!(msg.contains("f16"), "{msg}");
+            assert!(!msg.contains("optim.lr"), "{msg}");
+        }
+        for (backend, precision) in [
+            (BackendKind::Cuda, Precision::F32),
+            (BackendKind::Candle, Precision::Bf16),
+        ] {
+            for msg in messages(backend, precision) {
+                assert!(!msg.contains("f16"), "{msg}");
+                let contention = msg.find("nvidia-smi").expect("names contention");
+                let lr = msg.find("optim.lr").expect("names the learning rate");
+                assert!(contention < lr, "contention comes first: {msg}");
+                assert!(msg.contains("Memory page"), "{msg}");
+            }
+        }
+        for msg in messages(BackendKind::Ndarray, Precision::F32) {
+            assert!(!msg.contains("f16"), "{msg}");
+            assert!(!msg.contains("nvidia-smi"), "no GPU to contend for: {msg}");
+            assert!(msg.contains("optim.lr"), "{msg}");
+        }
+    }
 
     #[test]
     fn a_healthy_mse_passes() {

@@ -52,6 +52,7 @@
 //! bit-identical to the original run, so the adapter file only needs to carry
 //! the two tensors that actually diverged from their initial values.
 
+use crate::atomic_file::write_atomically;
 use crate::config::TaskKind;
 use crate::model::LoraMlp;
 use anyhow::{Result, ensure};
@@ -148,12 +149,13 @@ pub fn save_adapter<B: Backend>(
     // `with_regex` OR's in this one pattern, so only the two LoRA tensors are
     // collected — the frozen base never touches the file.
     let filter = PathFilter::new().with_regex(r"\.lora_(a|b)\.weight$");
-    let mut store = SafetensorsStore::from_file(path)
-        .filter(filter)
-        .overwrite(true);
-    model
-        .save_into(&mut store)
-        .map_err(|e| anyhow::anyhow!("writing adapter to {}: {e}", path.display()))?;
+    write_atomically(path, |tmp| {
+        let mut store = SafetensorsStore::from_file(tmp)
+            .filter(filter)
+            .overwrite(true);
+        Ok(model.save_into(&mut store)?)
+    })
+    .map_err(|e| anyhow::anyhow!("writing adapter to {}: {e:#}", path.display()))?;
 
     let rank = model.fc2.lora_a.weight.dims()[1];
     let meta = AdapterMeta {
@@ -168,8 +170,8 @@ pub fn save_adapter<B: Backend>(
     let json = serde_json::to_string_pretty(&meta)
         .map_err(|e| anyhow::anyhow!("serializing adapter sidecar: {e}"))?;
     let sidecar = sidecar_path(path);
-    std::fs::write(&sidecar, json)
-        .map_err(|e| anyhow::anyhow!("writing adapter sidecar {}: {e}", sidecar.display()))?;
+    write_atomically(&sidecar, |tmp| Ok(std::fs::write(tmp, json)?))
+        .map_err(|e| anyhow::anyhow!("writing adapter sidecar {}: {e:#}", sidecar.display()))?;
 
     Ok(())
 }

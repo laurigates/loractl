@@ -720,8 +720,9 @@ pub struct OutputConfig {
     pub dir: PathBuf,
     /// Base name of the final adapter file (no extension).
     pub name: String,
-    /// Write a checkpoint every N steps. The diffusion trainer also writes one
-    /// for the final step, whatever N is, so extending the run does not lose it.
+    /// Write a checkpoint every N steps (0 = none during the run). The diffusion
+    /// trainer also writes one for the final step, whatever N is, so extending
+    /// the run does not lose it.
     pub checkpoint_every: u64,
     /// Write a validation sample every N steps (0 = disabled).
     pub sample_every: u64,
@@ -771,6 +772,12 @@ pub struct ResumeConfig {
     /// that relies on re-running a config to extend an adapter. Set `false`
     /// (or pass `--no-resume`) to force a fresh start into a directory that
     /// already holds an adapter.
+    ///
+    /// The file is found by name only, so its metadata must agree with this
+    /// config: a different base model version, dataset folder name or set of
+    /// trained sites is refused rather than continued and overwritten. A
+    /// `checkpoint-N` file further along than it, left by a later interrupted
+    /// run, is refused as well, because starting behind it would overwrite it.
     pub auto: bool,
 
     /// Let the `auto` path accept an artifact whose `__metadata__` says the
@@ -778,9 +785,9 @@ pub struct ResumeConfig {
     ///
     /// Off by default and a hard error rather than a warning: the final
     /// export is *only* ever written with a finish timestamp, so an unfinished
-    /// file at that path means someone copied a checkpoint over it or a write
-    /// was interrupted — and a warning scrolls past inside a multi-hour run
-    /// whose whole cost is what the mistake wastes. An operator who knows the
+    /// file at that path means someone copied a checkpoint over it — and a
+    /// warning scrolls past inside a multi-hour run whose whole cost is what
+    /// the mistake wastes. An operator who knows the
     /// file is good sets this (or passes `--resume-unfinished`). It does not
     /// apply to `from`, which is explicit already.
     pub allow_unfinished: bool,

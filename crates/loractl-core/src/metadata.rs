@@ -315,8 +315,16 @@ pub(crate) fn tag_frequency<'a>(
     freq
 }
 
+/// The dataset's name in the header (the `ss_dataset_dirs` key): its folder
+/// name, never the path.
+pub(crate) fn dataset_name(path: &Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "dataset".to_string())
+}
+
 /// The `ss_base_model_version` label for a model variant.
-fn base_model_version(variant: ModelVariant) -> &'static str {
+pub(crate) fn base_model_version(variant: ModelVariant) -> &'static str {
     match variant {
         ModelVariant::Krea2 => "krea-2-raw",
         ModelVariant::Krea2Turbo => "krea-2-turbo",

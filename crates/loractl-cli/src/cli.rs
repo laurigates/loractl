@@ -366,14 +366,15 @@ struct TrainCmd {
     resume: Option<PathBuf>,
 
     /// Override `resume.auto: false`: start fresh even though `output.dir`
-    /// already holds an adapter, instead of continuing it.
+    /// already holds an adapter or the checkpoints of an interrupted run,
+    /// instead of continuing the adapter or refusing to overwrite them.
     #[arg(long, conflicts_with = "resume")]
     no_resume: bool,
 
     /// Override `resume.allow_unfinished`: let the automatic path resume an
     /// artifact whose `__metadata__` says the run that wrote it did not
     /// finish. Only needed after a checkpoint has been copied over the final
-    /// artifact, or an interrupted write — `--resume` does not need it.
+    /// artifact — `--resume` does not need it.
     #[arg(long)]
     resume_unfinished: bool,
 }
@@ -692,6 +693,7 @@ fn resolve_config(cmd: &TrainCmd) -> Result<TrainConfig> {
     }
     if cmd.no_resume {
         config.resume.auto = false;
+        config.resume.from = None;
     }
     if cmd.resume_unfinished {
         config.resume.allow_unfinished = true;
@@ -1442,7 +1444,6 @@ mod tests {
 
             let mut cmd = cmd_for("config.yaml");
             cmd.resume = Some("flag.safetensors".into());
-            cmd.no_resume = true; // against auto: true in BOTH lower layers
             cmd.resume_unfinished = true; // against allow_unfinished: false in both
 
             let config = resolve_config(&cmd).expect("resolve");
@@ -1452,12 +1453,21 @@ mod tests {
                 "flag must win over env and file"
             );
             assert!(
+                config.resume.allow_unfinished,
+                "--resume-unfinished must beat `allow_unfinished: false` from both"
+            );
+
+            // Apart, because clap refuses it together with `--resume`.
+            let mut cmd = cmd_for("config.yaml");
+            cmd.no_resume = true;
+            let config = resolve_config(&cmd).expect("resolve");
+            assert!(
                 !config.resume.auto,
                 "--no-resume must beat `auto: true` from the file and the env layer"
             );
-            assert!(
-                config.resume.allow_unfinished,
-                "--resume-unfinished must beat `allow_unfinished: false` from both"
+            assert_eq!(
+                config.resume.from, None,
+                "--no-resume starts over even when a lower layer names a source"
             );
             Ok(())
         });

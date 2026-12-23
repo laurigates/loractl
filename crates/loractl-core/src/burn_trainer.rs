@@ -475,7 +475,7 @@ fn run_classification<B: AutodiffBackend>(
         .with_weight_decay(config.optim.weight_decay as f32)
         .init::<B, LoraMlp<B>>();
     let loss_fn = CrossEntropyLossConfig::new().init(&device);
-    let checkpoint_every = config.output.checkpoint_every.max(1);
+    let checkpoint_every = config.output.checkpoint_every;
     let sample_every = config.output.sample_every;
 
     for step in 1..=total {
@@ -500,7 +500,7 @@ fn run_classification<B: AutodiffBackend>(
         // `step` consumes the module and returns a new one — must reassign.
         model = optim.step(lr, model, grads);
 
-        let want_checkpoint = step % checkpoint_every == 0;
+        let want_checkpoint = checkpoint_every > 0 && step % checkpoint_every == 0;
         let want_sample = sample_every > 0 && step % sample_every == 0;
         if want_checkpoint || want_sample {
             // Compute the eval-mode snapshot once and reuse it for both
@@ -605,7 +605,7 @@ fn run_flow_matching<B: AutodiffBackend>(
     let mut optim = AdamWConfig::new()
         .with_weight_decay(config.optim.weight_decay as f32)
         .init::<B, LoraMlp<B>>();
-    let checkpoint_every = config.output.checkpoint_every.max(1);
+    let checkpoint_every = config.output.checkpoint_every;
 
     for step in 1..=total {
         // #212: the scheduled rate for this global step (== `optim.lr` by default).
@@ -629,7 +629,7 @@ fn run_flow_matching<B: AutodiffBackend>(
         // `step` consumes the module and returns a new one — must reassign.
         model = optim.step(lr, model, grads);
 
-        if step % checkpoint_every == 0 {
+        if checkpoint_every > 0 && step % checkpoint_every == 0 {
             let path = config
                 .output
                 .dir

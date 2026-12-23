@@ -20,7 +20,7 @@ use loractl_core::adapter;
 use loractl_core::config::{
     BucketMode, DatasetConfig, LoraConfig, OptimConfig, OutputConfig, TaskKind,
 };
-use loractl_core::{BurnTrainer, Device, NdArray, TrainConfig, TrainEvent, Trainer};
+use loractl_core::{BurnTrainer, Device, MockTrainer, NdArray, TrainConfig, TrainEvent, Trainer};
 use std::path::PathBuf;
 
 /// A unique temp output dir, removed on drop.
@@ -161,4 +161,31 @@ fn checkpoint_and_sample_at_the_same_step_both_write() {
         out.0.join("sample-2.json").exists(),
         "sample file must exist alongside the checkpoint"
     );
+}
+
+/// `checkpoint_every: 0` disables checkpoints, as `sample_every: 0` disables
+/// samples. It used to be clamped to 1 and wrote one at every step.
+#[test]
+fn a_zero_cadence_writes_no_checkpoint() {
+    let checkpoints = |config: &TrainConfig, trainer: &mut dyn Trainer| {
+        let mut checkpoints = Vec::new();
+        trainer
+            .train(config, &mut |event| {
+                if let TrainEvent::Checkpoint { step, .. } = event {
+                    checkpoints.push(step);
+                }
+            })
+            .expect("training run succeeds");
+        checkpoints
+    };
+    let out = TempDir::new("ckpt-off");
+    let classification = base_config(&out, 3, 0, 0);
+    let flow = TrainConfig {
+        task: TaskKind::FlowMatching,
+        ..classification.clone()
+    };
+    let none: Vec<u64> = Vec::new();
+    assert_eq!(checkpoints(&classification, &mut BurnTrainer), none);
+    assert_eq!(checkpoints(&flow, &mut BurnTrainer), none);
+    assert_eq!(checkpoints(&classification, &mut MockTrainer), none);
 }

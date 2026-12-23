@@ -28,24 +28,28 @@
 //! keys that deliberately cannot collide with `.lora_down.weight` /
 //! `.lora_up.weight` / `.alpha`.
 //!
-//! ## What resume does *not* restore
+//! ## What a resumed run reproduces
 //!
-//! The RNG stream. `AB::seed(&device, config.seed)` reseeds at run start
-//! (`diffusion_trainer.rs`), and a resumed run then draws its timesteps and
-//! noise from a stream that has **not** consumed the draws of the steps it is
-//! skipping; burn 0.21 exposes no RNG save/restore. A resumed run is therefore
-//! a *continuation*, not a bit-identical replay of an uninterrupted one, and
-//! [`resume_message`] says so in the operator-visible event rather than
-//! leaving it to be discovered.
+//! Timesteps, noise and caption dropout are pure functions of the seed and the
+//! global step (`draws.rs`, [`crate::dataset::CaptionDropout`]), so they
+//! continue with the step counter. With the sidecar restored and
+//! `lora.dropout: 0`, a resumed run on the CPU backend follows the
+//! uninterrupted one exactly (`tests/resume.rs`).
+//!
+//! LoRA dropout masks are the exception: burn's `Dropout` draws them from the
+//! backend's RNG, which burn 0.21 cannot save or restore. [`resume_message`]
+//! says so when `lora.dropout` is set.
 //!
 //! Per the crate invariant this module renders nothing: it returns `Result`s
 //! and builds `String`s for the caller to put on the [`TrainEvent`
 //! sink](crate::event::TrainEvent).
 
 use crate::adapters::LoraAdapters;
-use crate::config::{OutputConfig, ResumeConfig, ScheduleConfig, ScheduleKind};
-use crate::export::{OwnedF32Tensor, to_owned_f32};
-use crate::metadata::{LoraMetadata, read_metadata};
+use crate::atomic_file::write_atomically;
+use crate::config::{OutputConfig, ResumeConfig, ScheduleConfig, ScheduleKind, TrainConfig};
+use crate::export::{ExportFormat, OwnedF32Tensor, site_mismatch, to_owned_f32};
+use crate::metadata::{LoraMetadata, base_model_version, dataset_name, read_metadata};
+use crate::mmdit::MmditConfig;
 use anyhow::{Context, Result, bail, ensure};
 use burn::module::ParamId;
 use burn::optim::adaptor::OptimizerAdaptor;
@@ -53,6 +57,7 @@ use burn::optim::record::AdaptorRecord;
 use burn::optim::{AdamW, AdamWState, AdaptiveMomentumState, Optimizer};
 use burn::tensor::backend::AutodiffBackend;
 use burn::tensor::{Tensor, TensorData};
+use regex::Regex;
 use safetensors::tensor::Dtype;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -199,6 +204,14 @@ impl ResumePlan {
     pub fn start_step(&self) -> u64 {
         self.provenance.steps_done() + 1
     }
+
+    /// Whether the run's final artifact would replace the file it resumes from.
+    pub(crate) fn source_is(&self, destination: &Path) -> bool {
+        match (self.source.canonicalize(), destination.canonicalize()) {
+            (Ok(source), Ok(destination)) => source == destination,
+            _ => false,
+        }
+    }
 }
 
 /// Resolve `resume` + `output` into a plan, or `None` for a fresh run.
@@ -258,13 +271,21 @@ pub fn plan_resume(resume: &ResumeConfig, output: &OutputConfig) -> Result<Optio
         let planned = planned
             .map(|p| format!("{p}"))
             .unwrap_or_else(|| "unrecorded".to_string());
+        let newer = match later_checkpoint(output, &meta, *steps_done) {
+            Some(c) => format!(
+                " A later run left {}; pass `--resume {}` to continue from that one.",
+                c.path.display(),
+                shell_path(&c.path)
+            ),
+            None => String::new(),
+        };
         bail!(
             "{} records {steps_done} of {planned} steps and carries no \
              training-finished timestamp — the final export is only ever written \
-             on a completed run, so this file is a checkpoint copied into place \
-             or an interrupted write. Set `resume.allow_unfinished: true` (or \
+             on a completed run, so this file is a checkpoint copied into place. \
+             Set `resume.allow_unfinished: true` (or \
              pass --resume-unfinished) to use it anyway, name it explicitly with \
-             `resume.from` / --resume, or pass --no-resume to start fresh.",
+             `resume.from` / --resume, or pass --no-resume to start fresh.{newer}",
             source.display()
         );
     }
@@ -286,6 +307,358 @@ pub fn plan_resume(resume: &ResumeConfig, output: &OutputConfig) -> Result<Optio
         optim_state,
         stale_optim,
     }))
+}
+
+/// Refuse to start behind a checkpoint an interrupted run left in `output.dir`.
+///
+/// The final artifact is written only when a run completes. After a crash the
+/// directory holds just `checkpoint-N` files, and after a crash while extending
+/// a finished run they are ahead of the final artifact. Starting from step 1 or
+/// from the final artifact would then repeat the lost steps and overwrite those
+/// checkpoints on the way. An error rather than a warning for the reason
+/// `allow_unfinished` gives: a warning scrolls past while the files are lost.
+///
+/// A run that started after the final artifact was finished counts whatever its
+/// step, because a restart or a rewind begins below it. A checkpoint whose run
+/// started before that is a leftover of an older run (`--no-resume` does not
+/// delete them) and does not count. The times come from the headers, because
+/// copying a directory changes the file times. Without both of them the step
+/// numbers alone decide.
+///
+/// Only the `auto` path is checked. Three cases are let through:
+/// - a run with no steps left to train, since it writes nothing. It returns a
+///   warning when a later run left checkpoints;
+/// - a final artifact that recorded no step count;
+/// - an unfinished one. It is a checkpoint someone copied there, and
+///   `plan_resume` accepts it only with `allow_unfinished`, so going back to it
+///   is deliberate. It returns a warning too.
+///
+/// `plan` is what [`plan_resume`] resolved. The error names the last checkpoint
+/// of the run that started last, which is not always the highest-numbered one.
+/// When that run differs from this config (see [`check_same_run`]) it does not
+/// offer `--resume`, which would relabel the other run's weights.
+pub(crate) fn refuse_newer_checkpoint(
+    config: &TrainConfig,
+    plan: Option<&ResumePlan>,
+) -> Result<Option<String>> {
+    if config.resume.from.is_some() || !config.resume.auto {
+        return Ok(None);
+    }
+    let done = plan.map_or(0, |p| p.provenance.steps_done());
+    let mut finished_at = None;
+    if let Some(p) = plan {
+        let meta = read_metadata(&p.source)?;
+        match p.provenance {
+            ResumeProvenance::Finished { .. } => {
+                finished_at = unix_time(&meta, "ss_training_finished_at");
+            }
+            ResumeProvenance::Unfinished { .. } => {
+                return Ok(later_checkpoint(&config.output, &meta, done).map(|c| {
+                    format!(
+                        "going back to step {done} although a later run left {}, which \
+                         this run will overwrite when it gets there. To continue from \
+                         that one instead, stop and pass `--resume {}`.",
+                        c.path.display(),
+                        shell_path(&c.path)
+                    )
+                }));
+            }
+            ResumeProvenance::Unrecorded => return Ok(None),
+        }
+    }
+    let mut checkpoints = own_checkpoints(&config.output, plan.is_none());
+    checkpoints.retain(|c| match (c.started_at, finished_at) {
+        // Header times are whole seconds, so at or below the final step an
+        // equal time is the finished run itself.
+        (Some(started), Some(finished)) => {
+            started > finished || (started == finished && c.step > done)
+        }
+        _ => c.step > done,
+    });
+    let highest = checkpoints.iter().map(|c| c.step).max().unwrap_or(0);
+    let Some(newest) = checkpoints.iter().max_by_key(|c| (c.started_at, c.step)) else {
+        return Ok(None);
+    };
+    if done >= config.steps.max(1) {
+        let later = newest
+            .started_at
+            .zip(finished_at)
+            .is_some_and(|(s, f)| s > f);
+        return Ok(later.then(|| {
+            format!(
+                "nothing is left to train, but a later run was interrupted and left {}. \
+                 The final artifact is from the run before it. To finish the later run, \
+                 pass `--resume {}`.",
+                newest.path.display(),
+                shell_path(&newest.path)
+            )
+        }));
+    }
+
+    let (step, checkpoint) = (newest.step, newest.path.display());
+    let (state, from_artifact) = match plan {
+        None => (
+            format!("{}.safetensors does not exist", config.output.name),
+            String::new(),
+        ),
+        Some(p) => {
+            let artifact = p.source.display();
+            (
+                format!("{artifact} is at step {done}"),
+                format!(
+                    ", `--resume {}` to continue from step {done}",
+                    shell_path(&p.source)
+                ),
+            )
+        }
+    };
+    let found = if highest > done {
+        format!(
+            "{checkpoint} is not part of the final artifact ({state}). Another \
+             run left it there, and this run would overwrite checkpoints in that \
+             directory from step {}.",
+            done + 1
+        )
+    } else {
+        format!(
+            "{checkpoint} is not part of the final artifact ({state}). It is from a \
+             later run that was interrupted, and this run would ignore it."
+        )
+    };
+    let differences = differences_from(&newest.path, config)?;
+    if !differences.is_empty() {
+        bail!(
+            "{found} It also belongs to a different run: {}. Change output.dir to \
+             keep those checkpoints, or pass --no-resume (`resume.auto: false`) to \
+             start fresh over them.",
+            differences.join("; ")
+        );
+    }
+    if !newest.counted {
+        bail!(
+            "{found} It has no metadata, so its step count is unknown: resuming it \
+             restarts the numbering at 1. Pass `--resume {}` together with a new \
+             output.dir to keep these checkpoints, or --no-resume (`resume.auto: \
+             false`) to start fresh over them.",
+            shell_path(&newest.path)
+        );
+    }
+    let leftovers = if highest > step {
+        format!(
+            " The checkpoints above step {step} are from an older run; move or \
+             delete them."
+        )
+    } else {
+        String::new()
+    };
+    bail!(
+        "{found} Pass `--resume {}` (`resume.from`) to continue from step \
+         {step}{from_artifact}, or --no-resume (`resume.auto: false`) to start \
+         fresh.{leftovers}",
+        shell_path(&newest.path)
+    )
+}
+
+/// `path` as one shell word, for the commands the errors print.
+fn shell_path(path: &Path) -> String {
+    let path = path.display().to_string();
+    let plain = |c: char| c.is_ascii_alphanumeric() || "_@%+=:,./-".contains(c);
+    if path.chars().all(plain) {
+        path
+    } else {
+        format!("'{}'", path.replace('\'', r"'\''"))
+    }
+}
+
+/// A `checkpoint-N.safetensors` in `output.dir`.
+struct Checkpoint {
+    /// The N of its file name.
+    step: u64,
+    path: PathBuf,
+    /// When the run that wrote it started (`ss_training_started_at`).
+    started_at: Option<u64>,
+    /// Whether its header records a step count. Without one a resume numbers
+    /// its steps from 1.
+    counted: bool,
+}
+
+/// The last checkpoint, beyond `done`, of a run that started after the one that
+/// wrote `source`.
+fn later_checkpoint(output: &OutputConfig, source: &LoraMetadata, done: u64) -> Option<Checkpoint> {
+    let started = unix_time(source, "ss_training_started_at")?;
+    own_checkpoints(output, false)
+        .into_iter()
+        .filter(|c| c.step > done && c.started_at.is_some_and(|s| s > started))
+        .max_by_key(|c| (c.started_at, c.step))
+}
+
+/// The checkpoints in `output.dir` that belong to `output.name`. Unreadable
+/// files are skipped.
+///
+/// The file name does not carry `output.name`, so ownership comes from
+/// `ss_output_name`. A checkpoint without it (`metadata.embed: false`) counts
+/// only when `include_unnamed`.
+fn own_checkpoints(output: &OutputConfig, include_unnamed: bool) -> Vec<Checkpoint> {
+    let Ok(entries) = std::fs::read_dir(&output.dir) else {
+        return Vec::new();
+    };
+    entries
+        .filter_map(|entry| {
+            let path = entry.ok()?.path();
+            let step = path
+                .file_name()?
+                .to_str()?
+                .strip_prefix("checkpoint-")?
+                .strip_suffix(".safetensors")?
+                .parse::<u64>()
+                .ok()?;
+            let meta = read_metadata(&path).ok()?;
+            let ours = match meta.get("ss_output_name") {
+                Some(name) => name == output.name,
+                None => include_unnamed,
+            };
+            ours.then(|| Checkpoint {
+                step,
+                started_at: unix_time(&meta, "ss_training_started_at"),
+                counted: meta.get("ss_steps").is_some(),
+                path,
+            })
+        })
+        .collect()
+}
+
+/// A Unix-seconds header field, when the header recorded it.
+fn unix_time(meta: &LoraMetadata, key: &str) -> Option<u64> {
+    meta.get(key)?.parse().ok()
+}
+
+/// Refuse an automatic resume whose source was trained by a different run.
+///
+/// `resume.auto` picks its source by file name alone, and `output.dir` and
+/// `output.name` both have defaults, so two unrelated configs can name the same
+/// file. The final export would then overwrite the first run's adapter with
+/// this one's header. The base model version, the dataset folder name and the
+/// set of trained sites must therefore match what the source records. The image
+/// count is not compared, so a dataset that grew still resumes.
+///
+/// Each part is compared only when the header recorded it, so a source with no
+/// header (`metadata.embed: false`) is not checked. One named by `resume.from`
+/// is only checked for its sites: [`crate::export::import_adapters`] would
+/// refuse a different set, but only after the encode phase and the model load.
+///
+/// Returns a warning when the denoiser *file* differs. That is not refused,
+/// because two precisions of one model have different file names.
+pub(crate) fn check_same_run(
+    plan: &ResumePlan,
+    config: &TrainConfig,
+    denoiser_file: Option<&str>,
+) -> Result<Option<String>> {
+    let source = plan.source.display();
+    if plan.explicit {
+        if let Some(difference) = site_difference(&plan.source, config)? {
+            bail!(
+                "cannot resume from {source}: {difference}. Use the lora.targets it \
+                 was trained with, or pass --no-resume to start fresh."
+            );
+        }
+        return Ok(None);
+    }
+    let differences = differences_from(&plan.source, config)?;
+    if !differences.is_empty() {
+        bail!(
+            "{source} belongs to a different run: {}. resume.auto picked it only \
+             because of its name, and the final export would overwrite it. \
+             Change output.dir to keep both, pass --no-resume \
+             (`resume.auto: false`) to start fresh and replace it, or pass \
+             `--resume {}` (`resume.from`) to continue it with the same \
+             lora.targets.",
+            differences.join("; "),
+            shell_path(&plan.source)
+        );
+    }
+    let meta = read_metadata(&plan.source)?;
+    Ok(match (meta.get("ss_sd_model_name"), denoiser_file) {
+        (Some(recorded), Some(current)) if recorded != current => Some(format!(
+            "{source} was trained against {recorded} and this run continues it \
+             against {current}. That is fine for two precisions of one model; \
+             pass --no-resume to start fresh if they are different models."
+        )),
+        _ => None,
+    })
+}
+
+/// How the run that wrote `source` differs from `config`, one phrase per
+/// difference. Empty for a file without a header, which cannot be compared.
+fn differences_from(source: &Path, config: &TrainConfig) -> Result<Vec<String>> {
+    let meta = read_metadata(source)?;
+    if meta.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut differences = Vec::new();
+    let version = base_model_version(config.model.variant);
+    if let Some(recorded) = meta.get("ss_base_model_version")
+        && recorded != version
+    {
+        differences.push(format!(
+            "it was trained on {recorded} and this run uses {version}"
+        ));
+    }
+    let dataset = dataset_name(&config.dataset.path);
+    if let Some(serde_json::Value::Object(dirs)) = meta
+        .get("ss_dataset_dirs")
+        .and_then(|s| serde_json::from_str(s).ok())
+        && dirs.keys().ne([&dataset])
+    {
+        let recorded: Vec<&str> = dirs.keys().map(String::as_str).collect();
+        differences.push(format!(
+            "its dataset is {} and this run's is {dataset}",
+            recorded.join(", ")
+        ));
+    }
+    differences.extend(site_difference(source, config)?);
+    Ok(differences)
+}
+
+/// How the LoRA sites in `source` differ from the ones `config` builds.
+fn site_difference(source: &Path, config: &TrainConfig) -> Result<Option<String>> {
+    let bytes = std::fs::read(source)
+        .with_context(|| format!("reading adapter export {}", source.display()))?;
+    let file = safetensors::SafeTensors::deserialize(&bytes)
+        .with_context(|| format!("parsing adapter export {}", source.display()))?;
+    let (missing, extra) = site_mismatch(
+        file.names(),
+        ExportFormat::Krea2Diffusers,
+        &configured_sites(config)?,
+    );
+    Ok((!missing.is_empty() || !extra.is_empty()).then(|| {
+        format!(
+            "it trains {} sites that lora.targets here does not match, and lacks \
+             {} that it does",
+            extra.len(),
+            missing.len()
+        )
+    }))
+}
+
+/// The site paths `lora.targets` selects on the configured architecture, with
+/// the same any-pattern match [`crate::adapters::build_adapters`] applies.
+fn configured_sites(config: &TrainConfig) -> Result<Vec<String>> {
+    let patterns = config
+        .lora
+        .targets
+        .iter()
+        .map(|t| {
+            Regex::new(&t.pattern)
+                .with_context(|| format!("invalid LoRA target pattern {:?}", t.pattern))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(MmditConfig::for_variant(config.model.variant)
+        .injectable_sites()
+        .into_iter()
+        .map(|site| site.path)
+        .filter(|path| patterns.iter().any(|re| re.is_match(path)))
+        .collect())
 }
 
 /// Does the sidecar beside a resume source actually belong to it?
@@ -473,9 +846,41 @@ pub fn save_optimizer_state<AB: AutodiffBackend>(
     // No sd-webui hashes here (unlike `export_adapters`): nothing indexes this
     // file, and computing them costs a second full serialization of the
     // largest artifact the run writes.
-    safetensors::serialize_to_file(views, Some(header), path)
-        .with_context(|| format!("writing optimizer state to {}", path.display()))?;
-    Ok(())
+    write_atomically(path, |tmp| {
+        Ok(safetensors::serialize_to_file(views, Some(header), tmp)?)
+    })
+    .with_context(|| format!("writing optimizer state to {}", path.display()))
+}
+
+/// The first NaN or infinite value in AdamW's state for `set`, with its sidecar
+/// key. [`load_optimizer_state`] refuses a sidecar that holds one.
+pub(crate) fn non_finite_moment<AB: AutodiffBackend>(
+    optim: &LoraOptimizer<AB>,
+    set: &LoraAdapters<AB>,
+) -> Option<(String, f32)> {
+    let records = optim.to_record();
+    for (delta, target) in set.deltas.iter().zip(&set.targets) {
+        for (suffix, is_down) in FACTOR_KEYS {
+            let id = if is_down {
+                delta.lora_a.weight.id
+            } else {
+                delta.lora_b.weight.id
+            };
+            let Some(record) = records.get(&id) else {
+                continue;
+            };
+            let state: AdamWState<AB::InnerBackend, 2> = record.clone().into_state::<2>();
+            for (kind, moment) in [
+                ("exp_avg", state.momentum.moment_1),
+                ("exp_avg_sq", state.momentum.moment_2),
+            ] {
+                if let Some(bad) = to_owned_f32(moment).first_non_finite() {
+                    return Some((moment_key(target, suffix, kind), bad));
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Read a sidecar back into `optim`, rebuilding the `ParamId` map against the
@@ -548,11 +953,8 @@ pub fn load_optimizer_state<AB: AutodiffBackend>(
         // The same finiteness guard `import_adapters` applies to the weights
         // (`export.rs`), at the moment side of the resume. Without it a NaN
         // moment restores cleanly, poisons the first update, and the run dies
-        // one step later inside `check_step_loss` — whose message blames f16
-        // range unconditionally (`.claude/rules/gpu-runner-failure-signatures.md`),
-        // pointing the operator at `compute.precision` rather than at this
-        // file. `save_optimizer_state` writes in place with no temp-and-rename,
-        // so a truncated or half-rewritten sidecar is a reachable source.
+        // one step later inside `check_step_loss`, which can only suggest the
+        // hyperparameters or the device and not this file. A truncated file never reaches here: it fails to parse above.
         if let Some(bad) = vals.iter().position(|v| !v.is_finite()) {
             bail!(
                 "optimizer state {key} is not finite (element {bad} is {}) — \
@@ -638,12 +1040,13 @@ pub fn schedule_horizon_warning(
 ///
 /// One message rather than several: a resume advisory that arrives in three
 /// pieces is three things to scroll past. The "not restored" half is not
-/// optional — without it a reader reasonably assumes a resumed run is a
-/// bit-identical continuation, and it is not (see the module docs).
+/// optional: it is what separates an exact continuation from an approximate
+/// one (see the module docs).
 pub fn resume_message(
     plan: &ResumePlan,
     deltas: usize,
     optim: Option<&OptimRestored>,
+    lora_dropout: f32,
     total: u64,
 ) -> String {
     let trigger = if plan.explicit {
@@ -718,12 +1121,39 @@ pub fn resume_message(
         },
     }
 
-    msg.push_str(&format!(
-        " NOT restored: the RNG stream (timestep and noise draws), so this is a \
-         continuation and not a bit-identical replay. `steps` is a total, not a \
-         remainder: this run executes steps {}..={total}.",
-        plan.start_step()
-    ));
+    msg.push_str(match plan.provenance {
+        ResumeProvenance::Unrecorded => {
+            " Timestep and noise draws follow the step number, so they start \
+             over with it."
+        }
+        _ => {
+            " Timestep and noise draws follow the step number, so they continue \
+             from it."
+        }
+    });
+    if lora_dropout > 0.0 {
+        msg.push_str(
+            " NOT restored: the LoRA dropout masks, which come from the \
+             backend's RNG stream.",
+        );
+    }
+    msg.push_str(" `steps` is a total, not a remainder: ");
+    if plan.start_step() > total {
+        msg.push_str(&format!(
+            "the source already reaches steps: {total}, so this run trains nothing."
+        ));
+        if !plan.explicit {
+            msg.push_str(
+                " The file is left as it is, metadata included; to write a copy with \
+                 new metadata, pass --resume with another output.name.",
+            );
+        }
+    } else {
+        msg.push_str(&format!(
+            "this run executes steps {}..={total}.",
+            plan.start_step()
+        ));
+    }
     msg
 }
 
@@ -737,6 +1167,16 @@ mod tests {
             m.set(*k, *v);
         }
         m
+    }
+
+    #[test]
+    fn a_printed_path_is_one_shell_word() {
+        assert_eq!(
+            shell_path(Path::new("out/a-1.safetensors")),
+            "out/a-1.safetensors"
+        );
+        assert_eq!(shell_path(Path::new("my out/a")), "'my out/a'");
+        assert_eq!(shell_path(Path::new("it's/a")), r"'it'\''s/a'");
     }
 
     #[test]
@@ -912,6 +1352,296 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// What the trainer does before the encode phase on the resume side.
+    fn resolve(config: &TrainConfig) -> Result<Option<ResumePlan>> {
+        let plan = plan_resume(&config.resume, &config.output)?;
+        refuse_newer_checkpoint(config, plan.as_ref())?;
+        Ok(plan)
+    }
+
+    /// The warning the trainer emits instead of a refusal.
+    fn note(config: &TrainConfig) -> Option<String> {
+        let plan = plan_resume(&config.resume, &config.output).unwrap();
+        refuse_newer_checkpoint(config, plan.as_ref()).expect("not refused")
+    }
+
+    /// A 1000-step config over a fresh output directory. No LoRA targets, so the
+    /// header-only files below match its site set.
+    fn checkpoint_case(tag: &str) -> TrainConfig {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("loractl-{tag}-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        TrainConfig {
+            steps: 1000,
+            output: OutputConfig {
+                dir,
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    /// The final artifact of a run that did `steps` and finished at `finished`.
+    fn final_artifact(output: &OutputConfig, steps: &str, finished: &str) -> PathBuf {
+        let path = output.dir.join("lora.safetensors");
+        header_only_file(
+            &path,
+            &[
+                ("ss_steps", steps),
+                ("ss_max_train_steps", steps),
+                ("ss_training_finished_at", finished),
+            ],
+        );
+        path
+    }
+
+    /// A checkpoint of this output, written by a run that started at `started`.
+    fn dated_checkpoint(output: &OutputConfig, step: u64, started: &str) -> PathBuf {
+        let path = output.dir.join(format!("checkpoint-{step}.safetensors"));
+        header_only_file(
+            &path,
+            &[
+                ("ss_steps", &step.to_string()),
+                ("ss_output_name", "lora"),
+                ("ss_training_started_at", started),
+            ],
+        );
+        path
+    }
+
+    /// An interrupted run leaves checkpoints the final artifact is behind, or
+    /// no final artifact at all. Both are refused with the newest one named,
+    /// and everything that is not such a checkpoint is let through.
+    #[test]
+    fn a_checkpoint_ahead_of_the_final_artifact_is_refused_and_named() {
+        let config = checkpoint_case("ahead");
+        let dir = &config.output.dir;
+        let refused = |config: &TrainConfig| format!("{}", resolve(config).expect_err("refused"));
+        let checkpoint = |step: u64, name: &str| {
+            header_only_file(
+                &dir.join(format!("checkpoint-{step}.safetensors")),
+                &[("ss_steps", &step.to_string()), ("ss_output_name", name)],
+            );
+        };
+
+        // Another adapter's checkpoint in a shared directory is not ours.
+        checkpoint(900, "other");
+        assert!(resolve(&config).unwrap().is_none());
+
+        // 365 is newest by number, not by name (`checkpoint-90` sorts last),
+        // and a sidecar is not a checkpoint.
+        checkpoint(90, "lora");
+        checkpoint(365, "lora");
+        header_only_file(&dir.join("checkpoint-370.optim.safetensors"), &[]);
+        let newest = dir.join("checkpoint-365.safetensors");
+        let msg = refused(&config);
+        assert!(
+            msg.contains(&format!("--resume {}", newest.display())),
+            "{msg}"
+        );
+        assert!(msg.contains("--no-resume"), "{msg}");
+        assert!(msg.contains("does not exist"), "{msg}");
+
+        // Behind: a finished run was extended and then interrupted.
+        let artifact = final_artifact(&config.output, "300", "1700000000");
+        let msg = refused(&config);
+        assert!(msg.contains("is at step 300"), "{msg}");
+        assert!(
+            msg.contains(&format!("--resume {}", newest.display())),
+            "{msg}"
+        );
+        assert!(
+            msg.contains(&format!("--resume {}", artifact.display())),
+            "{msg}"
+        );
+
+        // With nothing left to train the run overwrites nothing.
+        let mut done = config.clone();
+        done.steps = 300;
+        assert_eq!(resolve(&done).unwrap().unwrap().start_step(), 301);
+
+        // Both flags the message names work, and a completed run is not
+        // blocked by its own checkpoints.
+        let mut from = config.clone();
+        from.resume.from = Some(newest.clone());
+        assert_eq!(resolve(&from).unwrap().unwrap().start_step(), 366);
+        let mut off = config.clone();
+        off.resume.auto = false;
+        assert!(resolve(&off).unwrap().is_none());
+        final_artifact(&config.output, "365", "1700000000");
+        assert_eq!(resolve(&config).unwrap().unwrap().start_step(), 366);
+
+        // `metadata.embed: false` checkpoints name no owner: refused only when
+        // there is no final artifact to resume instead.
+        header_only_file(&dir.join("checkpoint-500.safetensors"), &[]);
+        assert!(resolve(&config).unwrap().is_some());
+        std::fs::remove_file(&artifact).unwrap();
+        let msg = refused(&config);
+        assert!(msg.contains("checkpoint-500.safetensors"), "{msg}");
+        // Its step count is not recorded, so the message must not promise one.
+        assert!(!msg.contains("continue from step"), "{msg}");
+        assert!(msg.contains("new output.dir"), "{msg}");
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A restart (`--no-resume`) or a rewind begins below the final artifact's
+    /// step, so its checkpoints count by when they were written.
+    #[test]
+    fn a_later_run_interrupted_below_the_final_step_is_not_ignored() {
+        let mut config = checkpoint_case("restart");
+        final_artifact(&config.output, "8", "2000");
+        // The finished run's own checkpoints, one from its last second.
+        dated_checkpoint(&config.output, 4, "1000");
+        dated_checkpoint(&config.output, 8, "2000");
+        assert_eq!(resolve(&config).unwrap().unwrap().start_step(), 9);
+
+        let restarted = dated_checkpoint(&config.output, 4, "2001");
+        let hint = format!("--resume {}", restarted.display());
+        let msg = format!("{}", resolve(&config).expect_err("refused"));
+        assert!(msg.contains(&hint) && msg.contains("later run"), "{msg}");
+        assert!(!msg.contains("overwrite"), "{msg}");
+
+        // Nothing to train overwrites nothing, so it is only pointed out.
+        config.steps = 8;
+        let warning = note(&config).expect("warned");
+        assert!(warning.contains(&hint), "{warning}");
+
+        std::fs::remove_dir_all(&config.output.dir).unwrap();
+    }
+
+    /// Sites the source lacks are a different run too, on both paths.
+    #[test]
+    fn a_source_without_the_configured_sites_is_refused() {
+        let mut config = checkpoint_case("wider");
+        let artifact = final_artifact(&config.output, "8", "2000");
+        let check = |config: &TrainConfig| {
+            let plan = plan_resume(&config.resume, &config.output)
+                .unwrap()
+                .unwrap();
+            check_same_run(&plan, config, None)
+        };
+        check(&config).expect("no targets, no sites: the same set");
+
+        config.lora.targets = vec![crate::config::TargetSpec {
+            pattern: r"blocks\.0\.attn\.wq$".into(),
+            rank: None,
+            alpha: None,
+        }];
+        for from in [None, Some(artifact)] {
+            config.resume.from = from;
+            let msg = format!("{}", check(&config).expect_err("refused"));
+            assert!(
+                msg.contains("trains 0 sites") && !msg.contains("lacks 0"),
+                "{msg}"
+            );
+        }
+
+        std::fs::remove_dir_all(&config.output.dir).unwrap();
+    }
+
+    /// Repeating `--resume-unfinished` after a crash goes back to the copied
+    /// checkpoint again, behind what the first attempt wrote.
+    #[test]
+    fn going_back_behind_a_later_run_names_its_checkpoint() {
+        let mut config = checkpoint_case("rewind");
+        let copied = |started: &str| {
+            header_only_file(
+                &config.output.dir.join("lora.safetensors"),
+                &[("ss_steps", "4"), ("ss_training_started_at", started)],
+            );
+        };
+        copied("1000");
+        dated_checkpoint(&config.output, 6, "1000");
+        let refused = format!("{}", resolve(&config).expect_err("unfinished"));
+        assert!(!refused.contains("later run"), "{refused}");
+
+        let later = dated_checkpoint(&config.output, 6, "2000");
+        let hint = format!("--resume {}", later.display());
+        let refused = format!("{}", resolve(&config).expect_err("unfinished"));
+        assert!(refused.contains(&hint), "{refused}");
+        config.resume.allow_unfinished = true;
+        assert!(note(&config).expect("warned").contains(&hint));
+
+        std::fs::remove_dir_all(&config.output.dir).unwrap();
+    }
+
+    /// `--no-resume` with fewer steps leaves the older run's higher-numbered
+    /// checkpoints behind. They must neither block the finished run nor be the
+    /// file an interrupted run is told to resume.
+    #[test]
+    fn an_older_runs_leftover_checkpoints_neither_block_nor_get_named() {
+        let config = checkpoint_case("leftover");
+        let output = &config.output;
+        for step in [2, 3, 4] {
+            dated_checkpoint(output, step, "1000");
+        }
+        final_artifact(output, "1", "2000");
+        assert_eq!(resolve(&config).unwrap().unwrap().start_step(), 2);
+
+        // Control: an extension that started once the artifact was finished.
+        let extended = dated_checkpoint(output, 3, "2000");
+        let msg = format!("{}", resolve(&config).expect_err("refused"));
+        assert!(
+            msg.contains(&format!("--resume {}", extended.display())),
+            "{msg}"
+        );
+        assert!(!msg.contains("older run"), "{msg}");
+
+        // Without a final artifact the last run's checkpoint is named, and the
+        // higher-numbered ones are called leftovers.
+        std::fs::remove_file(output.dir.join("lora.safetensors")).unwrap();
+        let last = dated_checkpoint(output, 1, "3000");
+        let msg = format!("{}", resolve(&config).expect_err("refused"));
+        assert!(
+            msg.contains(&format!("--resume {}", last.display())),
+            "{msg}"
+        );
+        assert!(
+            msg.contains("checkpoints above step 1 are from an older run"),
+            "{msg}"
+        );
+
+        std::fs::remove_dir_all(&output.dir).unwrap();
+    }
+
+    /// Following a `--resume` hint for a checkpoint trained on other data would
+    /// relabel its weights, so the hint is not given.
+    #[test]
+    fn a_checkpoint_of_a_different_run_is_refused_without_a_resume_hint() {
+        let mut config = checkpoint_case("foreign");
+        config.dataset.path = PathBuf::from("/data/cat");
+        let checkpoint = config.output.dir.join("checkpoint-2.safetensors");
+        let trained_on = |dataset: &str| {
+            header_only_file(
+                &checkpoint,
+                &[
+                    ("ss_steps", "2"),
+                    ("ss_output_name", "lora"),
+                    ("ss_dataset_dirs", &format!(r#"{{"{dataset}":{{}}}}"#)),
+                ],
+            );
+            format!("{}", resolve(&config).expect_err("refused"))
+        };
+
+        let msg = trained_on("dog");
+        assert!(
+            msg.contains("its dataset is dog and this run's is cat"),
+            "{msg}"
+        );
+        assert!(!msg.contains("--resume "), "{msg}");
+        assert!(msg.contains("Change output.dir"), "{msg}");
+        assert!(msg.contains("--no-resume"), "{msg}");
+        // Control: the same file on this run's data.
+        assert!(trained_on("cat").contains("--resume "));
+
+        std::fs::remove_dir_all(&config.output.dir).unwrap();
+    }
+
     /// A sidecar left behind by a *different* run must not be paired with
     /// these weights.
     ///
@@ -960,7 +1690,7 @@ mod tests {
                 source_steps_done: 2,
             })
         );
-        let msg = resume_message(&plan, 42, None, 6);
+        let msg = resume_message(&plan, 42, None, 0.0, 6);
         assert!(msg.contains("NOT restored: AdamW's moments"), "{msg}");
         assert!(msg.contains("lora.optim.safetensors"), "{msg}");
         assert!(msg.contains("records 4 steps"), "{msg}");
@@ -989,7 +1719,7 @@ mod tests {
     }
 
     #[test]
-    fn the_resume_message_never_implies_bit_exactness() {
+    fn the_resume_message_names_what_was_and_was_not_restored() {
         let plan = ResumePlan {
             source: PathBuf::from("/out/lora.safetensors"),
             explicit: false,
@@ -998,12 +1728,13 @@ mod tests {
             optim_state: None,
             stale_optim: None,
         };
-        let without = resume_message(&plan, 42, None, 12);
+        let without = resume_message(&plan, 42, None, 0.0, 12);
         assert!(
             without.contains("NOT restored: AdamW's moments"),
             "{without}"
         );
-        assert!(without.contains("RNG stream"), "{without}");
+        assert!(without.contains("they continue from it"), "{without}");
+        assert!(!without.contains("dropout masks"), "{without}");
         assert!(without.contains("steps 7..=12"), "{without}");
 
         let with = resume_message(
@@ -1015,21 +1746,25 @@ mod tests {
                 loss_scale: 1024.0,
                 clean_streak: 3,
             }),
+            0.1,
             12,
         );
         assert!(with.contains("AdamW moments for 84 parameters"), "{with}");
-        assert!(with.contains("RNG stream"), "{with}");
+        assert!(
+            with.contains("NOT restored: the LoRA dropout masks"),
+            "{with}"
+        );
 
         // `Unrecorded` says the step count was NOT restored — so the same
         // sentence must not then claim the step counter was. (It did: the
-        // clause was appended unconditionally, and the `--no-metadata` test's
-        // `contains("NOT")` was satisfied by the RNG clause, so nothing saw
-        // the contradiction.)
+        // clause was appended unconditionally.) The draws follow the step
+        // number, so they start over too.
         let unrecorded = ResumePlan {
             provenance: ResumeProvenance::Unrecorded,
             ..plan.clone()
         };
-        let note = resume_message(&unrecorded, 42, None, 12);
+        let note = resume_message(&unrecorded, 42, None, 0.0, 12);
+        assert!(note.contains("they start over with it"), "{note}");
         assert!(note.contains("was NOT restored"), "{note}");
         assert!(!note.contains("the step counter"), "{note}");
         assert!(note.contains("steps 1..=12"), "{note}");

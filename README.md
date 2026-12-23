@@ -177,7 +177,8 @@ never resume: a rerun starts over.
 `steps` is a **total**. To train a finished 500-step LoRA to 1000 steps, set
 `steps: 1000` and run the same config again: it loads
 `<output.dir>/<output.name>.safetensors` and runs steps 501 to 1000. Running a
-finished config again without raising `steps` trains nothing.
+finished config again without raising `steps` trains nothing and leaves the file
+as it is.
 
 | Flag | Effect |
 |---|---|
@@ -186,25 +187,37 @@ finished config again without raising `steps` trains nothing.
 | `--resume-unfinished` | Accept an adapter at the final path whose metadata says its run did not finish |
 
 The weights, the step count and the optimizer state (from
-`<name>.optim.safetensors`, next to the adapter) carry over. The random stream
-does not, so the result differs from an uninterrupted run. The run prints a
-warning that says what was and was not restored.
+`<name>.optim.safetensors`, next to the adapter) carry over. Timesteps and noise
+depend only on the seed and the step number, so they continue as well. The masks
+of `lora.dropout` do not. The run prints a warning that says what was and was
+not restored.
 
 Before you extend a run:
 
 - **The final file is overwritten.** The 500-step version stays available as
-  `checkpoint-500.safetensors`. Checkpoint names hold only the step number, so
-  give each experiment its own `output.dir`.
-- **After an interruption, name the checkpoint.** A plain rerun starts from the
-  final file, or from step 1 if there is none. It never picks up the newest
-  checkpoint by itself: pass `--resume <output.dir>/checkpoint-750.safetensors`.
+  `checkpoint-500.safetensors`. Adapters finished with version 1.1.0 or earlier
+  have no such file, so copy theirs (and `<name>.optim.safetensors`) first.
+  Checkpoint names hold only the step number, so give each experiment its own
+  `output.dir`; another `output.name` is not enough.
+- **After an interruption, name the checkpoint.** A plain rerun stops when the
+  output dir holds a checkpoint newer than the final file, or checkpoints and no
+  final file. It prints the `--resume` command for the newest one and does not
+  pick it up by itself. Checkpoints older than the final file are ignored. Moving
+  a finished adapter out of the output dir has the same effect, because its
+  `checkpoint-N` stays: pass `--no-resume` or use a new `output.dir` to train
+  again. A killed run can leave a `*.tmp<number>-<number>` file, which is safe to
+  delete.
 - **Keep `lora.rank` and `lora.alpha`.** Changing either one is an error.
+- **Keep the base model, the dataset folder's name and `lora.targets`.** If one
+  of them differs, a plain rerun stops, because the adapter at that path looks
+  like another experiment's. `--resume <file>` accepts a different base model or
+  folder name; different targets are always an error.
 - **`linear` and `cosine` schedules follow the new total**, so the learning rate
   jumps back up at step 501. The run warns about this.
 - **`--no-metadata` files have no step count.** The weights load, but numbering
   restarts at 1, so `steps: 1000` trains 1000 more steps.
 
-**Changing the dataset in between** is allowed. The remaining steps use the new
+**Changing the images or captions in between** is allowed. The remaining steps use the new
 images and captions, and only what changed is re-encoded. The run does not warn
 that the dataset is different. A new image gets fewer passes than the others,
 and the earlier steps keep the influence of the old captions. That is fine for

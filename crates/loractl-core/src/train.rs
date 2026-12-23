@@ -84,7 +84,7 @@ impl Trainer for MockTrainer {
         let total = config.steps.max(1);
         sink(TrainEvent::Started { total_steps: total });
 
-        let checkpoint_every = config.output.checkpoint_every.max(1);
+        let checkpoint_every = config.output.checkpoint_every;
         for step in 1..=total {
             // Synthetic loss: exponential decay toward a noise floor, with a
             // small deterministic wobble so the rendered number looks alive.
@@ -96,7 +96,7 @@ impl Trainer for MockTrainer {
                 lr: config.optim.lr_at(step, total),
             });
 
-            if step % checkpoint_every == 0 {
+            if checkpoint_every > 0 && step % checkpoint_every == 0 {
                 let path = config
                     .output
                     .dir
