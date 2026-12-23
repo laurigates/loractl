@@ -107,7 +107,12 @@ VAE, and text encoder were all greenfield in burn.
   ([#163](https://github.com/laurigates/loractl/issues/163)).
   Proven by staged parity vs transformers on a checked-in tiny fixture
   (including a right-padded row) plus an opt-in real-weights + tokenizer-parity
-  proof.
+  proof. The encode phase runs the trunk on each caption's live tokens only
+  (`encode_caption_packed`), at their positions in the padded row, and writes
+  zeros for the padding. The MMDiT masks padded positions out, so entries cached
+  before and after this are interchangeable (`tests/qwen3vl_packed.rs`). The
+  per-caption encode time on the real 4B encoder has not been measured in either
+  form.
 - **M11 — Krea 2 MMDiT denoiser** ([#22](https://github.com/laurigates/loractl/issues/22)).
   `Mmdit` (`src/mmdit.rs`) ports `krea-ai/krea-2`'s ~12B **single-stream**
   `SingleStreamDiT` (text + image tokens concatenated through 28 identical
@@ -149,10 +154,11 @@ VAE, and text encoder were all greenfield in burn.
   phase of 68.6 s/image, so a phase-level delta cannot resolve it
   ([#217](https://github.com/laurigates/loractl/issues/217)). `just
   decode-probe` (`examples/decode_probe.rs`) prices the decode **in
-  isolation** instead — CPU-only, the real `decode_image_for_bucket` serial
-  versus a bounded rayon window mirroring `prepare_dataset`, an
-  identical-output gate, and the absolute per-image delta in the
-  `loractl-bench` `RESULT` schema. Its offline arm (generated synthetic images)
+  isolation** instead — CPU-only, with an identical-output gate. Three arms: the
+  loader from before the rewrite, the current `decode_image_for_bucket` serial,
+  and the same in `prepare_dataset`'s bounded rayon window. The absolute
+  per-image deltas, in the `loractl-bench` `RESULT` schema, separate the rewrite
+  from the pool. Its offline arm (generated synthetic images)
   keeps the harness runnable anywhere; the figure over the pinned Tuxemon set
   (`just dataset-fetch`) is still to be recorded here.
 - **M13 — Single-GPU 12B fit** ([#24](https://github.com/laurigates/loractl/issues/24)).
@@ -667,6 +673,19 @@ warmup/decay curve; under the default constant schedule it is a flat line.
   render/write error; the fallible `write_to` is what the offline tests drive.
   Empty, single-point, all-NaN and out-of-order series produce a valid image
   rather than panicking; non-finite steps are omitted and counted in a warning.
+- **Covers a resumed training**
+  ([#250](https://github.com/laurigates/loractl/issues/250)).
+  `crates/loractl-cli/src/step_log.rs`, behind the same feature, appends the
+  `step`, `checkpoint` and `sample` events to `<output.name>.steps.jsonl`. The
+  first step's number decides what an earlier log contributes: the rows before
+  it, from the resume source's directory. A checkpoint's log is looked up by
+  the resuming run's `output.name`, so a rename loses the earlier steps, and the
+  run's warning names the path it tried. Nothing is written before that step,
+  so a run that dies in setup keeps the old log. A run with no step left to
+  train plots the logged ones; it used to overwrite the curve with empty axes.
+- **Marks checkpoints and samples.** An orange line per `Checkpoint` and a
+  half-height green one per `Sample`, on both panels, restored across a resume
+  like the steps.
 - **Gated.** `just lint-plot` (CI `feature-lints`) and `just test-plot` (CI
   `test` job) cover the feature.
 - **`rerun` is a separate, later evaluation** (live scalars plus validation

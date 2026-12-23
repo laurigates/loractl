@@ -232,9 +232,23 @@ event stream as the progress bar (core is untouched), pure Rust — `plotters`
 with an embedded font, no system freetype/fontconfig. A failed plot is logged
 as a warning and **never fails the run**: the adapter already exists by then.
 It is only written when the run reaches `Finished`, so an aborted run leaves
-no curve. A resumed run plots only the steps it ran (its x axis starts at the
-resume step), and steps with a NaN/inf loss are omitted with a warning saying
-how many. `just lint-plot` / `just test-plot` cover it in CI.
+no curve. Vertical lines mark where the run wrote a checkpoint (orange) or a
+validation sample (green, half height). Steps with a NaN/inf loss are omitted
+with a warning saying how many. `just lint-plot` / `just test-plot` cover it in
+CI.
+
+While it trains, the same build appends every step, checkpoint and sample event
+to **`<output.dir>/<output.name>.steps.jsonl`**, one line each in the wire shape
+of [`docs/api/events.md`](docs/api/events.md). A resumed run restores the steps
+before its own from the log beside its resume source, so its curve covers the
+whole training. For a final adapter that is the log with the same stem; for a
+`checkpoint-N` file it is `<output.name>.steps.jsonl` under the resuming run's
+`output.name`, so resuming a checkpoint under a new name does not find the
+earlier steps. To keep them, first copy the old log to the new name beside the
+checkpoint. Rows at or after the resume step are dropped: resuming from an
+earlier checkpoint discards the abandoned branch, and a fresh run starts the log
+over. A run with no step left to train plots everything in the log. Steps trained by a build without the feature are missing from the log.
+When earlier steps are missing, the run warns and names the log it looked for.
 
 ### Sampling & adapter I/O
 

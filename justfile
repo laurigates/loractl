@@ -341,10 +341,11 @@ bench *args:
     cargo run --release -p loractl-core --features cuda --example bench_step -- "$@"
 
 # #217 decode-fraction probe: time the dataset scan's pixel work (read, Lanczos3
-# resize, center-crop, CHW pack) in ISOLATION, serial versus the bounded-window
-# rayon form, and print both arms plus the absolute per-image delta as
-# RESULT/MODEL/SANITY lines. The encode phase's wall clock cannot resolve this
-# (decode is ~0.05% of it); this can. CPU-only, no weights, runs in seconds.
+# resize, center-crop, CHW pack) in ISOLATION: the pre-#197 loader, the current
+# one serial, and its bounded-window rayon form. Prints the arms plus the
+# absolute per-image deltas as RESULT/MODEL/SANITY lines. The encode phase's
+# wall clock cannot resolve this (decode is ~0.05% of it); this can. CPU-only,
+# no weights, runs in seconds.
 # With no directory it decodes a generated synthetic set (offline smoke); for a
 # real figure, point it at a fetched dataset (decode cost tracks source size):
 #   just dataset-fetch tuxemon tmp/datasets/tuxemon-56 56

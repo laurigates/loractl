@@ -1,5 +1,6 @@
 //! Decode-fraction probe (#217) — what does the dataset scan's pixel work cost,
-//! in isolation, serial versus the bounded-window parallel form?
+//! in isolation: the pre-#197 loader, its serial rewrite, and the bounded-window
+//! parallel form?
 //!
 //! The encode phase's wall clock cannot answer that. Measured on the 4090 box
 //! (512px, `linoyts/Tuxemon`) decode + Lanczos resize + crop is ~36 ms/image
@@ -17,29 +18,29 @@
 //!
 //! ## What is timed
 //!
-//! The real public path, `decode_image_for_bucket` — read, decode, Lanczos3
-//! cover-resize, center-crop, CHW f32 pack — over the first N images of the
-//! directory, in two arms:
+//! Read, decode, Lanczos3 cover-resize, center-crop and CHW f32 pack over the
+//! first N images of the directory, in three arms:
 //!
-//! - `serial`: one image at a time, the pre-#178 interleaving.
-//! - `window`: a bounded rayon window, mirroring `prepare_dataset`'s pre-pass
-//!   (`dataset.rs`): `window = rayon::current_num_threads().clamp(1, 16)`
-//!   images decoded in parallel, collected position-indexed, then the next
-//!   window. `RAYON_NUM_THREADS=1` collapses it to the serial arm, exactly as
-//!   it does in `prepare_dataset`.
+//! - `legacy`: the loader before #197, one image at a time
+//!   (`tests/common/decode_serial_reference.rs`).
+//! - `serial`: the current `decode_image_for_bucket`, one image at a time.
+//! - `window`: `decode_image_for_bucket` in `prepare_dataset`'s bounded rayon
+//!   window: `dataset::decode_window()` images decoded in parallel, collected
+//!   position-indexed, then the next window. `RAYON_NUM_THREADS=1` collapses it
+//!   to the serial arm, exactly as it does in `prepare_dataset`.
 //!
-//! `decode_window()` and the pre-pass body are private to `dataset.rs` and the
-//! real pre-pass is welded to the encode closures and the latent cache, so
+//! The real pre-pass is welded to the encode closures and the latent cache, so
 //! calling `prepare_dataset` would time cache I/O and a stand-in encoder as
-//! well — the opposite of isolating the decode. The window loop is therefore
-//! mirrored here against the one public function that does the pixel work,
-//! rather than widening `dataset.rs`'s API for a measurement tool. The cost of
-//! that choice is that the mirror can drift from `decode_window()`'s clamp; the
-//! `MODEL` line prints the window it used so a reader can compare.
+//! well. The window loop is therefore repeated here around the one public
+//! function that does the pixel work.
+//!
+//! The real pre-pass also re-reads and hashes every missed file inside the
+//! window, to detect an image edited mid-run. The probe does not, so
+//! `excludes=` lists `content_hash`.
 //!
 //! Only the decode is inside the timer. Digesting each buffer (the identity
-//! check below) and dropping it happen outside it, in both arms alike, and every
-//! input file is read once beforehand so both arms run against a warm page cache.
+//! check below) and dropping it happen outside it, in every arm alike, and every
+//! input file is read once beforehand so all arms run against a warm page cache.
 //!
 //! ## Output
 //!
@@ -48,12 +49,15 @@
 //! - `MODEL label=decode_probe …` — the shape behind the figures: image count,
 //!   source (`real` or `synthetic`), mean source megapixels, bucket, thread
 //!   count, window, and `excludes=` naming what is NOT in the number.
-//! - `RESULT label=decode_serial ms=… total_ms=… images=… sanity=… x2_ratio=…`
-//!   and `RESULT label=decode_window …` — `ms=` is **per image**.
-//! - `RESULT label=decode_delta ms=… saved_total_ms=… speedup_x=…` — the
-//!   absolute per-image figure the issue asks for (serial minus window; negative
-//!   when the pool costs more than it saves), with the ratio beside it rather
-//!   than instead of it.
+//! - `RESULT label=decode_legacy ms=… total_ms=… images=… sanity=… x2_ratio=…`,
+//!   `RESULT label=decode_serial …` and `RESULT label=decode_window …` — `ms=`
+//!   is **per image**.
+//! - Three `RESULT label=… ms=… saved_total_ms=… speedup_x=…` lines, each the
+//!   absolute per-image difference of two arms (negative when the later one is
+//!   slower) with the ratio beside it: `decode_rewrite_delta` is legacy minus
+//!   serial (the removed full-frame copy and the row-wise write),
+//!   `decode_delta` is serial minus window (the rayon pool), and
+//!   `decode_total_delta` is legacy minus window, their sum.
 //! - `SANITY …` per arm — each arm is timed over one pass and over two more
 //!   (summed), and total time must roughly double. An elided decode would not.
 //!   The doubling is repeated passes rather than a concatenated list so the
@@ -61,7 +65,7 @@
 //!   window.
 //!
 //! A `sanity=SUSPECT` arm voids that arm's timing.
-//! The probe also fails (exit non-zero) if the two arms do not produce
+//! The probe also fails (exit non-zero) if the arms do not produce
 //! byte-identical buffers, or if any buffer is the wrong length or fails
 //! `plausible` (all zero / non-finite) — a faster number from a different
 //! output is not a speedup.
@@ -88,10 +92,14 @@
 
 use anyhow::{Context, Result, bail, ensure};
 use loractl_bench::{BenchResult, ModelLine, Sanity, plausible};
-use loractl_core::dataset::{BUCKET_ALIGN, Bucket, decode_image_for_bucket};
+use loractl_core::dataset::{BUCKET_ALIGN, Bucket, decode_image_for_bucket, decode_window};
 use rayon::prelude::*;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+
+#[path = "../tests/common/decode_serial_reference.rs"]
+mod decode_serial_reference;
+use decode_serial_reference::decode_serial_reference;
 
 /// The parsed command line.
 #[derive(Debug, PartialEq, Eq)]
@@ -247,29 +255,36 @@ fn vet(data: &[f32], bucket: Bucket, path: &Path) -> Result<u64> {
     Ok(digest(data))
 }
 
-/// The serial arm: one decode at a time. Only the decode is inside the timer.
-fn run_serial(paths: &[PathBuf], bucket: Bucket) -> Result<Arm> {
+/// One `decode` call at a time. Only the decode is inside the timer.
+fn run_serial_with(
+    decode: impl Fn(&Path, Bucket) -> Result<Vec<f32>>,
+    paths: &[PathBuf],
+    bucket: Bucket,
+) -> Result<Arm> {
     let mut elapsed = Duration::ZERO;
     let mut digests = Vec::with_capacity(paths.len());
     for path in paths {
         let t = Instant::now();
-        let data = decode_image_for_bucket(path, bucket)?;
+        let data = decode(path, bucket)?;
         elapsed += t.elapsed();
         digests.push(vet(&data, bucket, path)?);
     }
     Ok(Arm { elapsed, digests })
 }
 
-/// MIRRORS the private `decode_window()` in `crates/loractl-core/src/dataset.rs`
-/// (`rayon::current_num_threads().clamp(1, 16)`). If that function changes,
-/// `the_window_mirrors_dataset_rs_decode_window` fails and this must follow.
-fn default_window() -> usize {
-    rayon::current_num_threads().clamp(1, MAX_WINDOW)
+/// The legacy arm: the loader before #197.
+fn run_legacy(paths: &[PathBuf], bucket: Bucket) -> Result<Arm> {
+    let decode = |path: &Path, bucket| {
+        decode_serial_reference(path, bucket)
+            .with_context(|| format!("decoding {}", path.display()))
+    };
+    run_serial_with(decode, paths, bucket)
 }
 
-/// The cap in `dataset.rs::decode_window()`. Pinned against the real source by
-/// `the_window_mirrors_dataset_rs_decode_window`.
-const MAX_WINDOW: usize = 16;
+/// The serial arm: the current loader.
+fn run_serial(paths: &[PathBuf], bucket: Bucket) -> Result<Arm> {
+    run_serial_with(decode_image_for_bucket, paths, bucket)
+}
 
 /// The windowed arm: `window` images decoded in parallel, collected
 /// position-indexed (so output order is input order), then the next window —
@@ -293,21 +308,45 @@ fn run_windowed(paths: &[PathBuf], bucket: Bucket, window: usize) -> Result<Arm>
 }
 
 /// The identity gate: a speedup from a different output is not a speedup.
-fn check_identical(serial: &[u64], windowed: &[u64], paths: &[PathBuf]) -> Result<()> {
+fn check_identical(
+    (a_name, a): (&str, &[u64]),
+    (b_name, b): (&str, &[u64]),
+    paths: &[PathBuf],
+) -> Result<()> {
     ensure!(
-        serial.len() == windowed.len(),
-        "arms decoded different image counts: serial {} vs window {}",
-        serial.len(),
-        windowed.len()
+        a.len() == b.len(),
+        "arms decoded different image counts: {a_name} {} vs {b_name} {}",
+        a.len(),
+        b.len()
     );
-    for (i, (s, w)) in serial.iter().zip(windowed).enumerate() {
+    for (i, (x, y)) in a.iter().zip(b).enumerate() {
         ensure!(
-            s == w,
-            "arms disagree on {}: serial digest {s:016x} vs window {w:016x}",
+            x == y,
+            "arms disagree on {}: {a_name} digest {x:016x} vs {b_name} {y:016x}",
             paths[i].display()
         );
     }
     Ok(())
+}
+
+/// Per-image time of an arm over `n` images, as a `RESULT` line.
+fn arm_line(label: &str, arm: &Arm, sanity: Sanity, n: usize) -> BenchResult {
+    BenchResult::new(label, arm.elapsed / n as u32)
+        .with("total_ms", format!("{:.4}", ms(arm.elapsed)))
+        .with("images", n)
+        .with_sanity(sanity)
+}
+
+/// What going from one arm to another saves, per image.
+fn delta_line(label: &str, from: &Arm, to: &Arm, n: usize) -> BenchResult {
+    let (from, to) = (ms(from.elapsed), ms(to.elapsed));
+    let mut delta = BenchResult::new(label, Duration::ZERO)
+        .with("saved_total_ms", format!("{:.4}", from - to))
+        .with("speedup_x", format!("{:.3}", from / to));
+    // `BenchResult::new` takes a Duration, which cannot be negative; the delta
+    // is negative when the later arm is slower.
+    delta.ms = (from - to) / n as f64;
+    delta
 }
 
 fn ms(d: Duration) -> f64 {
@@ -349,17 +388,21 @@ fn probe(paths: &[PathBuf], bucket: Bucket, source: &str, window: usize) -> Resu
     ensure!(!paths.is_empty(), "no images to decode");
     let n = paths.len();
 
-    // Warm-up, untimed: page cache for EVERY file (the serial arm is timed
+    // Warm-up, untimed: page cache for EVERY file (the legacy arm is timed
     // first, so warming only one window's worth would hand it the cold reads
     // for the rest whenever N > window), the rayon pool's threads, and the
-    // allocator. Without it the first arm pays for all three.
+    // allocator. Without it the first arm pays for them.
     warm_page_cache(paths)?;
     run_windowed(&paths[..window.min(n)], bucket, window)?;
     run_serial(&paths[..1], bucket)?;
+    run_legacy(&paths[..1], bucket)?;
 
+    let (legacy, legacy_sanity) = timed_arm(&|p| run_legacy(p, bucket), paths)?;
     let (serial, serial_sanity) = timed_arm(&|p| run_serial(p, bucket), paths)?;
     let (windowed, window_sanity) = timed_arm(&|p| run_windowed(p, bucket, window), paths)?;
-    check_identical(&serial.digests, &windowed.digests, paths)?;
+    let serial_digests = ("serial", serial.digests.as_slice());
+    check_identical(("legacy", &legacy.digests), serial_digests, paths)?;
+    check_identical(serial_digests, ("window", &windowed.digests), paths)?;
 
     let mpx = paths
         .iter()
@@ -367,21 +410,6 @@ fn probe(paths: &[PathBuf], bucket: Bucket, source: &str, window: usize) -> Resu
         .sum::<Result<f64, _>>()
         .context("reading source dimensions")?
         / n as f64;
-
-    let per_image = |d: Duration| d / n as u32;
-    let (s_ms, w_ms) = (
-        ms(serial.elapsed) / n as f64,
-        ms(windowed.elapsed) / n as f64,
-    );
-    let mut delta = BenchResult::new("decode_delta", Duration::ZERO)
-        .with(
-            "saved_total_ms",
-            format!("{:.4}", ms(serial.elapsed) - ms(windowed.elapsed)),
-        )
-        .with("speedup_x", format!("{:.3}", s_ms / w_ms));
-    // `BenchResult::new` takes a Duration, which cannot be negative; the delta
-    // is negative exactly when the pool costs more than it saves.
-    delta.ms = s_ms - w_ms;
 
     let model = ModelLine::new("decode_probe")
         .with("images", n)
@@ -393,24 +421,20 @@ fn probe(paths: &[PathBuf], bucket: Bucket, source: &str, window: usize) -> Resu
         .with("identical", 1)
         .with(
             "excludes",
-            "vae_encode,text_encode,cache_io,digest,drop,device_upload",
+            "vae_encode,text_encode,cache_io,content_hash,digest,drop,device_upload",
         );
 
     Ok(vec![
         model.to_string(),
-        BenchResult::new("decode_serial", per_image(serial.elapsed))
-            .with("total_ms", format!("{:.4}", ms(serial.elapsed)))
-            .with("images", n)
-            .with_sanity(serial_sanity)
-            .to_string(),
+        arm_line("decode_legacy", &legacy, legacy_sanity, n).to_string(),
+        legacy_sanity.to_string(),
+        arm_line("decode_serial", &serial, serial_sanity, n).to_string(),
         serial_sanity.to_string(),
-        BenchResult::new("decode_window", per_image(windowed.elapsed))
-            .with("total_ms", format!("{:.4}", ms(windowed.elapsed)))
-            .with("images", n)
-            .with_sanity(window_sanity)
-            .to_string(),
+        arm_line("decode_window", &windowed, window_sanity, n).to_string(),
         window_sanity.to_string(),
-        delta.to_string(),
+        delta_line("decode_rewrite_delta", &legacy, &serial, n).to_string(),
+        delta_line("decode_delta", &serial, &windowed, n).to_string(),
+        delta_line("decode_total_delta", &legacy, &windowed, n).to_string(),
     ])
 }
 
@@ -440,7 +464,7 @@ fn run(args: &Args) -> Result<Vec<String>> {
         width: args.bucket.0,
         height: args.bucket.1,
     };
-    let window = default_window();
+    let window = decode_window();
     match &args.dir {
         Some(dir) => {
             let mut paths = list_images(dir)?;
@@ -472,6 +496,7 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use loractl_core::dataset::MAX_DECODE_WINDOW;
 
     fn argv(args: &[&str]) -> impl Iterator<Item = String> {
         args.iter()
@@ -572,21 +597,53 @@ mod tests {
         assert_eq!(names, ["a.jpg", "b.PNG", "d.jpeg"]);
     }
 
-    /// Drift guard for the mirrored window: `decode_window()` is private, so
-    /// read its source and assert the body is exactly what `default_window`
-    /// reproduces. A comment naming the function is not a check; this is.
     #[test]
-    fn the_window_mirrors_dataset_rs_decode_window() {
-        let src = include_str!("../src/dataset.rs");
-        let body = format!(
-            "fn decode_window() -> usize {{\n    rayon::current_num_threads().clamp(1, {MAX_WINDOW})\n}}"
-        );
-        assert!(
-            src.contains(&body),
-            "dataset.rs::decode_window() changed; update default_window()/MAX_WINDOW \
-             in decode_probe.rs to match"
-        );
-        assert!((1..=MAX_WINDOW).contains(&default_window()));
+    fn the_window_follows_the_pool_up_to_the_cap() {
+        let scratch = Scratch::new("decode-probe-test-pool").unwrap();
+        write_synthetic(&scratch.0, 1, (64, 48)).unwrap();
+        for (threads, want) in [(1, 1), (32, MAX_DECODE_WINDOW)] {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap();
+            let args = Args {
+                dir: Some(scratch.0.clone()),
+                images: Some(1),
+                bucket: (32, 32),
+                synthetic_size: (64, 48),
+            };
+            let model = &pool.install(|| run(&args)).unwrap()[0];
+            assert!(model.contains(&format!(" window={want} ")), "{model}");
+        }
+    }
+
+    /// The serial arms decode every path once with the function they are given,
+    /// and a legacy buffer that differs fails the gate under its own name.
+    #[test]
+    fn a_serial_arm_times_the_decode_it_is_given() {
+        let scratch = Scratch::new("decode-probe-test-arms").unwrap();
+        let paths = write_synthetic(&scratch.0, 3, (80, 60)).unwrap();
+        let bucket = Bucket {
+            width: 32,
+            height: 32,
+        };
+        let seen = std::cell::RefCell::new(Vec::new());
+        let perturbed = |path: &Path, bucket: Bucket| {
+            seen.borrow_mut().push(path.to_path_buf());
+            let mut data = decode_serial_reference(path, bucket)?;
+            data[0] += 0.5;
+            Ok(data)
+        };
+        let legacy = run_serial_with(perturbed, &paths, bucket).unwrap();
+        assert_eq!(*seen.borrow(), paths);
+        let serial = run_serial(&paths, bucket).unwrap();
+        let err = check_identical(
+            ("legacy", &legacy.digests),
+            ("serial", &serial.digests),
+            &paths,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("legacy digest"), "{err}");
     }
 
     /// The windowed arm must hand back input order at every window size,
@@ -607,8 +664,8 @@ mod tests {
         assert_eq!(unique.len(), 5);
         for window in [1, 2, 3, 99] {
             let windowed = run_windowed(&paths, bucket, window).unwrap();
-            check_identical(&serial.digests, &windowed.digests, &paths)
-                .unwrap_or_else(|e| panic!("window {window}: {e}"));
+            let (a, b) = (("serial", &*serial.digests), ("window", &*windowed.digests));
+            check_identical(a, b, &paths).unwrap_or_else(|e| panic!("window {window}: {e}"));
         }
     }
 
@@ -617,10 +674,11 @@ mod tests {
     #[test]
     fn the_identity_gate_rejects_a_different_output() {
         let paths = vec![PathBuf::from("a.jpg"), PathBuf::from("b.jpg")];
-        assert!(check_identical(&[1, 2], &[1, 2], &paths).is_ok());
-        let err = check_identical(&[1, 2], &[1, 3], &paths).unwrap_err();
+        let check = |b: &[u64]| check_identical(("serial", &[1, 2]), ("window", b), &paths);
+        assert!(check(&[1, 2]).is_ok());
+        let err = check(&[1, 3]).unwrap_err();
         assert!(err.to_string().contains("b.jpg"), "{err}");
-        assert!(check_identical(&[1, 2], &[1], &paths).is_err());
+        assert!(check(&[1]).is_err());
     }
 
     #[test]
@@ -650,7 +708,7 @@ mod tests {
     }
 
     /// End to end on a tiny synthetic set: the printed lines carry the schema
-    /// the doc promises, and the delta is the arithmetic difference of the two
+    /// the doc promises, and each delta is the arithmetic difference of its two
     /// arms' `ms=`.
     #[test]
     fn the_probe_prints_the_documented_lines() {
@@ -677,6 +735,7 @@ mod tests {
             assert!(model.contains(term), "{model}");
         }
         assert!(model.contains("excludes="), "{model}");
+        assert!(model.contains("content_hash"), "{model}");
         let field = |line: &str, key: &str| -> f64 {
             line.split_whitespace()
                 .find_map(|t| t.strip_prefix(key))
@@ -684,19 +743,28 @@ mod tests {
                 .parse()
                 .unwrap()
         };
-        let serial = by_prefix("RESULT label=decode_serial ");
-        let window = by_prefix("RESULT label=decode_window ");
-        let delta = by_prefix("RESULT label=decode_delta ");
-        assert!(serial.contains("images=3") && serial.contains("x2_ratio="));
-        assert!(window.contains("images=3") && window.contains("x2_ratio="));
-        // The lines print four decimals, so allow that rounding.
-        let diff = field(serial, "ms=") - field(window, "ms=");
-        assert!(
-            (field(delta, "ms=") - diff).abs() < 2e-4,
-            "{delta} vs {diff}"
-        );
-        assert!(delta.contains("saved_total_ms=") && delta.contains("speedup_x="));
-        assert_eq!(lines.iter().filter(|l| l.starts_with("SANITY ")).count(), 2);
+        let result = |label: &str| by_prefix(&format!("RESULT label={label} "));
+        for (label, from, to) in [
+            ("decode_rewrite_delta", "decode_legacy", "decode_serial"),
+            ("decode_delta", "decode_serial", "decode_window"),
+            ("decode_total_delta", "decode_legacy", "decode_window"),
+        ] {
+            let (delta, from, to) = (result(label), result(from), result(to));
+            for arm in [from, to] {
+                assert!(
+                    arm.contains("images=3") && arm.contains("x2_ratio="),
+                    "{arm}"
+                );
+            }
+            // The lines print four decimals, so allow that rounding.
+            let diff = field(from, "ms=") - field(to, "ms=");
+            assert!(
+                (field(delta, "ms=") - diff).abs() < 2e-4,
+                "{delta} vs {diff}"
+            );
+            assert!(delta.contains("saved_total_ms=") && delta.contains("speedup_x="));
+        }
+        assert_eq!(lines.iter().filter(|l| l.starts_with("SANITY ")).count(), 3);
     }
 
     /// The 2x sanity pass must not depend on the window's tail shape. A fake
