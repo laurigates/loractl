@@ -4,29 +4,35 @@ paths:
 ---
 # wgpu/Metal Numerics Were Broken on burn 0.21 — Suspect the Backend Before Your Math
 
-**The workspace is on burn 0.22.1 and the tables below are from 0.21.** They have not
-been repeated on a real GPU or a Mac, so treat #5162 as open until the ladder at the
-end says otherwise. The synthetic smokes of `just test-wgpu` did run on both versions,
-on popos (RTX 4090, Vulkan, 2026-12-23):
+**The workspace is on burn 0.22.1 and the tables below are from 0.21.** On Vulkan and
+cuda, 0.22 clears f32 and still breaks f16. Metal has not been re-run, so treat #5162 as
+open there until the ladder at the end says otherwise.
+
+`grad_compare` on burn 0.22 (popos, RTX 4090, driver 595.104.02, 2026-12-23), loaded
+weights, params-only:
+
+| arm | loss | LoRA B-grads |
+|---|---|---|
+| ndarray f32 | 0.802559 | ground truth |
+| wgpu-Vulkan f32 | 0.802559 | ratio 1.000, all 14 sites |
+| cuda f32 | 0.802561 | ratio 0.999–1.001, all 14 sites |
+| wgpu-Vulkan f16 | 0.801758 | **all NaN** |
+| cuda f16 | 0.801758 | **all NaN** (on 0.21: a wrong loss and exact zeros) |
+
+The synthetic smokes of `just test-wgpu` ran on both versions, on the same card and day:
 
 | smoke | burn 0.21 (`b43ace6`) | burn 0.22 (`c89ffdf`) |
 |---|---|---|
 | `wgpu_training_smoke` (f32) | NaN adapter, save refused | pass |
 | `wgpu_f16_checkpointing_smoke` | NaN adapter, save refused | **NaN adapter, save refused** |
 
-`just test-cuda` passes on 0.22 on the same card. `grad_compare` on 0.22 has run only on
-Mesa's software Vulkan driver (lavapipe, 2026-12-23), loaded weights, params-only:
-
-| arm | loss | LoRA B-grads |
-|---|---|---|
-| ndarray f32 | 0.802559 | ground truth |
-| wgpu f32 | 0.802559 | ratio 1.000, all 14 sites |
-| wgpu f16 | 0.801758 | **all NaN** |
+`just test-cuda` passes on 0.22 there. Mesa's software Vulkan driver (lavapipe) gives the
+same three `grad_compare` rows for ndarray and wgpu.
 
 `DiffusionTrainer` agrees on the same driver. Twenty f32 steps on tiny-krea2 end
 1.7e-4 (relative) from the CPU loss, with the same loss bits with and without block
 checkpointing; at f16 it skips updates over non-finite gradients from step 1. There
-is no 0.21 run on lavapipe to compare with, so this does not show that f32 is fixed.
+is no 0.21 run on lavapipe to compare with.
 
 On this Apple-Silicon host, burn 0.21's wgpu (Metal) backend produced **silent
 numeric corruption** in exactly the configuration LoRA training uses: a
