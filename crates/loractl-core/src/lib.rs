@@ -56,11 +56,6 @@
 //! [`compute`] turns the config into a device, leaving every front-end seam
 //! untouched.
 
-// burn's cubecl/wgpu backends generate deeply-nested associated-type chains that
-// overflow the default recursion limit of 128 once the `wgpu` feature compiles.
-// Inert for the default ndarray build; bump higher if a `--features wgpu` build
-// ever reports a recursion-limit overflow.
-#![recursion_limit = "256"]
 // Core is the pipeline's public contract, and its front-ends read these docs;
 // keep every public item documented. `just lint` runs clippy with `-D
 // warnings`, so once the existing gaps are filled this warn is effectively a
