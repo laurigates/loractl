@@ -284,7 +284,7 @@ test-turbo-real fp8_path:
 # variant) on a real GPU — Metal on Apple Silicon. The ONLY way the
 # double-gated `#[ignore]`d smokes run; never fires in CI.
 test-wgpu:
-    cargo test -p loractl-core --features wgpu -- --ignored wgpu
+    cargo test --no-fail-fast -p loractl-core --features wgpu --test wgpu_smoke -- --ignored wgpu
 
 # Run the cuda GPU smokes (the synthetic f32 + grad-checkpointing smoke and
 # the tiny-krea2 diffusion e2e) on a real NVIDIA GPU — Linux + CUDA toolkit
