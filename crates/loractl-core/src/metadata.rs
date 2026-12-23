@@ -315,8 +315,16 @@ pub(crate) fn tag_frequency<'a>(
     freq
 }
 
+/// The dataset's name in the header (the `ss_dataset_dirs` key): its folder
+/// name, never the path.
+pub(crate) fn dataset_name(path: &Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "dataset".to_string())
+}
+
 /// The `ss_base_model_version` label for a model variant.
-fn base_model_version(variant: ModelVariant) -> &'static str {
+pub(crate) fn base_model_version(variant: ModelVariant) -> &'static str {
     match variant {
         ModelVariant::Krea2 => "krea-2-raw",
         ModelVariant::Krea2Turbo => "krea-2-turbo",
@@ -460,6 +468,23 @@ pub fn build_metadata(facts: &RunFacts<'_>) -> LoraMetadata {
         "ss_caption_dropout_rate",
         num32(config.dataset.caption_dropout_rate),
     );
+    // Same for kohya's `--caption_tag_dropout_rate` (#220). The other two
+    // describe it, so they are written only when it is on; kohya has no key for
+    // the variant count.
+    m.set(
+        "ss_caption_tag_dropout_rate",
+        num32(config.dataset.caption_tag_dropout_rate),
+    );
+    if config.dataset.caption_tag_dropout_rate > 0.0 {
+        m.set(
+            "ss_keep_tokens",
+            config.dataset.caption_keep_tags.to_string(),
+        );
+        m.set(
+            "ss_loractl_caption_tag_dropout_variants",
+            config.dataset.caption_tag_dropout_variants.to_string(),
+        );
+    }
     // Per-target rank/alpha overrides and the target patterns themselves have
     // no kohya key of their own; kohya's `ss_network_args` is exactly the
     // "arguments this network was built with" slot, so they ride there.

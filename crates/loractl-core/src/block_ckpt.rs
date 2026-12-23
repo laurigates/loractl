@@ -60,7 +60,7 @@
 use burn::backend::Autodiff;
 use burn::module::{AutodiffModule, Module, Param};
 use burn::optim::GradientsParams;
-use burn::tensor::backend::AutodiffBackend;
+use burn::tensor::backend::{AutodiffBackend, ExecutionError};
 use burn::tensor::{ElementConversion, Tensor};
 
 use crate::adapters::LoraAdapters;
@@ -99,6 +99,11 @@ fn track_adapters<G: AutodiffBackend>(mut set: LoraAdapters<G>) -> LoraAdapters<
 /// trainer's batch tensors). `loss_scale` is folded into the head seed
 /// exactly like the monolithic path's `loss * loss_scale` (AdamW is
 /// scale-invariant; the scale exists to keep f16 gradients representable).
+///
+/// # Errors
+///
+/// The loss readback is where the backend reports an error it recorded since
+/// the last one; the caller adds which step it was.
 #[allow(clippy::too_many_arguments)]
 pub fn checkpointed_step<AB>(
     mmdit_inner: &Mmdit<AB::InnerBackend>,
@@ -110,7 +115,7 @@ pub fn checkpointed_step<AB>(
     mask: Tensor<AB::InnerBackend, 2>,
     target: Tensor<AB::InnerBackend, 3>,
     loss_scale: f32,
-) -> (f32, GradientsParams)
+) -> Result<(f32, GradientsParams), ExecutionError>
 where
     AB: AutodiffBackend + QuantBackend,
     AB::InnerBackend: QuantBackend,
@@ -151,7 +156,7 @@ where
             .narrow(1, cap.txt_len, cap.img_len);
         let diff = pred - Tensor::from_inner(target);
         let loss = diff.clone().mul(diff).mean();
-        let loss_value: f32 = loss.clone().into_scalar().elem();
+        let loss_value: f32 = loss.clone().try_into_scalar()?.elem();
         let mut grads = (loss * loss_scale).backward();
         let grad_x = x2
             .grad_remove(&mut grads)
@@ -203,5 +208,5 @@ where
             .expect("the block input feeds the block output — its gradient must exist");
     }
 
-    (loss_value, out)
+    Ok((loss_value, out))
 }

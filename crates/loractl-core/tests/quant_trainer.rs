@@ -119,6 +119,7 @@ fn config(out: &TempDir, dataset: PathBuf, steps: u64) -> TrainConfig {
             bucketing: BucketMode::Aspects,
             min_bucket_resolution: None,
             caption_dropout_rate: 0.0,
+            ..Default::default()
         },
         optim: OptimConfig {
             lr: 0.01,
@@ -443,7 +444,7 @@ fn tiny_krea2_int8_trains_end_to_end_and_exports_kohya() {
     );
     // The event names what WAS and what was NOT restored.
     assert!(note.contains("AdamW moments for"), "{note}");
-    assert!(note.contains("RNG stream"), "{note}");
+    assert!(note.contains("noise draws"), "{note}");
     assert!(note.contains("resume.auto"), "{note}");
     assert_eq!(
         kohya_keys(&adapter_resume),

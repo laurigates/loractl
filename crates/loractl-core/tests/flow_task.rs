@@ -37,6 +37,7 @@ fn flow_sampling_cfg(backend: BackendKind) -> TrainConfig {
             bucketing: BucketMode::Aspects,
             min_bucket_resolution: None,
             caption_dropout_rate: 0.0,
+            ..Default::default()
         },
         optim: OptimConfig {
             lr: 0.01,

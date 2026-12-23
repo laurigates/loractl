@@ -139,23 +139,25 @@ const VALIDATION_SAMPLE_SEED: u64 = 0;
 pub struct BurnTrainer;
 
 impl Trainer for BurnTrainer {
-    fn train(&mut self, config: &TrainConfig, sink: &mut dyn FnMut(TrainEvent)) -> Result<PathBuf> {
-        // Config validation FIRST — deliberately BEFORE the backend match, so
-        // it is compiled once (not per backend arm) and an invalid combination
-        // fails identically on every backend: before `B::seed`, before any
-        // TrainEvent reaches the sink, before any filesystem I/O.
-        config.optim.validate(config.steps)?;
-        config.dataset.validate()?;
+    fn validate(&self, config: &TrainConfig) -> Result<()> {
+        config.validate()?;
         // `config.rs` carries no `deny_unknown_fields`, so a knob this trainer
         // merely ignored would be the schema's quietest failure: the synthetic
         // and MNIST tasks have no captions, so there is nothing to drop.
-        if config.dataset.caption_dropout_rate > 0.0 {
-            anyhow::bail!(
-                "dataset.caption_dropout_rate = {} has no effect on this trainer — the \
-                 synthetic/MNIST tasks have no captions to drop. It applies to the diffusion \
-                 (image + caption) trainer only; set it to 0",
-                config.dataset.caption_dropout_rate
-            );
+        for (key, rate) in [
+            ("caption_dropout_rate", config.dataset.caption_dropout_rate),
+            (
+                "caption_tag_dropout_rate",
+                config.dataset.caption_tag_dropout_rate,
+            ),
+        ] {
+            if rate > 0.0 {
+                anyhow::bail!(
+                    "dataset.{key} = {rate} has no effect on this trainer — the \
+                     synthetic/MNIST tasks have no captions to drop. It applies to the diffusion \
+                     (image + caption) trainer only; set it to 0"
+                );
+            }
         }
         if config.task == TaskKind::FlowMatching && config.output.sample_every > 0 {
             anyhow::bail!(
@@ -188,6 +190,15 @@ impl Trainer for BurnTrainer {
                 config.compute.quant
             );
         }
+        Ok(())
+    }
+
+    fn train(&mut self, config: &TrainConfig, sink: &mut dyn FnMut(TrainEvent)) -> Result<PathBuf> {
+        // Config validation FIRST — deliberately BEFORE the backend match, so
+        // it is compiled once (not per backend arm) and an invalid combination
+        // fails identically on every backend: before `B::seed`, before any
+        // TrainEvent reaches the sink, before any filesystem I/O.
+        self.validate(config)?;
 
         // Runtime dispatch over the config-selected backend. The ndarray arm is
         // always compiled; each GPU arm is `#[cfg]`-gated and paired with a
@@ -471,7 +482,7 @@ fn run_classification<B: AutodiffBackend>(
         .with_weight_decay(config.optim.weight_decay as f32)
         .init::<B, LoraMlp<B>>();
     let loss_fn = CrossEntropyLossConfig::new().init(&device);
-    let checkpoint_every = config.output.checkpoint_every.max(1);
+    let checkpoint_every = config.output.checkpoint_every;
     let sample_every = config.output.sample_every;
 
     for step in 1..=total {
@@ -496,7 +507,7 @@ fn run_classification<B: AutodiffBackend>(
         // `step` consumes the module and returns a new one — must reassign.
         model = optim.step(lr, model, grads);
 
-        let want_checkpoint = step % checkpoint_every == 0;
+        let want_checkpoint = checkpoint_every > 0 && step % checkpoint_every == 0;
         let want_sample = sample_every > 0 && step % sample_every == 0;
         if want_checkpoint || want_sample {
             // Compute the eval-mode snapshot once and reuse it for both
@@ -601,7 +612,7 @@ fn run_flow_matching<B: AutodiffBackend>(
     let mut optim = AdamWConfig::new()
         .with_weight_decay(config.optim.weight_decay as f32)
         .init::<B, LoraMlp<B>>();
-    let checkpoint_every = config.output.checkpoint_every.max(1);
+    let checkpoint_every = config.output.checkpoint_every;
 
     for step in 1..=total {
         // #212: the scheduled rate for this global step (== `optim.lr` by default).
@@ -625,7 +636,7 @@ fn run_flow_matching<B: AutodiffBackend>(
         // `step` consumes the module and returns a new one — must reassign.
         model = optim.step(lr, model, grads);
 
-        if step % checkpoint_every == 0 {
+        if checkpoint_every > 0 && step % checkpoint_every == 0 {
             let path = config
                 .output
                 .dir

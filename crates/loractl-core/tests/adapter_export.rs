@@ -202,3 +202,43 @@ fn multi_delta_export_writes_distinct_keys_per_target() {
         );
     }
 }
+
+/// A diverged update must not become an artifact. The refusal comes before the
+/// file is opened, so an earlier export at the same path survives.
+#[test]
+fn a_non_finite_factor_is_refused_and_the_previous_export_survives() {
+    let device = Default::default();
+    let export = |a: f32, b: f32, path: &std::path::Path| {
+        let (mut a_init, mut b_init) = (A_INIT.to_vec(), B_INIT.to_vec());
+        a_init[3] = a;
+        b_init[5] = b;
+        let linear = |values: Vec<f32>, dims: [usize; 2]| Linear::<TB> {
+            weight: Param::from_data(TensorData::new(values, dims), &device),
+            bias: None,
+        };
+        let set = LoraAdapters {
+            deltas: vec![LoraDelta {
+                lora_a: linear(a_init, [4, 2]),
+                lora_b: linear(b_init, [2, 6]),
+                scaling: ALPHA / RANK as f64,
+                dropout: DropoutConfig::new(0.0).init(),
+            }],
+            targets: vec![PATH.to_string()],
+        };
+        export_adapters(&set, ExportFormat::KohyaSs, None, path)
+    };
+
+    let out = TempDir::new("adapter-export-nan");
+    let path = out.0.join("adapter.safetensors");
+    export(0.4, -0.06, &path).expect("a finite set exports");
+    let good = std::fs::read(&path).unwrap();
+
+    for (a, b, key) in [
+        (f32::NAN, -0.06, "lora_down.weight"),
+        (0.4, f32::NEG_INFINITY, "lora_up.weight"),
+    ] {
+        let err = export(a, b, &path).expect_err("a non-finite factor must be refused");
+        assert!(format!("{err:#}").contains(key), "{err:#}");
+        assert_eq!(std::fs::read(&path).unwrap(), good, "{key}");
+    }
+}

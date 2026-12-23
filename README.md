@@ -163,7 +163,14 @@ separate, CPU-only binary: `cargo install --path crates/loractl-api`.
   default; see `config/examples/lora.yaml`. Before the first step the run
   reports how many rows it will train unconditioned (`caption dropout: 37 of
   400 rows over steps 1..=200 (9.3%)`, #251), exact rather than estimated
-  because the generator is pure. Per-tag dropout is #220.
+  because the generator is pure.
+- **Per-tag caption dropout** (#220). `dataset.caption_tag_dropout_rate`
+  (default `0.0`) drops each comma-separated tag with that probability,
+  independently (kohya's `--caption_tag_dropout_rate`), so tags that are on
+  every caption still work in a prompt that has only some of them. It does not
+  detach a look that every image shares from its token; that needs images
+  without it. See [Per-tag caption dropout](#per-tag-caption-dropout) for the
+  cost.
 - **Numerics proof.** `just test` runs an always-on, offline test that pins the
   LoRA toy's trained factors and per-step losses against a checked-in PyTorch
   golden (`1e-5` tolerance; frozen base bit-exact), plus a black-box
@@ -177,7 +184,8 @@ never resume: a rerun starts over.
 `steps` is a **total**. To train a finished 500-step LoRA to 1000 steps, set
 `steps: 1000` and run the same config again: it loads
 `<output.dir>/<output.name>.safetensors` and runs steps 501 to 1000. Running a
-finished config again without raising `steps` trains nothing.
+finished config again without raising `steps` trains nothing and leaves the file
+as it is.
 
 | Flag | Effect |
 |---|---|
@@ -186,25 +194,37 @@ finished config again without raising `steps` trains nothing.
 | `--resume-unfinished` | Accept an adapter at the final path whose metadata says its run did not finish |
 
 The weights, the step count and the optimizer state (from
-`<name>.optim.safetensors`, next to the adapter) carry over. The random stream
-does not, so the result differs from an uninterrupted run. The run prints a
-warning that says what was and was not restored.
+`<name>.optim.safetensors`, next to the adapter) carry over. Timesteps and noise
+depend only on the seed and the step number, so they continue as well. The masks
+of `lora.dropout` do not. The run prints a warning that says what was and was
+not restored.
 
 Before you extend a run:
 
 - **The final file is overwritten.** The 500-step version stays available as
-  `checkpoint-500.safetensors`. Checkpoint names hold only the step number, so
-  give each experiment its own `output.dir`.
-- **After an interruption, name the checkpoint.** A plain rerun starts from the
-  final file, or from step 1 if there is none. It never picks up the newest
-  checkpoint by itself: pass `--resume <output.dir>/checkpoint-750.safetensors`.
+  `checkpoint-500.safetensors`. Adapters finished with version 1.1.0 or earlier
+  have no such file, so copy theirs (and `<name>.optim.safetensors`) first.
+  Checkpoint names hold only the step number, so give each experiment its own
+  `output.dir`; another `output.name` is not enough.
+- **After an interruption, name the checkpoint.** A plain rerun stops when the
+  output dir holds a checkpoint newer than the final file, or checkpoints and no
+  final file. It prints the `--resume` command for the newest one and does not
+  pick it up by itself. Checkpoints older than the final file are ignored. Moving
+  a finished adapter out of the output dir has the same effect, because its
+  `checkpoint-N` stays: pass `--no-resume` or use a new `output.dir` to train
+  again. A killed run can leave a `*.tmp<number>-<number>` file, which is safe to
+  delete.
 - **Keep `lora.rank` and `lora.alpha`.** Changing either one is an error.
+- **Keep the base model, the dataset folder's name and `lora.targets`.** If one
+  of them differs, a plain rerun stops, because the adapter at that path looks
+  like another experiment's. `--resume <file>` accepts a different base model or
+  folder name; different targets are always an error.
 - **`linear` and `cosine` schedules follow the new total**, so the learning rate
   jumps back up at step 501. The run warns about this.
 - **`--no-metadata` files have no step count.** The weights load, but numbering
   restarts at 1, so `steps: 1000` trains 1000 more steps.
 
-**Changing the dataset in between** is allowed. The remaining steps use the new
+**Changing the images or captions in between** is allowed. The remaining steps use the new
 images and captions, and only what changed is re-encoded. The run does not warn
 that the dataset is different. A new image gets fewer passes than the others,
 and the earlier steps keep the influence of the old captions. That is fine for
@@ -232,9 +252,23 @@ event stream as the progress bar (core is untouched), pure Rust — `plotters`
 with an embedded font, no system freetype/fontconfig. A failed plot is logged
 as a warning and **never fails the run**: the adapter already exists by then.
 It is only written when the run reaches `Finished`, so an aborted run leaves
-no curve. A resumed run plots only the steps it ran (its x axis starts at the
-resume step), and steps with a NaN/inf loss are omitted with a warning saying
-how many. `just lint-plot` / `just test-plot` cover it in CI.
+no curve. Vertical lines mark where the run wrote a checkpoint (orange) or a
+validation sample (green, half height). Steps with a NaN/inf loss are omitted
+with a warning saying how many. `just lint-plot` / `just test-plot` cover it in
+CI.
+
+While it trains, the same build appends every step, checkpoint and sample event
+to **`<output.dir>/<output.name>.steps.jsonl`**, one line each in the wire shape
+of [`docs/api/events.md`](docs/api/events.md). A resumed run restores the steps
+before its own from the log beside its resume source, so its curve covers the
+whole training. For a final adapter that is the log with the same stem; for a
+`checkpoint-N` file it is `<output.name>.steps.jsonl` under the resuming run's
+`output.name`, so resuming a checkpoint under a new name does not find the
+earlier steps. To keep them, first copy the old log to the new name beside the
+checkpoint. Rows at or after the resume step are dropped: resuming from an
+earlier checkpoint discards the abandoned branch, and a fresh run starts the log
+over. A run with no step left to train plots everything in the log. Steps trained by a build without the feature are missing from the log.
+When earlier steps are missing, the run warns and names the log it looked for.
 
 ### Sampling & adapter I/O
 
@@ -356,6 +390,9 @@ dataset:
   # min_bucket_resolution:   # grid only; defaults to resolution / 2
   # caption_dropout_rate: 0.05  # (#219) chance per example per step that the
   #                          # caption is replaced by "" — default 0 (off)
+  # caption_tag_dropout_rate: 0.2   # (#220) chance per tag — default 0 (off)
+  # caption_tag_dropout_variants: 4 # cached tag subsets per caption
+  # caption_keep_tags: 1            # leading tags that never drop
 ```
 
 - **Any size and aspect ratio is accepted — no pre-processing needed.** Each
@@ -364,10 +401,11 @@ dataset:
   roughly `resolution²` pixels. That crop is **lossy at the edges**: an image
   far from every bucket's aspect loses the overflow, so crop it yourself when
   the subject sits near a border — or see `bucketing: grid` below.
-- **`.png`, `.jpg`, `.jpeg` only** — every other extension is skipped
-  *silently*. A folder of `.webp` therefore reads as empty and fails fast (`no
-  .png/.jpg/.jpeg images found in …`); a folder with a few of them quietly
-  trains on fewer images than you counted.
+- **`.png`, `.jpg`, `.jpeg` only** — images in other formats (`.webp`, `.heic`,
+  `.tiff`, …) are skipped. A run warns once about them before the encode phase,
+  with the count and the first few names, and `loractl captions check` lists
+  them all. A folder holding nothing else fails fast (`no .png/.jpg/.jpeg images
+  found in …`).
 - **`resolution` must be a multiple of 16** (Krea 2's compression × patch
   grid). An unaligned value is a config error, not a panic.
 
@@ -405,6 +443,37 @@ captioner for any OpenAI-compatible vision server, such as a local Ollama:
 ```sh
 CAPTION_MODEL=<vision-model> loractl captions draft path/to/my-images --with scripts/caption-openai.py --trigger-word "sks woman"
 ```
+
+#### Per-tag caption dropout
+
+Each tag subset is a separate text encoding (60 MiB on Krea 2), so subsets are
+not drawn freely at every step. Each caption gets
+`caption_tag_dropout_variants` of them, encoded up front, and training cycles
+through them, one per epoch.
+
+- **Cost.** At the default 4 variants, 50 images need up to 200 extra encodes
+  and 11.7 GiB of cache on top of the 2.9 GiB for the captions. Equal subsets
+  of a caption are stored once, so the real figure is lower. The run warns with
+  the number of encodes and their size before the first one, and skips variants
+  it is too short to reach (one is used per epoch).
+- **Reuse.** The subsets depend on the caption, the file name, the rate and
+  `caption_keep_tags`, not on `seed`, so a seed or learning-rate sweep shares them. Raising the variant
+  count encodes only the new ones.
+- **`caption_keep_tags: 1`** keeps the first tag, normally the trigger word, so
+  no image is ever trained with another tag but without the trigger. Set it to
+  `0` to let the trigger drop as well.
+- **Choosing the count.** For two tags that can both drop, the share of images
+  that never show one without the other is about 21% at rate 0.2 with 4
+  variants, and 5% with 8. At rate 0.1 it is 45% and 20%. Use 8 or more at low
+  rates or for sets of about 10 images. These are computed, not measured on a
+  trained adapter.
+- **Tag captions only.** A sentence is split at its commas too. A run whose
+  captions have nothing to drop is refused.
+- **Cleaning up.** `loractl cache prune` removes the variants of edited or
+  deleted captions. It keeps those of a rate you no longer use; delete them with
+  `rm <dataset>/.loractl-cache/*.tagdrop.safetensors`.
+
+With `caption_dropout_rate` also set, the whole caption is decided first.
 
 #### Bucketing knobs
 
@@ -560,12 +629,11 @@ for the configuration it holds for and what it does not license. It is **not**
 comparable to other trainers' published `s/it`: a step time belongs to the
 model and config, not the trainer.
 
-**512px is the only point any of that was measured at.** A config that leaves
-it — a larger `dataset.resolution`, or a dataset big enough that its cached
-conditioning alone eats the headroom — now gets one warning *before* the encode
-phase, naming what changed and by how much (the trunk sequence at both
-resolutions, the retained block inputs at both) and pointing at `just
-step-probe`. It is advisory, not a refusal: a large resolution is legal, merely
+**512px is the only point any of that was measured at.** A config with a larger
+`dataset.resolution` gets one warning *before* the encode phase, naming what
+changed and by how much (the trunk sequence at both resolutions, the retained
+block inputs at both) and pointing at `just step-probe`. The number of images
+does not matter: training loads one batch at a time. The warning is advisory, not a refusal: a large resolution is legal, merely
 unmeasured. There is no knob to silence it.
 
 ## Observability (GlitchTip / Sentry)

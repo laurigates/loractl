@@ -99,6 +99,39 @@ impl TrainConfig {
             .iter()
             .any(|k| k.eq_ignore_ascii_case(first))
     }
+
+    /// Reject numeric values that would otherwise be clamped, train in the
+    /// wrong direction, or fail after the model has loaded. Every message
+    /// names the config key. Called by every trainer before any backend work.
+    ///
+    /// `steps: 0` is not an error: the trainers run it as one step.
+    pub fn validate(&self) -> anyhow::Result<()> {
+        self.optim.validate(self.steps)?;
+        self.dataset.validate()?;
+        self.lora.validate()?;
+        if self.task == TaskKind::FlowMatching {
+            self.flow.validate()?;
+        }
+        Ok(())
+    }
+}
+
+/// Reject `value` unless it is finite and greater than 0 as an `f32`, the type
+/// the tensor ops receive it in (`1e39` is finite as `f64` and infinite there).
+fn require_positive(key: &str, value: f64) -> anyhow::Result<()> {
+    let v = value as f32;
+    if !(v.is_finite() && v > 0.0) {
+        anyhow::bail!("{key} = {value} must be a finite f32 greater than 0");
+    }
+    Ok(())
+}
+
+/// Reject `value` unless it is finite as an `f32`.
+fn require_finite(key: &str, value: f64) -> anyhow::Result<()> {
+    if !(value as f32).is_finite() {
+        anyhow::bail!("{key} = {value} must be a finite f32");
+    }
+    Ok(())
 }
 
 impl Default for TrainConfig {
@@ -234,7 +267,9 @@ pub struct ModelConfig {
     /// instead of `base/<variant default | checkpoint>`. Absolute paths are
     /// used verbatim; relative paths join onto `base`. fp8-vs-bf16 (including
     /// ComfyUI's scaled-fp8 with `comfy_quant` markers) is auto-detected from
-    /// the header. Env: `LORACTL_MODEL__DENOISER`.
+    /// the header. A repack with integer weights (ComfyUI's int8 files) is
+    /// refused before the encode phase; use bf16/f16/f32 or scaled-fp8 and set
+    /// `compute.quant` instead. Env: `LORACTL_MODEL__DENOISER`.
     #[serde(default)]
     pub denoiser: Option<PathBuf>,
     /// Full path to the **text encoder** file (Qwen3-VL), overriding
@@ -385,6 +420,33 @@ impl Default for LoraConfig {
     }
 }
 
+impl LoraConfig {
+    /// Reject a zero rank, a non-positive or non-finite alpha (both including
+    /// the per-target overrides), and a dropout outside `[0, 1)`.
+    pub fn validate(&self) -> anyhow::Result<()> {
+        let check = |prefix: &str, rank: Option<u32>, alpha: Option<f32>| {
+            if rank == Some(0) {
+                anyhow::bail!("{prefix}.rank = 0 must be at least 1");
+            }
+            match alpha {
+                Some(alpha) => require_positive(&format!("{prefix}.alpha"), alpha as f64),
+                None => Ok(()),
+            }
+        };
+        check("lora", Some(self.rank), Some(self.alpha))?;
+        for (i, target) in self.targets.iter().enumerate() {
+            check(&format!("lora.targets[{i}]"), target.rank, target.alpha)?;
+        }
+        if !(0.0..1.0).contains(&self.dropout) {
+            anyhow::bail!(
+                "lora.dropout = {} must be in [0, 1) (0 disables dropout)",
+                self.dropout
+            );
+        }
+        Ok(())
+    }
+}
+
 /// A LoRA injection target: a module-path pattern plus optional per-target
 /// `rank`/`alpha` overrides.
 ///
@@ -469,6 +531,10 @@ impl<'de> Deserialize<'de> for BucketMode {
         s.parse().map_err(serde::de::Error::custom)
     }
 }
+
+/// Upper bound of [`DatasetConfig::caption_tag_dropout_variants`]. Far above any
+/// affordable cache; it keeps a typo from exhausting memory.
+const MAX_TAG_DROPOUT_VARIANTS: u32 = 1024;
 
 /// Where and how to read training data.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -555,24 +621,88 @@ pub struct DatasetConfig {
     /// Rejected unless finite and in `[0, 1]`
     /// ([`validate`](Self::validate)); rejected by the synthetic/MNIST
     /// trainers, which have no captions to drop. Whole-caption dropout does
-    /// **not** decorrelate co-occurring tags — that is per-tag dropout (#220).
+    /// **not** decorrelate co-occurring tags; see
+    /// [`caption_tag_dropout_rate`](Self::caption_tag_dropout_rate).
     ///
     /// Env override: `LORACTL_DATASET__CAPTION_DROPOUT_RATE` (no CLI flag).
     #[serde(default)]
     pub caption_dropout_rate: f32,
+
+    /// Per-tag probability, in `[0, 1]`, that a comma-separated tag is missing
+    /// from a caption for one step (#220; kohya's
+    /// `--caption_tag_dropout_rate`). Default `0.0` = off: nothing extra is
+    /// encoded and trajectories are unchanged.
+    ///
+    /// Tags that appear on every caption cannot be told apart, so what they
+    /// describe attaches to the group. Dropping them independently lets each
+    /// one work in a prompt that has only some of them. It does **not** detach
+    /// a property that every image has from its token; that needs images
+    /// without the property.
+    ///
+    /// Each distinct subset is a separate cached conditioning tensor (60 MiB on
+    /// Krea 2), so a caption gets
+    /// [`caption_tag_dropout_variants`](Self::caption_tag_dropout_variants)
+    /// fixed subsets and training cycles through them, one per epoch. A prose
+    /// caption is split at its commas too, so this is for tag captions.
+    ///
+    /// Rejected by the synthetic/MNIST trainers, and when no caption has a
+    /// droppable tag.
+    ///
+    /// Env override: `LORACTL_DATASET__CAPTION_TAG_DROPOUT_RATE` (no CLI flag).
+    #[serde(default)]
+    pub caption_tag_dropout_rate: f32,
+
+    /// Tag subsets cached per caption when
+    /// [`caption_tag_dropout_rate`](Self::caption_tag_dropout_rate) is above
+    /// `0`; at least 2. Default `4`. More variants approximate independent
+    /// dropout better and cost encode time and disk in proportion. A run shorter
+    /// than this many epochs encodes only the ones it reaches.
+    ///
+    /// Env override: `LORACTL_DATASET__CAPTION_TAG_DROPOUT_VARIANTS` (no CLI
+    /// flag).
+    #[serde(default = "defaults::caption_tag_dropout_variants")]
+    pub caption_tag_dropout_variants: u32,
+
+    /// How many leading tags are never dropped (kohya's `keep_tokens`). Default
+    /// `1`, which protects a trigger word written first. Set `0` to let the
+    /// first tag drop as well.
+    ///
+    /// Env override: `LORACTL_DATASET__CAPTION_KEEP_TAGS` (no CLI flag).
+    #[serde(default = "defaults::caption_keep_tags")]
+    pub caption_keep_tags: u32,
 }
 
 impl DatasetConfig {
-    /// Reject a `caption_dropout_rate` outside `[0, 1]` (NaN included —
-    /// `!(0.0..=1.0).contains(&NaN)` is true, so a NaN cannot slip through a
-    /// plain `<`/`>` pair). Called by every trainer before any backend work
-    /// and again by the dataset entry points, which are `pub`.
+    /// Reject a zero `batch_size`, an out-of-range tag-dropout variant count when
+    /// tag dropout is on, and either caption dropout rate outside `[0, 1]`
+    /// (NaN included — `!(0.0..=1.0).contains(&NaN)` is true, so a NaN cannot
+    /// slip through a plain `<`/`>` pair). Called by every trainer before any
+    /// backend work and again by the dataset entry points, which are `pub`.
     pub fn validate(&self) -> anyhow::Result<()> {
+        if self.batch_size == 0 {
+            anyhow::bail!("dataset.batch_size = 0 must be at least 1");
+        }
         if !(0.0..=1.0).contains(&self.caption_dropout_rate) {
             anyhow::bail!(
                 "dataset.caption_dropout_rate = {} must be a probability in [0, 1] \
                  (0 disables caption dropout)",
                 self.caption_dropout_rate
+            );
+        }
+        if !(0.0..=1.0).contains(&self.caption_tag_dropout_rate) {
+            anyhow::bail!(
+                "dataset.caption_tag_dropout_rate = {} must be a probability in [0, 1] \
+                 (0 disables tag dropout)",
+                self.caption_tag_dropout_rate
+            );
+        }
+        if self.caption_tag_dropout_rate > 0.0
+            && !(2..=MAX_TAG_DROPOUT_VARIANTS).contains(&self.caption_tag_dropout_variants)
+        {
+            anyhow::bail!(
+                "dataset.caption_tag_dropout_variants = {} must be between 2 (a single variant \
+                 would drop the same tags for the whole run) and {MAX_TAG_DROPOUT_VARIANTS}",
+                self.caption_tag_dropout_variants
             );
         }
         Ok(())
@@ -593,6 +723,9 @@ impl Default for DatasetConfig {
             bucketing: BucketMode::default(),
             min_bucket_resolution: None,
             caption_dropout_rate: 0.0,
+            caption_tag_dropout_rate: 0.0,
+            caption_tag_dropout_variants: defaults::caption_tag_dropout_variants(),
+            caption_keep_tags: defaults::caption_keep_tags(),
         }
     }
 }
@@ -631,9 +764,18 @@ impl OptimConfig {
         self.schedule.lr_at(self.lr, step, total)
     }
 
-    /// Validate the schedule against this `lr` and the run's `steps`. Called
-    /// by every trainer before any backend work.
+    /// Reject an `lr` that is not finite and positive, a `weight_decay` that is
+    /// negative or not finite, and a schedule that does not fit this `lr` and
+    /// the run's `steps`. Called by every trainer before any backend work.
     pub fn validate(&self, total_steps: u64) -> anyhow::Result<()> {
+        require_positive("optim.lr", self.lr)?;
+        require_finite("optim.weight_decay", self.weight_decay)?;
+        if self.weight_decay < 0.0 {
+            anyhow::bail!(
+                "optim.weight_decay = {} must not be negative",
+                self.weight_decay
+            );
+        }
         self.schedule.validate(self.lr, total_steps)
     }
 }
@@ -646,8 +788,9 @@ pub struct OutputConfig {
     pub dir: PathBuf,
     /// Base name of the final adapter file (no extension).
     pub name: String,
-    /// Write a checkpoint every N steps. The diffusion trainer also writes one
-    /// for the final step, whatever N is, so extending the run does not lose it.
+    /// Write a checkpoint every N steps (0 = none during the run). The diffusion
+    /// trainer also writes one for the final step, whatever N is, so extending
+    /// the run does not lose it.
     pub checkpoint_every: u64,
     /// Write a validation sample every N steps (0 = disabled).
     pub sample_every: u64,
@@ -697,6 +840,12 @@ pub struct ResumeConfig {
     /// that relies on re-running a config to extend an adapter. Set `false`
     /// (or pass `--no-resume`) to force a fresh start into a directory that
     /// already holds an adapter.
+    ///
+    /// The file is found by name only, so its metadata must agree with this
+    /// config: a different base model version, dataset folder name or set of
+    /// trained sites is refused rather than continued and overwritten. A
+    /// `checkpoint-N` file further along than it, left by a later interrupted
+    /// run, is refused as well, because starting behind it would overwrite it.
     pub auto: bool,
 
     /// Let the `auto` path accept an artifact whose `__metadata__` says the
@@ -704,9 +853,9 @@ pub struct ResumeConfig {
     ///
     /// Off by default and a hard error rather than a warning: the final
     /// export is *only* ever written with a finish timestamp, so an unfinished
-    /// file at that path means someone copied a checkpoint over it or a write
-    /// was interrupted — and a warning scrolls past inside a multi-hour run
-    /// whose whole cost is what the mistake wastes. An operator who knows the
+    /// file at that path means someone copied a checkpoint over it — and a
+    /// warning scrolls past inside a multi-hour run whose whole cost is what
+    /// the mistake wastes. An operator who knows the
     /// file is good sets this (or passes `--resume-unfinished`). It does not
     /// apply to `from`, which is explicit already.
     pub allow_unfinished: bool,
@@ -1149,6 +1298,30 @@ impl Default for FlowConfig {
     }
 }
 
+impl FlowConfig {
+    /// Reject sampler values that collapse or poison the timesteps. Only the
+    /// fields the selected [`ShiftMode`] reads are checked.
+    pub fn validate(&self) -> anyhow::Result<()> {
+        require_finite("flow.logit_mean", self.logit_mean)?;
+        require_positive("flow.logit_std", self.logit_std)?;
+        match self.shift_mode {
+            ShiftMode::Constant => require_positive("flow.shift", self.shift),
+            ShiftMode::Resolution => {
+                require_finite("flow.base_shift", self.base_shift)?;
+                require_finite("flow.max_shift", self.max_shift)?;
+                if self.base_image_seq_len == self.max_image_seq_len {
+                    anyhow::bail!(
+                        "flow.base_image_seq_len and flow.max_image_seq_len are both {}; \
+                         shift_mode: resolution needs two different anchor points",
+                        self.base_image_seq_len
+                    );
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
 /// Field defaults that can't be expressed with `Default::default()` alone.
 mod defaults {
     pub fn steps() -> u64 {
@@ -1165,6 +1338,12 @@ mod defaults {
     }
     pub fn resolution() -> u32 {
         512
+    }
+    pub fn caption_tag_dropout_variants() -> u32 {
+        4
+    }
+    pub fn caption_keep_tags() -> u32 {
+        1
     }
 }
 
@@ -1324,5 +1503,123 @@ mod tests {
         let mut listed = TrainConfig::TOP_LEVEL_KEYS.to_vec();
         listed.sort_unstable();
         assert_eq!(listed, fields);
+    }
+
+    /// Each malformed value is refused with a message naming its key.
+    #[test]
+    fn malformed_numeric_values_are_rejected_by_key() {
+        fn flow(edit: fn(&mut FlowConfig)) -> TrainConfig {
+            let mut cfg = TrainConfig {
+                task: TaskKind::FlowMatching,
+                ..TrainConfig::default()
+            };
+            edit(&mut cfg.flow);
+            cfg
+        }
+        fn with(edit: impl Fn(&mut TrainConfig)) -> TrainConfig {
+            let mut cfg = TrainConfig::default();
+            edit(&mut cfg);
+            cfg
+        }
+        fn target(rank: Option<u32>, alpha: Option<f32>) -> TrainConfig {
+            with(|c| {
+                c.lora.targets = vec![
+                    TargetSpec {
+                        pattern: "a".into(),
+                        rank: None,
+                        alpha: None,
+                    },
+                    TargetSpec {
+                        pattern: "b".into(),
+                        rank,
+                        alpha,
+                    },
+                ]
+            })
+        }
+        let mut cases = vec![
+            ("lora.rank", with(|c| c.lora.rank = 0)),
+            ("lora.targets[1].rank", target(Some(0), None)),
+            ("lora.targets[1].alpha", target(None, Some(-1.0))),
+            ("dataset.batch_size", with(|c| c.dataset.batch_size = 0)),
+            (
+                "flow.base_image_seq_len",
+                flow(|f| {
+                    f.shift_mode = ShiftMode::Resolution;
+                    f.base_image_seq_len = f.max_image_seq_len;
+                }),
+            ),
+            (
+                "flow.max_shift",
+                flow(|f| {
+                    f.shift_mode = ShiftMode::Resolution;
+                    f.max_shift = f64::NAN;
+                }),
+            ),
+            ("flow.logit_mean", flow(|f| f.logit_mean = f64::INFINITY)),
+            ("flow.logit_std", flow(|f| f.logit_std = 0.0)),
+            ("flow.shift", flow(|f| f.shift = 0.0)),
+            ("flow.shift", flow(|f| f.shift = -2.0)),
+        ];
+        // 1e39 and 1e-50 are ordinary f64 values that become inf and 0 as f32.
+        for lr in [0.0, -0.01, f64::NAN, f64::INFINITY, 1e39, 1e-50] {
+            cases.push(("optim.lr", with(|c| c.optim.lr = lr)));
+        }
+        for wd in [-0.01, f64::NAN, f64::INFINITY, 1e39] {
+            cases.push(("optim.weight_decay", with(|c| c.optim.weight_decay = wd)));
+        }
+        for alpha in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+            cases.push(("lora.alpha", with(|c| c.lora.alpha = alpha)));
+        }
+        for dropout in [-0.1, 1.0, 1.5, f32::NAN] {
+            cases.push(("lora.dropout", with(|c| c.lora.dropout = dropout)));
+        }
+        for (key, cfg) in cases {
+            let err = cfg
+                .validate()
+                .expect_err(&format!("{key} must be rejected"))
+                .to_string();
+            assert!(err.starts_with(key), "expected {key} first, got: {err}");
+        }
+    }
+
+    /// The defaults, the boundary values and the fields a mode ignores pass.
+    #[test]
+    fn valid_and_unread_numeric_values_pass() {
+        TrainConfig::default().validate().unwrap();
+
+        let mut cfg = TrainConfig {
+            // The trainers clamp this to one step.
+            steps: 0,
+            ..TrainConfig::default()
+        };
+        cfg.lora.rank = 1;
+        cfg.lora.alpha = 0.5;
+        cfg.lora.dropout = 0.99;
+        cfg.validate().unwrap();
+
+        // `shift` is read under `constant`, the anchors under `resolution`.
+        let mut flow = FlowConfig {
+            base_image_seq_len: 256,
+            max_image_seq_len: 256,
+            ..FlowConfig::default()
+        };
+        flow.validate().unwrap();
+        flow = FlowConfig {
+            shift: 0.0,
+            shift_mode: ShiftMode::Resolution,
+            ..FlowConfig::default()
+        };
+        flow.validate().unwrap();
+        // The classification demo never reads `flow`.
+        TrainConfig {
+            flow: FlowConfig {
+                shift: 0.0,
+                ..FlowConfig::default()
+            },
+            ..TrainConfig::default()
+        }
+        .validate()
+        .unwrap();
     }
 }

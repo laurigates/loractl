@@ -1,0 +1,176 @@
+//! The diffusion step's random inputs, keyed by position instead of history.
+//!
+//! Each value is a pure function of `(seed, global step, row)`, so a run
+//! resumed at step `k` draws exactly what the uninterrupted run drew there and
+//! there is no RNG state to save. burn's own generator is process-global and
+//! cannot be saved or restored: reseeding it at every start made each resumed
+//! segment repeat the same draws, and concurrent runs in one process perturbed
+//! each other's. [`crate::dataset::CaptionDropout`] is keyed the same way.
+
+use crate::config::FlowConfig;
+use crate::dataset::splitmix64;
+use crate::flow::logit_to_t;
+use burn::tensor::backend::Backend;
+use burn::tensor::{Tensor, TensorData};
+
+/// Domain separators: the two streams are unrelated to each other and to
+/// caption dropout's under the same seed.
+const TIMESTEP_DOMAIN: u64 = 0x7469_6d65_7374_6570; // "timestep"
+const NOISE_DOMAIN: u64 = 0x666c_6f77_6e6f_6973; // "flownois"
+
+/// `len` standard-normal values for one row: a splitmix64 stream whose start
+/// is hashed from the key, through Box-Muller.
+fn normals(domain: u64, seed: u64, step: u64, row: usize, len: usize) -> Vec<f32> {
+    let key = splitmix64(splitmix64(splitmix64(domain ^ seed) ^ step) ^ row as u64);
+    let uniform = |i: u64| {
+        let h = splitmix64(key.wrapping_add(i.wrapping_mul(0x9e37_79b9_7f4a_7c15)));
+        (h >> 11) as f64 / (1u64 << 53) as f64
+    };
+    (0..len as u64)
+        .map(|i| {
+            // Values 2k and 2k+1 share one pair of uniforms. `1 - u` keeps the
+            // logarithm's argument in (0, 1].
+            let pair = i & !1;
+            let radius = (-2.0 * (1.0 - uniform(pair)).ln()).sqrt();
+            let angle = std::f64::consts::TAU * uniform(pair + 1);
+            let (sin, cos) = angle.sin_cos();
+            (radius * if i & 1 == 0 { cos } else { sin }) as f32
+        })
+        .collect()
+}
+
+/// The timesteps `t`, `[b]`, and the noise `ε`, `[b, z, h, w]`, of one training
+/// step on a batch of latents. `flow` carries the shift resolved for the batch.
+pub(crate) fn step_draws<B: Backend>(
+    seed: u64,
+    step: u64,
+    latents: [usize; 4],
+    flow: FlowConfig,
+    device: &B::Device,
+) -> (Tensor<B, 1>, Tensor<B, 4>) {
+    let u = timestep_normals(seed, step, latents[0], device);
+    (
+        logit_to_t(u, flow),
+        latent_noise(seed, step, latents, device),
+    )
+}
+
+/// The standard-normal draws behind a batch's timesteps, `[batch]`.
+fn timestep_normals<B: Backend>(
+    seed: u64,
+    step: u64,
+    batch: usize,
+    device: &B::Device,
+) -> Tensor<B, 1> {
+    let values = (0..batch)
+        .flat_map(|row| normals(TIMESTEP_DOMAIN, seed, step, row, 1))
+        .collect::<Vec<f32>>();
+    Tensor::from_data(TensorData::new(values, [batch]), device)
+}
+
+/// The standard-normal noise `ε` for a batch of latents, `[b, z, h, w]`.
+fn latent_noise<B: Backend>(
+    seed: u64,
+    step: u64,
+    shape: [usize; 4],
+    device: &B::Device,
+) -> Tensor<B, 4> {
+    let [batch, z, h, w] = shape;
+    let values = (0..batch)
+        .flat_map(|row| normals(NOISE_DOMAIN, seed, step, row, z * h * w))
+        .collect::<Vec<f32>>();
+    Tensor::from_data(TensorData::new(values, shape), device)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use burn::backend::NdArray;
+
+    #[test]
+    fn the_values_are_standard_normal() {
+        let v = normals(NOISE_DOMAIN, 42, 7, 0, 1 << 16);
+        let n = v.len() as f64;
+        let mean = v.iter().map(|&x| f64::from(x)).sum::<f64>() / n;
+        let var = v
+            .iter()
+            .map(|&x| (f64::from(x) - mean).powi(2))
+            .sum::<f64>()
+            / n;
+        let within = |k: f32| v.iter().filter(|x| x.abs() < k).count() as f64 / n;
+        assert!(v.iter().all(|x| x.is_finite()));
+        // Bounds are about five standard errors at this sample size.
+        assert!(mean.abs() < 0.02, "mean {mean}");
+        assert!((var - 1.0).abs() < 0.03, "variance {var}");
+        assert!((within(1.0) - 0.6827).abs() < 0.01, "{}", within(1.0));
+        assert!((within(2.0) - 0.9545).abs() < 0.005, "{}", within(2.0));
+        // Neighbours come from one Box-Muller pair and must be uncorrelated.
+        let lag = v.chunks(2).map(|p| f64::from(p[0] * p[1])).sum::<f64>() / (n / 2.0);
+        assert!(lag.abs() < 0.03, "pair correlation {lag}");
+    }
+
+    #[test]
+    fn every_part_of_the_key_selects_a_different_stream() {
+        let base = normals(NOISE_DOMAIN, 42, 7, 0, 8);
+        assert_eq!(base, normals(NOISE_DOMAIN, 42, 7, 0, 8), "a pure function");
+        for other in [
+            normals(TIMESTEP_DOMAIN, 42, 7, 0, 8),
+            normals(NOISE_DOMAIN, 43, 7, 0, 8),
+            normals(NOISE_DOMAIN, 42, 8, 0, 8),
+            normals(NOISE_DOMAIN, 42, 7, 1, 8),
+        ] {
+            assert!(base.iter().zip(&other).all(|(a, b)| a != b), "{other:?}");
+        }
+        assert_ne!(
+            normals(NOISE_DOMAIN, 42, 8, 0, 8),
+            normals(NOISE_DOMAIN, 42, 7, 1, 8),
+            "step and row are separate parts"
+        );
+    }
+
+    /// Checked apart, because either one alone makes the losses of two steps
+    /// differ.
+    #[test]
+    fn a_step_and_a_seed_get_their_own_timesteps_and_noise() {
+        let draws = |seed, step| {
+            let (t, eps) = step_draws::<NdArray>(
+                seed,
+                step,
+                [2, 3, 2, 2],
+                FlowConfig::default(),
+                &Default::default(),
+            );
+            let host = |data: TensorData| data.to_vec::<f32>().unwrap();
+            (host(t.into_data()), host(eps.into_data()))
+        };
+        let (t, eps) = draws(42, 7);
+        assert_eq!((t.clone(), eps.clone()), draws(42, 7), "a pure function");
+        let all_differ = |a: &[f32], b: &[f32]| a.iter().zip(b).all(|(a, b)| a != b);
+        for (seed, step) in [(42, 8), (43, 7)] {
+            let (other_t, other_eps) = draws(seed, step);
+            assert!(all_differ(&t, &other_t), "{t:?} {other_t:?}");
+            assert!(all_differ(&eps, &other_eps), "{eps:?} {other_eps:?}");
+        }
+    }
+
+    /// Row `i` of the batch is row `i`'s own stream, whatever the batch size.
+    #[test]
+    fn the_tensors_are_laid_out_one_row_per_example() {
+        let device = Default::default();
+        let eps = latent_noise::<NdArray>(42, 7, [2, 3, 2, 2], &device);
+        assert_eq!(eps.dims(), [2, 3, 2, 2]);
+        let eps = eps.into_data().to_vec::<f32>().unwrap();
+        assert_eq!(eps[..12], normals(NOISE_DOMAIN, 42, 7, 0, 12));
+        assert_eq!(eps[12..], normals(NOISE_DOMAIN, 42, 7, 1, 12));
+
+        let u = timestep_normals::<NdArray>(42, 7, 2, &device);
+        assert_eq!(
+            u.into_data().to_vec::<f32>().unwrap(),
+            [
+                normals(TIMESTEP_DOMAIN, 42, 7, 0, 1),
+                normals(TIMESTEP_DOMAIN, 42, 7, 1, 1)
+            ]
+            .concat()
+        );
+    }
+}

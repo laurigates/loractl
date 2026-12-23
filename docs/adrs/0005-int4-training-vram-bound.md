@@ -370,7 +370,8 @@ zero-panic vs OOM, not a specific byte count — but the number is quoted
 downstream (README, roadmap, example configs, and since #179 in code —
 `crates/loractl-core/src/envelope.rs` carries it as `MEASURED_PEAK_GB` /
 `MEASURED_HEADROOM_GB` and prints it in the pre-flight advisory), so its basis
-should be pinned on the next probe run.
+should be pinned on the next probe run. *(2026-12-22: `MEASURED_HEADROOM_GB` is
+gone; only the removed dataset-residency half of the advisory used it.)*
 
 Numerics: `tests/block_ckpt.rs` pins the checkpointed loss and **every**
 per-`ParamId` adapter gradient bit-identical to the monolithic path on the
@@ -413,6 +414,45 @@ visibly conditions Krea-2-Turbo generation in ComfyUI.
 - int4's ~7% worst-case dequant error vs adapter quality remains a separate
   question from fit, unchanged by this addendum. *(Now tracked as
   [#159](https://github.com/laurigates/loractl/issues/159).)*
+
+## Addendum 4 (2026-12-22 — how a device failure reaches the run; #181)
+
+A device task that panics is caught and logged by cubecl 0.10
+(`WARN Task failed`), and the run continues on whatever is in the buffer. #181
+asked for a way to end the run instead, either a fallible sync or a panic hook in
+the front-ends.
+
+**What burn 0.21 already offers.** `Backend::sync` and `Tensor::try_into_scalar`
+return the errors cubecl recorded, and the trainer's readbacks used
+`into_scalar`, which turns such an error into a panic of its own. The loss and
+gradient readbacks on the diffusion path now use `try_into_scalar` and end
+the run with the device's reason, the reading and the step. This adds no
+readback: `just bench` depends on the one per step.
+
+**What it does not cover.** A panic unwinds past the point where cubecl 0.10
+records an error (`cubecl-cuda-0.10.0/src/compute/server.rs`), so after a failed
+allocation both `sync` and the read return `Ok`. The non-finite and negative-loss
+checks remain the only in-run signal, and the gate stays a zero-panic
+`just step-probe`.
+
+**No front-end panic hook.** Decided against, for these reasons:
+
+- A hook cannot stop a run. `Trainer::train` takes an event sink and gives the
+  front-end no way to abort, so the flag would have to be threaded through core
+  or the front-end would have to exit the process.
+- In `loractl-api` the hook is process-wide and the device thread is shared, so a
+  panic cannot be attributed to a job.
+- The panic is already printed. The hook would add an exit status, not a
+  diagnosis.
+- It would be removed at the burn 0.22 migration (#79). cubecl 0.11 marks the
+  outputs of a failed launch, skips launches that depend on them and returns the
+  original error when a marked buffer is read, so the loss readback above becomes
+  the signal. This is from reading the 0.11.1 source; it has not been run on a
+  GPU. After the migration, force an out-of-memory on the RTX 4090 and confirm
+  that the loss read returns the device error.
+
+If #79 slips for long, the version to build is a CLI-only counter of panics on
+`DS*` threads that turns a finished run into a non-zero exit.
 
 [burn#5193]: https://github.com/tracel-ai/burn/issues/5193
 [burn#5194]: https://github.com/tracel-ai/burn/pull/5194

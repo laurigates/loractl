@@ -10,10 +10,10 @@ anchors:
     at:
       - crates/loractl-core/src/adapters.rs > build_adapters
       - crates/loractl-core/src/adapters.rs > LoraAdapters
-    hash: 2:2999cf06317f
+    hash: 2:c3c9b0713e7c
     id: c_18c63b4af10032680001
-    verified_at: 2026-07-27T19:11:35Z
-    verified_commit: 069d768374f09c4a8bfe9a8bcbb75ee863132a88
+    verified_at: 2026-12-22T17:13:08Z
+    verified_commit: 6129ed1bdc15492f498d58c4a6275b6826bb3c58
   - claim: >
       The export is the interop boundary and its layout is load-bearing: burn's `A` is
       [d_in, rank] and `B` is [rank, d_out], both transposed on the way out to kohya's
@@ -23,10 +23,10 @@ anchors:
     at:
       - crates/loractl-core/src/export.rs > export_adapters
       - crates/loractl-core/src/export.rs > import_adapters
-    hash: 2:7569189f1def
+    hash: 2:8ca83d410bb5
     id: c_18c63b4af1e172780002
-    verified_at: 2026-08-26T11:54:29Z
-    verified_commit: 649acfffdace4b49b9eaf50839bba3cf22bf909e
+    verified_at: 2026-12-22T20:31:33Z
+    verified_commit: 711ec8a32eee834853a837d8aea536f80fb379d4
 refs: []
 ---
 

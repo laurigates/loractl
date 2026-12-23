@@ -42,6 +42,12 @@ dataset:
   #                            # tool; a subject adapter often wants 0. Env:
   #                            # LORACTL_DATASET__CAPTION_DROPOUT_RATE. One
   #                            # extra cached conditioning per run.
+  # Per-tag caption dropout (#220; kohya's --caption_tag_dropout_rate), for
+  # comma-separated tag captions. Default 0 (off):
+  # caption_tag_dropout_rate: 0.2   # probability that each tag is missing
+  # caption_tag_dropout_variants: 4 # tag subsets encoded and cached per caption
+  #                                 # (at least 2); cycled once per epoch
+  # caption_keep_tags: 1            # leading tags that never drop (the trigger)
 
 optim:
   lr: 1.0e-4            # the PEAK rate (what --lr sets)
@@ -63,7 +69,7 @@ optim:
 output:
   dir: ./output
   name: my-lora
-  checkpoint_every: 250
+  checkpoint_every: 250 # write a checkpoint every N steps (0 = none during the run)
   sample_every: 0 # write a validation sample every N steps (0 = disabled)
 
 # Resume (#180). Diffusion trainer only: with `base: synthetic` (above) or
@@ -71,7 +77,10 @@ output:
 #
 # Optional — omitting this block keeps the historical
 # behaviour: if `{output.dir}/{output.name}.safetensors` already exists it is
-# loaded and training CONTINUES from it.
+# loaded and training CONTINUES from it. The run stops instead when that file
+# was trained on another dataset folder, base model or set of sites, or when an
+# interrupted run left newer checkpoints in `output.dir`; the error names the
+# flags to continue or start over.
 #
 # `steps` above is a TOTAL, not a remainder: resuming an artifact that records
 # 200 steps with `steps: 500` executes steps 201..=500. Re-running an
@@ -82,8 +91,8 @@ output:
 # `{name}.optim.safetensors` sidecar written beside every checkpoint. It is
 # ours alone — no LoRA loader keys on it — and it is looked for beside the
 # SOURCE, so recovering into a clean output dir still restores the optimizer.
-# The RNG stream is NOT restored, so a resumed run is a continuation and not a
-# bit-identical replay of an uninterrupted one.
+# Timestep and noise draws follow the global step, so a resumed run continues
+# them. LoRA dropout masks (`lora.dropout`) are NOT restored.
 # resume:
 #   from: ./output/checkpoint-250.safetensors      # explicit source; skips `auto`
 #   auto: true            # false (or --no-resume) forces a fresh start

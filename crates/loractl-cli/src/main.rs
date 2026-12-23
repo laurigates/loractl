@@ -5,6 +5,8 @@
 mod cli;
 #[cfg(feature = "plot")]
 mod plot;
+#[cfg(feature = "plot")]
+mod step_log;
 
 use anyhow::Result;
 

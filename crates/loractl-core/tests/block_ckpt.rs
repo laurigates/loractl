@@ -83,7 +83,8 @@ fn det_adapters<AB: AutodiffBackend + QuantBackend>(
             alpha: None,
         }],
     };
-    let mut set = build_adapters::<AB>(&mmdit.injectable_sites(), &lora, device);
+    let mut set = build_adapters::<AB>(&mmdit.injectable_sites(), &lora, device)
+        .expect("valid target patterns");
     for (i, delta) in set.deltas.iter_mut().enumerate() {
         let [d_in, rank] = delta.lora_a.weight.dims();
         let a: Vec<f32> = det_vals(d_in * rank, 100 + i as u32)
@@ -187,6 +188,7 @@ where
         target.inner(),
         S,
     )
+    .expect("the loss reads back")
 }
 
 /// Assert the two GradientsParams agree exactly on every adapter param, and

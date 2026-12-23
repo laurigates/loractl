@@ -150,7 +150,7 @@
 //!   `{stem}.{hash}.{fingerprint}.cond.safetensors` can equal: equality would force
 //!   the fingerprint to end in `empty`, and every real one ends in an encoder
 //!   tag such as `-t2`). Conditioning is 60 MiB per
-//!   example on the real model, so any per-example variant is a non-starter.
+//!   example on the real model, and the empty caption is the same for all.
 //!   With the rate at `0.0` nothing is encoded and nothing is written.
 //! - **A dedicated, pure, host-side generator — never `B::seed`.**
 //!   [`CaptionDropout`] hashes `(seed, global step, row)` and draws from
@@ -162,17 +162,33 @@
 //!   path, which still draws nothing — bit-identical default trajectories.
 //!
 //! The substitution seam is [`ConditioningPolicy`]: [`PreparedDataset::load_batch_with`]
-//! asks it, per row, which conditioning to use. Whole-caption dropout is the
-//! only implementation; per-tag dropout (#220) produces *new* conditioning per
-//! step rather than choosing between cached ones, so it extends
-//! [`ConditioningChoice`] (a `#[non_exhaustive]` enum) rather than replacing
-//! this seam.
+//! asks it, per row, which conditioning to use.
+//!
+//! ## Per-tag dropout (#220)
+//!
+//! With `dataset.caption_tag_dropout_rate > 0`, [`prepare_dataset`] also
+//! encodes [`caption_tag_dropout_variants`](crate::config::DatasetConfig::caption_tag_dropout_variants)
+//! versions of each caption with some tags removed
+//! ([`crate::tag_dropout::tag_variant`]), and training cycles through them
+//! ([`ConditioningChoice::Variant`]):
+//!
+//! ```text
+//! {stem}.{hash}.{fingerprint}.{variant hash}.tagdrop.safetensors
+//! ```
+//!
+//! `{hash}` is the full caption's, so editing a caption supersedes its
+//! variants; `{variant hash}` is the shortened text's, so equal subsets of one
+//! caption share a file. A variant that drops nothing is the caption's own `.cond` entry, and
+//! one that drops everything is the shared empty entry. The suffix is not
+//! `.cond.safetensors` because `reference/krea2_lora_train.py` selects a
+//! caption's entry by that glob and must find exactly one.
 //!
 //! Like the rest of `loractl-core`, this module emits no output and imports
 //! no CLI.
 
 use crate::config::{BucketMode, DatasetConfig};
 use crate::export::{OwnedF32Tensor, to_owned_f32};
+use crate::tag_dropout::{has_droppable_tags, tag_variant};
 use anyhow::{Context, Result, bail};
 use burn::tensor::backend::Backend;
 use burn::tensor::{Int, Tensor, TensorData};
@@ -448,6 +464,60 @@ pub struct DatasetEntry {
     pub bucket: usize,
 }
 
+/// Image formats a user may expect to be trained on, but the scan skips.
+const SKIPPED_EXTENSIONS: [&str; 10] = [
+    "webp", "bmp", "gif", "tif", "tiff", "avif", "heic", "heif", "jxl", "jfif",
+];
+
+/// Whether `path` is an image in a format the scan skips, judged by extension.
+pub(crate) fn is_skipped_image(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| SKIPPED_EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()))
+}
+
+/// The warning for images in `dir` that training skips because of their
+/// format, or `None` when there are none. Lists the directory only.
+pub(crate) fn skipped_images_warning(dir: &Path) -> Result<Option<String>> {
+    let mut skipped = Vec::new();
+    for entry in std::fs::read_dir(dir)
+        .with_context(|| format!("reading dataset directory {}", dir.display()))?
+    {
+        let path = entry?.path();
+        if is_skipped_image(&path) {
+            skipped.push(path);
+        }
+    }
+    if skipped.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(format!(
+        "training skips {} in {}: only .png, .jpg and .jpeg files are read. Convert the skipped \
+         files to train on them; `loractl captions check` lists them all",
+        describe_skipped(skipped),
+        dir.display()
+    )))
+}
+
+/// `2 image(s) in other formats (a.webp, b.webp)`, naming at most three.
+fn describe_skipped(mut skipped: Vec<PathBuf>) -> String {
+    skipped.sort();
+    let mut names: Vec<String> = skipped
+        .iter()
+        .take(3)
+        .filter_map(|p| p.file_name())
+        .map(|n| n.to_string_lossy().into_owned())
+        .collect();
+    if skipped.len() > names.len() {
+        names.push("…".into());
+    }
+    format!(
+        "{} image(s) in other formats ({})",
+        skipped.len(),
+        names.join(", ")
+    )
+}
+
 /// Whether the scan reads `path` as a training image, judged by extension.
 pub(crate) fn is_dataset_image(path: &Path) -> bool {
     path.extension()
@@ -491,11 +561,15 @@ pub(crate) fn scan_dataset(
     // Pass 1: enumerate. No bucket is assigned here — `read_dir` order is
     // unspecified and must not reach any output.
     let mut scanned: Vec<(PathBuf, String, u32, u32)> = Vec::new();
+    let mut skipped = Vec::new();
     let read = std::fs::read_dir(dir)
         .with_context(|| format!("reading dataset directory {}", dir.display()))?;
     for entry in read {
         let path = entry?.path();
         if !is_dataset_image(&path) {
+            if is_skipped_image(&path) {
+                skipped.push(path);
+            }
             continue;
         }
         let (width, height) = image::image_dimensions(&path)
@@ -504,7 +578,12 @@ pub(crate) fn scan_dataset(
         scanned.push((path, caption, width, height));
     }
     if scanned.is_empty() {
-        bail!("no .png/.jpg/.jpeg images found in {}", dir.display());
+        let note = if skipped.is_empty() {
+            String::new()
+        } else {
+            format!("; skipped {}", describe_skipped(skipped))
+        };
+        bail!("no .png/.jpg/.jpeg images found in {}{note}", dir.display());
     }
     scanned.sort_by(|a, b| a.0.cmp(&b.0));
 
@@ -646,7 +725,7 @@ type CachedTensor = (Vec<f32>, Vec<usize>);
 
 /// FNV-1a (64-bit) over a string — the injective-enough suffix that keeps
 /// distinct fingerprints from colliding after filename sanitization.
-fn fnv1a64(s: &str) -> u64 {
+pub(crate) fn fnv1a64(s: &str) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for byte in s.bytes() {
         hash ^= byte as u64;
@@ -867,6 +946,16 @@ impl DatasetCache {
             .join(format!("{}.empty.cond.safetensors", self.fingerprint))
     }
 
+    /// One tag-dropout variant of a caption (#220). `hash` is the full
+    /// caption's.
+    fn variant_path(&self, stem: &str, hash: &str, text: &str) -> PathBuf {
+        self.dir.join(format!(
+            "{stem}.{hash}.{}.{}.tagdrop.safetensors",
+            self.fingerprint,
+            caption_hash(text)
+        ))
+    }
+
     /// Write one cache file **atomically**: serialize to a per-process temp
     /// name in the same directory, then `rename` into place.
     ///
@@ -927,6 +1016,9 @@ pub struct CachedItem {
     pub cond_shape: [usize; 4],
     /// `[1, s]`.
     pub mask_shape: [usize; 2],
+    /// Conditioning file of each tag-dropout variant (#220), same shapes as
+    /// [`Self::cond_path`]'s. Empty when `caption_tag_dropout_rate` is `0`.
+    pub variants: Vec<PathBuf>,
     /// Index into [`PreparedDataset::buckets`].
     pub bucket: usize,
 }
@@ -969,9 +1061,7 @@ pub struct EmptyConditioning {
 
 /// Which conditioning a row of a batch trains against.
 ///
-/// `#[non_exhaustive]`: per-tag dropout (#220) will need a variant that
-/// *builds* conditioning rather than selecting a cached one, and adding it must
-/// not be a breaking change for matchers.
+/// Every choice selects a cached file; none builds conditioning.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ConditioningChoice {
@@ -979,6 +1069,9 @@ pub enum ConditioningChoice {
     Cached,
     /// The shared empty-caption conditioning (an unconditional example).
     Empty,
+    /// The example's own caption with some tags dropped (#220): an index into
+    /// [`CachedItem::variants`].
+    Variant(u32),
 }
 
 /// The per-row substitution hook of [`PreparedDataset::load_batch_with`].
@@ -986,7 +1079,8 @@ pub enum ConditioningChoice {
 /// `step` is the 1-based **global** step and `row` the position within the
 /// batch. A policy that is a pure function of those two (plus its own
 /// construction-time constants) is what makes a resumed run reproduce the
-/// original run's choices; [`CaptionDropout`] is one.
+/// original run's choices; [`CaptionDropout`] and
+/// [`CaptionPolicy`](crate::tag_dropout::CaptionPolicy) are.
 pub trait ConditioningPolicy {
     /// Which conditioning row `row` of step `step`'s batch uses.
     fn choose(&self, step: u64, row: usize) -> ConditioningChoice;
@@ -1012,7 +1106,8 @@ pub struct CaptionDropout {
 /// of the run seed.
 const DROPOUT_DOMAIN: u64 = 0x6361_7074_696f_6e64; // "caption d"
 
-fn splitmix64(mut z: u64) -> u64 {
+/// One step of splitmix64: a bijective mix of `z`.
+pub(crate) fn splitmix64(mut z: u64) -> u64 {
     z = z.wrapping_add(0x9e37_79b9_7f4a_7c15);
     z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
@@ -1287,6 +1382,19 @@ impl PreparedDataset {
                     conditioning.push(cond.clone());
                     masks.push(mask.clone());
                 }
+                ConditioningChoice::Variant(variant) => {
+                    let path = item.variants.get(variant as usize).with_context(|| {
+                        format!(
+                            "the batch asked for tag-dropout variant {variant}, but the dataset was \
+                             planned with {} (dataset.caption_tag_dropout_*)",
+                            item.variants.len()
+                        )
+                    })?;
+                    let (cond, mask) =
+                        load_conditioning::<B>(path, &item.cond_shape, &item.mask_shape, device)?;
+                    conditioning.push(cond);
+                    masks.push(mask);
+                }
             }
         }
         Ok(DatasetBatch {
@@ -1327,7 +1435,7 @@ fn load_conditioning<B: Backend>(
 }
 
 /// One progress report from [`prepare_dataset`], emitted **before** each
-/// entry is processed.
+/// entry is processed, and before each tag-dropout variant it has to encode.
 ///
 /// Deliberately not a [`TrainEvent`](crate::TrainEvent): this module's job is
 /// files → buckets → cache → batches, and it stays decoupled from the event
@@ -1347,7 +1455,11 @@ pub struct DatasetProgress<'a> {
     pub name: &'a str,
     /// `true` when both this entry's latent and conditioning are already
     /// cached, so processing it is a pair of disk reads rather than an encode.
+    /// Missing tag-dropout variants are reported separately, below.
     pub cached: bool,
+    /// `Some(k)` when the work is encoding tag-dropout variant `k` of this
+    /// entry's caption (#220), reported only on a miss.
+    pub variant: Option<u32>,
 }
 
 /// One entry's cache coordinates — derived identically by [`prepare_dataset`]
@@ -1377,11 +1489,7 @@ fn entry_paths<'a>(
         .file_name()
         .and_then(|s| s.to_str())
         .with_context(|| format!("non-UTF-8 image name {}", entry.image_path.display()))?;
-    let stem = entry
-        .image_path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .with_context(|| format!("non-UTF-8 image name {}", entry.image_path.display()))?;
+    let stem = file_stem(entry)?;
     let image_hash = image_hash(&entry.image_path)?;
     Ok(EntryPaths {
         file_name,
@@ -1390,6 +1498,142 @@ fn entry_paths<'a>(
         cond: cache.cond_path(stem, &caption_hash(&entry.caption)),
         image_hash,
     })
+}
+
+/// One tag-dropout variant of an entry's caption (#220).
+struct Variant {
+    path: PathBuf,
+    /// What to encode on a miss; `None` when the file is the caption's own
+    /// entry, which is handled before its variants.
+    text: Option<String>,
+}
+
+/// Every tag-dropout variant of one entry, derived identically by
+/// [`prepare_dataset`] and [`plan_dataset`]. Empty at rate `0`.
+fn entry_variants(
+    entry: &DatasetEntry,
+    stem: &str,
+    cache: &DatasetCache,
+    config: &DatasetConfig,
+) -> Vec<Variant> {
+    if config.caption_tag_dropout_rate <= 0.0 {
+        return Vec::new();
+    }
+    let hash = caption_hash(&entry.caption);
+    (0..config.caption_tag_dropout_variants)
+        .map(|variant| {
+            let text = tag_variant(
+                &entry.caption,
+                stem,
+                variant,
+                config.caption_tag_dropout_rate,
+                config.caption_keep_tags,
+            );
+            let path = match text.as_deref() {
+                None => cache.cond_path(stem, &hash),
+                Some("") => cache.empty_cond_path(),
+                Some(text) => cache.variant_path(stem, &hash, text),
+            };
+            Variant { path, text }
+        })
+        .collect()
+}
+
+/// Refuse a tag-dropout rate that no caption can act on: training would run as
+/// if the knob were off.
+fn check_tags_droppable(entries: &[DatasetEntry], config: &DatasetConfig) -> Result<usize> {
+    let droppable = entries
+        .iter()
+        .filter(|e| has_droppable_tags(&e.caption, config.caption_keep_tags))
+        .count();
+    if config.caption_tag_dropout_rate > 0.0 && droppable == 0 {
+        bail!(
+            "dataset.caption_tag_dropout_rate = {} has nothing to drop: no caption in {} has \
+             more than dataset.caption_keep_tags = {} comma-separated tag(s)",
+            config.caption_tag_dropout_rate,
+            config.path.display(),
+            config.caption_keep_tags
+        );
+    }
+    Ok(droppable)
+}
+
+/// What tag dropout will cost a run, known before anything is encoded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TagDropoutCost {
+    /// Images in the dataset.
+    pub images: usize,
+    /// Images whose caption has a tag that can be dropped.
+    pub droppable: usize,
+    /// Distinct shortened captions across the dataset. `0` when no draw dropped
+    /// anything, which a low rate can do.
+    pub subsets: usize,
+    /// Variant encodes missing from the cache.
+    pub encodes: usize,
+}
+
+/// The [`TagDropoutCost`] of `config`, or `None` at rate `0`. Reads image
+/// headers and captions only.
+pub fn tag_dropout_cost(
+    config: &DatasetConfig,
+    fingerprint: &str,
+) -> Result<Option<TagDropoutCost>> {
+    config.validate()?;
+    if config.caption_tag_dropout_rate <= 0.0 {
+        return Ok(None);
+    }
+    let mut buckets = bucket_set(config)?;
+    let entries = scan_dataset(&config.path, &mut buckets, config.no_upscale)?;
+    let cache = DatasetCache::new(&config.path, fingerprint)?;
+    let droppable = check_tags_droppable(&entries, config)?;
+    let mut subsets = HashSet::new();
+    for entry in &entries {
+        let variants = entry_variants(entry, file_stem(entry)?, &cache, config);
+        subsets.extend(
+            variants
+                .into_iter()
+                .filter(|v| v.text.is_some())
+                .map(|v| v.path),
+        );
+    }
+    Ok(Some(TagDropoutCost {
+        images: entries.len(),
+        droppable,
+        subsets: subsets.len(),
+        encodes: subsets.iter().filter(|path| !path.is_file()).count(),
+    }))
+}
+
+/// How many of the configured tag-dropout variants a run of `steps` total steps
+/// trains on: one per epoch, so a short run needs fewer. Never below the two
+/// [`DatasetConfig::validate`] requires. Choices are unchanged, because a
+/// variant does not depend on the count.
+pub fn reachable_tag_variants(config: &DatasetConfig, steps: u64) -> Result<u32> {
+    config.validate()?;
+    let mut buckets = bucket_set(config)?;
+    let entries = scan_dataset(&config.path, &mut buckets, config.no_upscale)?;
+    let mut occupancy = vec![0usize; buckets.len()];
+    for entry in &entries {
+        occupancy[entry.bucket] += 1;
+    }
+    let batches: usize = occupancy
+        .iter()
+        .map(|n| n.div_ceil(config.batch_size as usize))
+        .sum();
+    let epochs = steps.div_ceil(batches.max(1) as u64);
+    Ok(epochs
+        .clamp(2, u64::from(config.caption_tag_dropout_variants.max(2)))
+        .try_into()
+        .expect("at most the configured u32"))
+}
+
+/// The stem an entry's captions are keyed by.
+fn file_stem(entry: &DatasetEntry) -> Result<&str> {
+    entry
+        .image_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .with_context(|| format!("non-UTF-8 image name {}", entry.image_path.display()))
 }
 
 /// [`entry_paths`] for every entry, in scan order. Parallel because each one
@@ -1481,6 +1725,16 @@ fn cache_key(name: &str) -> Option<Option<(String, String)>> {
                 .map(|(s, h)| (s.to_string(), h.to_string())),
         );
     }
+    if let Some(rest) = name.strip_suffix(".tagdrop.safetensors") {
+        let mut parts = rest.rsplitn(4, '.').skip(2);
+        let hash = parts.next().filter(is_hash);
+        let source = parts.next();
+        return Some(
+            source
+                .zip(hash)
+                .map(|(s, h)| (s.to_string(), h.to_string())),
+        );
+    }
     let rest = name.strip_suffix(".cond.safetensors")?;
     if rest.ends_with(".empty") {
         return None;
@@ -1493,6 +1747,38 @@ fn cache_key(name: &str) -> Option<Option<(String, String)>> {
             .zip(hash)
             .map(|(s, h)| (s.to_string(), h.to_string())),
     )
+}
+
+/// A conditioning entry's `[1, s, n, d]` and mask `[1, s]` shapes.
+type CondShapes = ([usize; 4], [usize; 2]);
+
+/// The shapes of the conditioning file at `path`, or `None` on a miss.
+fn cached_cond_shapes(path: &Path) -> Result<Option<CondShapes>> {
+    let Some(shapes) = read_cache_shapes(path, &["conditioning", "mask"])? else {
+        return Ok(None);
+    };
+    Ok(Some((
+        ranked::<4>(&shapes[0], "conditioning", path)?,
+        ranked::<2>(&shapes[1], "mask", path)?,
+    )))
+}
+
+/// Write one encoded caption. The mask is stored as f32 0/1 (the cache is a
+/// single-dtype format) and converted back to Int on load.
+fn write_conditioning<B: Backend>(
+    cache: &DatasetCache,
+    path: &Path,
+    (conditioning, mask): (Tensor<B, 4>, Tensor<B, 2, Int>),
+) -> Result<CondShapes> {
+    let shapes = (conditioning.dims(), mask.dims());
+    cache.write(
+        path,
+        vec![
+            ("conditioning", to_owned_f32(conditioning)),
+            ("mask", to_owned_f32(mask.float())),
+        ],
+    )?;
+    Ok(shapes)
 }
 
 /// Where one entry's latent comes from — the **single** hit/miss decision, made
@@ -1513,13 +1799,16 @@ enum LatentSource {
     Decoded(Vec<f32>),
 }
 
+/// Upper bound of [`decode_window`], whatever the machine's core count.
+pub const MAX_DECODE_WINDOW: usize = 16;
+
 /// How many entries [`prepare_dataset`]'s pre-pass holds in flight.
 ///
 /// Bounded on purpose. A whole-dataset pre-pass would be the #175 residency
 /// bug reintroduced in *host* memory: the CHW buffer the pre-pass **retains**
 /// per entry is `3 · bucket.width · bucket.height · 4` bytes (~3 MiB at
 /// 512px, ~12.6 MiB at 1024px), so 5000 of them is 15–63 GB. One window per
-/// `rayon::current_num_threads()` (capped at 16) keeps every core fed while
+/// `rayon::current_num_threads()` (capped at [`MAX_DECODE_WINDOW`]) keeps every core fed while
 /// the serial encode drains it. Pinned by
 /// `dataset_residency.rs::the_cold_encode_pre_pass_is_bounded_by_the_decode_window`,
 /// because a comment is not a bound.
@@ -1540,8 +1829,8 @@ enum LatentSource {
 /// pre-#178 decode/encode interleaving — a free escape hatch if a decode ever
 /// needs bisecting, and the reason nothing observable may depend on the
 /// window size.
-fn decode_window() -> usize {
-    rayon::current_num_threads().clamp(1, 16)
+pub fn decode_window() -> usize {
+    rayon::current_num_threads().clamp(1, MAX_DECODE_WINDOW)
 }
 
 /// Scan, bucket, and encode-into-the-cache every example of the dataset at
@@ -1552,7 +1841,8 @@ fn decode_window() -> usize {
 /// - `encode_image` maps a `[1, 3, h, w]` image in `[-1, 1]` to its latent
 ///   `[1, z, h', w']` (M14 wires [`QwenVae::encode`](crate::QwenVae::encode)).
 /// - `encode_caption` maps a caption to its conditioning stack + mask (M14
-///   wires [`Qwen3VlConditioner::encode_captions`](crate::Qwen3VlConditioner::encode_captions)).
+///   wires
+///   [`Qwen3VlConditioner::encode_caption_packed`](crate::Qwen3VlConditioner::encode_caption_packed)).
 /// - `progress` is called once per entry, before that entry is processed —
 ///   see [`DatasetProgress`]. Pass `|_| {}` when nothing surfaces it.
 ///
@@ -1560,7 +1850,8 @@ fn decode_window() -> usize {
 /// hit** — after the first pass, epochs re-read pure tensor files. (When
 /// `config.caption_dropout_rate > 0`, `encode_caption` additionally runs once
 /// with `""` on a miss of the shared empty-caption entry — #219, see the
-/// module docs.)
+/// module docs. When `config.caption_tag_dropout_rate > 0` it also runs once per
+/// missing tag-dropout variant — #220.)
 ///
 /// The returned plan holds **no tensor** (#175): on a hit only the file
 /// header is read, and on a miss the freshly encoded tensor is written and
@@ -1606,6 +1897,7 @@ pub fn prepare_dataset<B: Backend>(
     let mut buckets = bucket_set(config)?;
     let entries = scan_dataset(&config.path, &mut buckets, config.no_upscale)?;
     let cache = DatasetCache::new(&config.path, fingerprint)?;
+    check_tags_droppable(&entries, config)?;
 
     let total = entries.len();
     // Resolved up front so the decode pre-pass can consult a latent path
@@ -1667,6 +1959,7 @@ pub fn prepare_dataset<B: Backend>(
                 total,
                 name: paths.file_name,
                 cached: paths.latent.is_file() && paths.cond.is_file(),
+                variant: None,
             });
 
             // Latent: cache hit → the header the pre-pass already read; miss →
@@ -1684,29 +1977,38 @@ pub fn prepare_dataset<B: Backend>(
                 }
             };
 
-            // Conditioning: same shape of hit/miss, two tensors per file. The
-            // mask is stored as f32 0/1 (the cache is a single-dtype format
-            // here) and converted back to Int on load.
-            let (cond_shape, mask_shape) =
-                match read_cache_shapes(&paths.cond, &["conditioning", "mask"])? {
-                    Some(shapes) => (
-                        ranked::<4>(&shapes[0], "conditioning", &paths.cond)?,
-                        ranked::<2>(&shapes[1], "mask", &paths.cond)?,
-                    ),
+            // Conditioning: same shape of hit/miss, two tensors per file.
+            let (cond_shape, mask_shape) = match cached_cond_shapes(&paths.cond)? {
+                Some(shapes) => shapes,
+                None => {
+                    let encoded = encode_caption(&entry.caption)
+                        .with_context(|| format!("encoding caption for {}", paths.stem))?;
+                    write_conditioning(&cache, &paths.cond, encoded)?
+                }
+            };
+
+            // Tag-dropout variants (#220): none at rate 0.
+            let variants = entry_variants(entry, paths.stem, &cache, config);
+            for (k, variant) in variants.iter().enumerate() {
+                let Some(text) = &variant.text else { continue };
+                let shapes = match cached_cond_shapes(&variant.path)? {
+                    Some(shapes) => shapes,
                     None => {
-                        let (conditioning, mask) = encode_caption(&entry.caption)
-                            .with_context(|| format!("encoding caption for {}", paths.stem))?;
-                        let shapes = (conditioning.dims(), mask.dims());
-                        cache.write(
-                            &paths.cond,
-                            vec![
-                                ("conditioning", to_owned_f32(conditioning)),
-                                ("mask", to_owned_f32(mask.float())),
-                            ],
-                        )?;
-                        shapes
+                        progress(DatasetProgress {
+                            done,
+                            total,
+                            name: paths.file_name,
+                            cached: false,
+                            variant: Some(k as u32),
+                        });
+                        let encoded = encode_caption(text).with_context(|| {
+                            format!("encoding tag-dropout variant {k} for {}", paths.stem)
+                        })?;
+                        write_conditioning(&cache, &variant.path, encoded)?
                     }
                 };
+                check_batchable(&variant.path, shapes, &paths.cond, (cond_shape, mask_shape))?;
+            }
 
             items.push(CachedItem {
                 latent_path: paths.latent.clone(),
@@ -1714,6 +2016,7 @@ pub fn prepare_dataset<B: Backend>(
                 latent_shape,
                 cond_shape,
                 mask_shape,
+                variants: variants.into_iter().map(|v| v.path).collect(),
                 bucket: entry.bucket,
             });
         }
@@ -1726,23 +2029,12 @@ pub fn prepare_dataset<B: Backend>(
     // byte-for-byte what it was before the knob existed.
     let empty_conditioning = if config.caption_dropout_rate > 0.0 {
         let path = cache.empty_cond_path();
-        let (cond_shape, mask_shape) = match read_cache_shapes(&path, &["conditioning", "mask"])? {
-            Some(shapes) => (
-                ranked::<4>(&shapes[0], "conditioning", &path)?,
-                ranked::<2>(&shapes[1], "mask", &path)?,
-            ),
+        let (cond_shape, mask_shape) = match cached_cond_shapes(&path)? {
+            Some(shapes) => shapes,
             None => {
-                let (conditioning, mask) = encode_caption("")
+                let encoded = encode_caption("")
                     .context("encoding the empty caption for dataset.caption_dropout_rate")?;
-                let shapes = (conditioning.dims(), mask.dims());
-                cache.write(
-                    &path,
-                    vec![
-                        ("conditioning", to_owned_f32(conditioning)),
-                        ("mask", to_owned_f32(mask.float())),
-                    ],
-                )?;
-                shapes
+                write_conditioning(&cache, &path, encoded)?
             }
         };
         let empty = EmptyConditioning {
@@ -1786,6 +2078,28 @@ fn check_empty_matches_items(empty: &EmptyConditioning, items: &[CachedItem]) ->
     Ok(())
 }
 
+/// The same check for one tag-dropout variant against its caption's own entry,
+/// whose recorded shapes it is loaded with.
+fn check_batchable(
+    path: &Path,
+    shapes: CondShapes,
+    caption_path: &Path,
+    caption: CondShapes,
+) -> Result<()> {
+    if shapes != caption {
+        bail!(
+            "the tag-dropout conditioning {} is {:?} but {} is {:?}; tag dropout would mix \
+             them in one batch. Delete the dataset's .loractl-cache/ so both are re-encoded \
+             under one conditioning build",
+            path.display(),
+            shapes.0,
+            caption_path.display(),
+            caption.0
+        );
+    }
+    Ok(())
+}
+
 /// Plan a run over an **already-encoded** dataset: scan, bucket, and record
 /// where every example's cached tensors live.
 ///
@@ -1808,6 +2122,7 @@ pub fn plan_dataset(
     let mut buckets = bucket_set(config)?;
     let entries = scan_dataset(&config.path, &mut buckets, config.no_upscale)?;
     let cache = DatasetCache::new(&config.path, fingerprint)?;
+    check_tags_droppable(&entries, config)?;
 
     let total = entries.len();
     let mut items = Vec::with_capacity(entries.len());
@@ -1818,6 +2133,7 @@ pub fn plan_dataset(
             total,
             name: paths.file_name,
             cached: paths.latent.is_file() && paths.cond.is_file(),
+            variant: None,
         });
 
         // The bail-on-miss contract. Wording kept recognizable from when it
@@ -1831,18 +2147,25 @@ pub fn plan_dataset(
                 paths.latent.display()
             ),
         };
-        let (cond_shape, mask_shape) =
-            match read_cache_shapes(&paths.cond, &["conditioning", "mask"])? {
-                Some(shapes) => (
-                    ranked::<4>(&shapes[0], "conditioning", &paths.cond)?,
-                    ranked::<2>(&shapes[1], "mask", &paths.cond)?,
-                ),
-                None => bail!(
-                    "conditioning cache miss after the encode phase — did the dataset change \
-                     mid-run? (missing {})",
-                    paths.cond.display()
-                ),
+        let (cond_shape, mask_shape) = match cached_cond_shapes(&paths.cond)? {
+            Some(shapes) => shapes,
+            None => bail!(
+                "conditioning cache miss after the encode phase — did the dataset change \
+                 mid-run? (missing {})",
+                paths.cond.display()
+            ),
+        };
+        let variants = entry_variants(entry, paths.stem, &cache, config);
+        for variant in variants.iter().filter(|v| v.text.is_some()) {
+            let Some(shapes) = cached_cond_shapes(&variant.path)? else {
+                bail!(
+                    "tag-dropout conditioning cache miss after the encode phase — did the \
+                     dataset or dataset.caption_tag_dropout_* change mid-run? (missing {})",
+                    variant.path.display()
+                );
             };
+            check_batchable(&variant.path, shapes, &paths.cond, (cond_shape, mask_shape))?;
+        }
 
         items.push(CachedItem {
             latent_path: paths.latent,
@@ -1850,6 +2173,7 @@ pub fn plan_dataset(
             latent_shape,
             cond_shape,
             mask_shape,
+            variants: variants.into_iter().map(|v| v.path).collect(),
             bucket: entry.bucket,
         });
     }
@@ -1859,11 +2183,8 @@ pub fn plan_dataset(
     // make one.
     let empty_conditioning = if config.caption_dropout_rate > 0.0 {
         let path = cache.empty_cond_path();
-        let (cond_shape, mask_shape) = match read_cache_shapes(&path, &["conditioning", "mask"])? {
-            Some(shapes) => (
-                ranked::<4>(&shapes[0], "conditioning", &path)?,
-                ranked::<2>(&shapes[1], "mask", &path)?,
-            ),
+        let (cond_shape, mask_shape) = match cached_cond_shapes(&path)? {
+            Some(shapes) => shapes,
             None => bail!(
                 "empty-caption conditioning cache miss after the encode phase — was \
                  dataset.caption_dropout_rate changed mid-run? (missing {})",

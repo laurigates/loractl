@@ -58,8 +58,9 @@ bench compiled cleanly throughout.
 
 ## 2. `non-finite loss (NaN) at step 1` usually means a CONTENDED GPU
 
-The message names f16 range overflow **unconditionally**, so on an f32 config it
-advises the precision already in use:
+On an f32 GPU config the message says to check contention first, then the
+hyperparameters (`non_finite_advice` in `diffusion_trainer.rs`). Builds from
+before 2026-12-22 blame f16 range on every precision:
 
 ```
 Error: non-finite loss (NaN) at step 1 — numeric overflow. With
@@ -97,9 +98,7 @@ generation):
 curl -X POST http://127.0.0.1:8188/free -H 'Content-Type: application/json' -d '{"unload_models":true,"free_memory":true}'
 ```
 
-`gpu.yml`'s bench job now preflights this and refuses below 4 GiB free. The
-`check_step_loss` message itself is still wrong for f32 configs — tracked
-separately; it should read the configured precision before giving f16 advice.
+`gpu.yml`'s bench job now preflights this and refuses below 4 GiB free.
 
 ## 3. `no tokenizer found` + `http status: 401` means a GATED repo, nine minutes in
 

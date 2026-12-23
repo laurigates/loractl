@@ -69,6 +69,7 @@
 pub mod accuracy;
 pub mod adapter;
 pub mod adapters;
+mod atomic_file;
 pub mod bench;
 pub mod block_ckpt;
 pub mod burn_trainer;
@@ -77,6 +78,7 @@ pub mod captions;
 pub mod config;
 pub mod dataset;
 pub mod diffusion_trainer;
+mod draws;
 pub mod envelope;
 pub mod event;
 pub mod export;
@@ -95,6 +97,7 @@ pub mod qwen_vae;
 pub mod resume;
 pub mod sample;
 pub mod schedule;
+pub mod tag_dropout;
 pub mod train;
 pub mod training_adapter;
 
