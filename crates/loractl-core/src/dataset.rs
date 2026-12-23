@@ -448,6 +448,60 @@ pub struct DatasetEntry {
     pub bucket: usize,
 }
 
+/// Image formats a user may expect to be trained on, but the scan skips.
+const SKIPPED_EXTENSIONS: [&str; 10] = [
+    "webp", "bmp", "gif", "tif", "tiff", "avif", "heic", "heif", "jxl", "jfif",
+];
+
+/// Whether `path` is an image in a format the scan skips, judged by extension.
+pub(crate) fn is_skipped_image(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| SKIPPED_EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()))
+}
+
+/// The warning for images in `dir` that training skips because of their
+/// format, or `None` when there are none. Lists the directory only.
+pub(crate) fn skipped_images_warning(dir: &Path) -> Result<Option<String>> {
+    let mut skipped = Vec::new();
+    for entry in std::fs::read_dir(dir)
+        .with_context(|| format!("reading dataset directory {}", dir.display()))?
+    {
+        let path = entry?.path();
+        if is_skipped_image(&path) {
+            skipped.push(path);
+        }
+    }
+    if skipped.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(format!(
+        "training skips {} in {}: only .png, .jpg and .jpeg files are read. Convert the skipped \
+         files to train on them; `loractl captions check` lists them all",
+        describe_skipped(skipped),
+        dir.display()
+    )))
+}
+
+/// `2 image(s) in other formats (a.webp, b.webp)`, naming at most three.
+fn describe_skipped(mut skipped: Vec<PathBuf>) -> String {
+    skipped.sort();
+    let mut names: Vec<String> = skipped
+        .iter()
+        .take(3)
+        .filter_map(|p| p.file_name())
+        .map(|n| n.to_string_lossy().into_owned())
+        .collect();
+    if skipped.len() > names.len() {
+        names.push("…".into());
+    }
+    format!(
+        "{} image(s) in other formats ({})",
+        skipped.len(),
+        names.join(", ")
+    )
+}
+
 /// Whether the scan reads `path` as a training image, judged by extension.
 pub(crate) fn is_dataset_image(path: &Path) -> bool {
     path.extension()
@@ -491,11 +545,15 @@ pub(crate) fn scan_dataset(
     // Pass 1: enumerate. No bucket is assigned here — `read_dir` order is
     // unspecified and must not reach any output.
     let mut scanned: Vec<(PathBuf, String, u32, u32)> = Vec::new();
+    let mut skipped = Vec::new();
     let read = std::fs::read_dir(dir)
         .with_context(|| format!("reading dataset directory {}", dir.display()))?;
     for entry in read {
         let path = entry?.path();
         if !is_dataset_image(&path) {
+            if is_skipped_image(&path) {
+                skipped.push(path);
+            }
             continue;
         }
         let (width, height) = image::image_dimensions(&path)
@@ -504,7 +562,12 @@ pub(crate) fn scan_dataset(
         scanned.push((path, caption, width, height));
     }
     if scanned.is_empty() {
-        bail!("no .png/.jpg/.jpeg images found in {}", dir.display());
+        let note = if skipped.is_empty() {
+            String::new()
+        } else {
+            format!("; skipped {}", describe_skipped(skipped))
+        };
+        bail!("no .png/.jpg/.jpeg images found in {}{note}", dir.display());
     }
     scanned.sort_by(|a, b| a.0.cmp(&b.0));
 

@@ -10,7 +10,7 @@ GUI (or any HTTP client) builds against. Design rationale lives in
 
 | Endpoint | Request | Success | Errors |
 |---|---|---|---|
-| `POST /runs` | `Content-Type: application/json`, body = a JSON `TrainConfig` (same schema as the YAML config file) | `201` `{"id":1,"events_url":"/runs/1/events"}` | `401` `{"error":"missing or invalid bearer token"}` — [auth](#authentication) is enabled and the request lacks the token<br>`400` `{"error":"…"}` — `output.dir`/`output.name` escape the [output base](#output-paths-are-confined)<br>`422` invalid body — plain-text diagnostic, see below<br>`429` `{"error":"…"}` — the [concurrency cap](#concurrency-cap) is saturated<br>(none of these create a run, and none burn an id) |
+| `POST /runs` | `Content-Type: application/json`, body = a JSON `TrainConfig` (same schema as the YAML config file) | `201` `{"id":1,"events_url":"/runs/1/events"}` | `401` `{"error":"missing or invalid bearer token"}` — [auth](#authentication) is enabled and the request lacks the token<br>`400` `{"error":"…"}` — a path escapes its base ([output](#output-paths-are-confined), [input](#input-paths-are-confined)), or the config is [refused by the trainer](#configs-are-checked-before-a-run-starts)<br>`409` `{"error":"…"}` — a run that is still training [writes to the same `output.dir`](#one-run-per-output-directory)<br>`422` invalid body — plain-text diagnostic, see below<br>`429` `{"error":"…"}` — the [concurrency cap](#concurrency-cap) is saturated<br>(none of these create a run, and none burn an id) |
 | `GET /runs/{id}/events` | — | `200` `text/event-stream`: full replay from event 0, then live tail, with keep-alive comments | `401` — same [auth](#authentication) gate as `POST /runs`<br>`404` `{"error":"unknown run id"}` — the id was never issued **or its run has been evicted** (see [Run retention](#run-retention)) |
 
 That is the whole M5 surface. There is no run listing, no status endpoint, no
@@ -20,7 +20,7 @@ and off by default** (see [Authentication](#authentication)); the default
 non-loopback bind without a token now refuses to start. The confinement and
 cap below are the guards that hold in every configuration.
 
-Error bodies are **not uniform**. `400` (path rejection), `404`, and `429` are
+Error bodies are **not uniform**. `400` (path or config rejection), `404`, `409`, and `429` are
 JSON `{"error": "…"}`, but the `422` comes from axum's `Json` extractor and is
 **plain text** (`content-type: text/plain; charset=utf-8`) describing the
 deserialization failure, e.g.:
@@ -39,7 +39,18 @@ to the body must strip them before posting.
 Do not parse `422` bodies as JSON — surface them as a human-readable
 diagnostic. A syntactically malformed body — not even valid JSON — is also a
 **plain-text** `400` from the extractor, so a client that wants to distinguish
-"bad path" from "bad JSON" must check `content-type`, not just the status.
+"bad config" from "bad JSON" must check `content-type`, not just the status.
+
+### Configs are checked before a run starts
+
+A body that deserializes can still be a config the trainer refuses: a negative
+`optim.lr`, a `lora.targets` pattern that is not a valid regex or matches no
+layer, a quantization mode the backend does not support. `POST /runs` asks the
+trainer first and answers `400` with its message, which names the config key.
+
+Only the config is read at this point. A problem that needs a file (a missing
+checkpoint, an empty dataset folder) still surfaces as a `failed` event on the
+run's stream.
 
 ## Authentication
 
@@ -145,9 +156,23 @@ timing out.
 | Env var | `LORACTL_MAX_CONCURRENT_RUNS` |
 | Default | `4` |
 
-A slot is released the moment a run emits its terminal event, so the retry is
+A slot is released once the run's event stream has closed, so the retry is
 simply the same `POST` again. This is a resource guard, not a scheduler: there
 is no queue and no fairness between clients.
+
+## One run per output directory
+
+Two runs writing one directory overwrite each other's checkpoints and
+`.optim.safetensors` resume files. While a run is training, a second
+`POST /runs` whose `output.dir` resolves to the same directory is a `409`
+naming the first run's id. `output.name` is not considered, because checkpoint
+names do not include it. Clients that omit `output:` all get the same default
+directory, so concurrent runs need an explicit `output.dir` each.
+
+The directory is free again once the run's event stream has closed; a client
+that posts again on the `finished` event itself can still get the `409`. Posting the
+same config then continues the finished run when `resume.auto` is on (the
+default); see [Lifecycle contract](#lifecycle-contract).
 
 ## Event shapes
 
@@ -224,17 +249,24 @@ a config that leaves the measured fit envelope, an f16 gradient overflow that
 skipped a step, or — with no ordering guarantee relative to `phase`/`step` — a
 **resume announcement** (#180).
 
-The **fit-envelope advisory** (#179) is the one warning with an ordering
-guarantee, because its whole value is being early: on the diffusion path it is
-emitted *before* the run's first `encode` phase event, and so before the text
-encoder and VAE load, before any image is decoded, and long before the MMDiT.
-It fires when a config leaves the one configuration this repo has measured
-(512px, int4, block-level gradient checkpointing) — naming the derived trunk
-sequence at both resolutions, the retained block-input set at both, and `just
-step-probe` — or when the dataset's device-resident conditioning is large
-enough to matter on its own. It is exactly one `warning` however many of those
-apply, it is advisory rather than a refusal, and there is deliberately no
-config key to suppress it. A resumed run emits exactly one `warning`
+Two warnings have an ordering guarantee: on the diffusion path the fit-envelope
+advisory and the skipped-images warning both precede the run's first `encode`
+phase event, and so the text encoder and VAE load, every image decode, and the
+MMDiT.
+
+The **fit-envelope advisory** (#179) fires when a config leaves the one
+configuration this repo has measured (512px, int4, block-level gradient
+checkpointing) — naming the derived trunk sequence at both resolutions, the
+retained block-input set at both, and `just step-probe`. It is exactly one
+`warning`, it is advisory rather than a refusal, and there is deliberately no
+config key to suppress it.
+
+The **skipped-images warning** is a separate `warning`, emitted at most once,
+when the dataset folder holds images in a format training does not read
+(`.webp`, `.heic`, `.tiff`, …). Its text carries the count and up to three file
+names.
+
+A resumed run emits exactly one resume `warning`
 naming the source it continued, the step it continues *from*, and explicitly
 what was and was **not** restored (AdamW's moments and the loss scale, when a
 `.optim.safetensors` sidecar sits beside the source *and records the same step
@@ -260,7 +292,7 @@ whether the trainer returned an error or panicked:
 ```
 
 `error` is a human-readable message (the full `anyhow` error chain for trainer
-errors, or `"trainer panicked"` for a panic).
+errors, or `"trainer panicked: <message>"` for a panic).
 
 ## SSE framing
 
@@ -299,11 +331,12 @@ data: {"type":"finished","adapter_path":"output/lora.safetensors"}
    event the server cannot serialize (e.g. a non-UTF-8 path) is replaced
    server-side by `{"type":"warning","message":"unserializable event"}`.
 6. Caveats: run ids are process-local and **not stable across server
-   restarts**; two runs sharing the same `output.dir` clobber each other's
-   checkpoints *and each other's `.optim.safetensors` resume sidecars*, and
-   with `resume.auto` on (the default) the second will **continue** the first
-   rather than start over (a pre-existing `TrainConfig` property, not an API
-   one). `resume.from` is confined under the output base exactly as
+   restarts**; two *consecutive* runs sharing the same `output.dir` and
+   `output.name` are one training run when `resume.auto` is on (the default):
+   the second **continues** the first rather than starting over (a
+   `TrainConfig` property, not an API one). Concurrent runs cannot share a
+   directory (`409`), but a CLI run or a second server process writing there is
+   not detected. `resume.from` is confined under the output base exactly as
    `output.dir` is, so a request cannot name a file outside it.
 7. A run's history is **not retained forever** — see [Run retention](#run-retention).
 

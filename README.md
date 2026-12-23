@@ -378,10 +378,11 @@ dataset:
   roughly `resolution²` pixels. That crop is **lossy at the edges**: an image
   far from every bucket's aspect loses the overflow, so crop it yourself when
   the subject sits near a border — or see `bucketing: grid` below.
-- **`.png`, `.jpg`, `.jpeg` only** — every other extension is skipped
-  *silently*. A folder of `.webp` therefore reads as empty and fails fast (`no
-  .png/.jpg/.jpeg images found in …`); a folder with a few of them quietly
-  trains on fewer images than you counted.
+- **`.png`, `.jpg`, `.jpeg` only** — images in other formats (`.webp`, `.heic`,
+  `.tiff`, …) are skipped. A run warns once about them before the encode phase,
+  with the count and the first few names, and `loractl captions check` lists
+  them all. A folder holding nothing else fails fast (`no .png/.jpg/.jpeg images
+  found in …`).
 - **`resolution` must be a multiple of 16** (Krea 2's compression × patch
   grid). An unaligned value is a config error, not a panic.
 
@@ -574,12 +575,11 @@ for the configuration it holds for and what it does not license. It is **not**
 comparable to other trainers' published `s/it`: a step time belongs to the
 model and config, not the trainer.
 
-**512px is the only point any of that was measured at.** A config that leaves
-it — a larger `dataset.resolution`, or a dataset big enough that its cached
-conditioning alone eats the headroom — now gets one warning *before* the encode
-phase, naming what changed and by how much (the trunk sequence at both
-resolutions, the retained block inputs at both) and pointing at `just
-step-probe`. It is advisory, not a refusal: a large resolution is legal, merely
+**512px is the only point any of that was measured at.** A config with a larger
+`dataset.resolution` gets one warning *before* the encode phase, naming what
+changed and by how much (the trunk sequence at both resolutions, the retained
+block inputs at both) and pointing at `just step-probe`. The number of images
+does not matter: training loads one batch at a time. The warning is advisory, not a refusal: a large resolution is legal, merely
 unmeasured. There is no knob to silence it.
 
 ## Observability (GlitchTip / Sentry)

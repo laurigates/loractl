@@ -44,6 +44,7 @@
 //! is the f32 transient in `diffusion_trainer::load_quant_module`).
 
 use crate::event::TrainEvent;
+use crate::fp8::WeightFile;
 use crate::mmdit::{BaseLinear, Mmdit};
 use anyhow::{Context, Result, bail};
 use burn::module::Param;
@@ -116,10 +117,10 @@ impl<B: Backend> TrainingAdapter<B> {
         // fp8-aware, though a LoRA adapter is virtually always bf16/f16/f32;
         // `to_data().convert_dtype(F32)` normalizes whatever it is.
         let snapshots = if crate::fp8::is_fp8_checkpoint(path)? {
-            crate::fp8::load_fp8_snapshots(path)
+            crate::fp8::load_fp8_snapshots_of(path, WeightFile::TrainingAdapter)
                 .with_context(|| format!("loading training adapter (fp8) {}", path.display()))?
         } else {
-            crate::fp8::load_plain_snapshots(path)
+            crate::fp8::load_plain_snapshots(path, WeightFile::TrainingAdapter)
                 .with_context(|| format!("loading training adapter {}", path.display()))?
         };
 

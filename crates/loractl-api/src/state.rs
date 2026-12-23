@@ -12,7 +12,7 @@ use crate::{ApiConfig, TrainerFactory};
 use loractl_core::{TrainConfig, TrainEvent};
 use serde::Serialize;
 use std::collections::{HashMap, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::watch;
@@ -75,10 +75,20 @@ struct Registry {
     /// eviction queue: a run is only a candidate once it lands here, which is
     /// exactly what makes in-flight runs un-evictable (#36).
     completed: VecDeque<u64>,
-    /// Runs registered but not yet retired by the supervisor. Bounded by
+    /// Runs registered but not yet retired by the supervisor, each with the
+    /// output directory it writes to. Bounded by
     /// `ApiConfig::max_concurrent_runs` (#37) — each in-flight run owns a real
     /// compute thread on the blocking pool.
-    in_flight: usize,
+    in_flight: HashMap<u64, PathBuf>,
+}
+
+/// Why [`AppState::register_run`] refused a run.
+#[derive(Debug, PartialEq, Eq)]
+pub enum RegisterError {
+    /// The concurrent-run cap is saturated.
+    Saturated,
+    /// The run with this id is still writing to the same output directory.
+    OutputDirInUse(u64),
 }
 
 /// Shared application state: the run registry, the server config, and the
@@ -111,38 +121,44 @@ impl AppState {
         })
     }
 
-    /// Registers a new run and returns `(id, run)`, or `None` when the
-    /// concurrent-run cap is saturated (the handler renders that as `429`).
+    /// Registers a new run writing to `output_dir` and returns `(id, run)`, or
+    /// why it was refused: the cap is saturated (`429`), or an in-flight run
+    /// writes to the same directory (`409`). The directory alone is the key,
+    /// because checkpoint file names do not include `output.name`.
     ///
-    /// The cap check and the insert happen under **one** lock acquisition, so
+    /// The checks and the insert happen under **one** lock acquisition, so
     /// N simultaneous `POST /runs` cannot all observe a free slot and all take
     /// it. Ids are sequential from 1 and process-local (not stable across
     /// restarts — documented contract).
-    pub fn register_run(&self) -> Option<(u64, Arc<Run>)> {
+    pub fn register_run(&self, output_dir: &Path) -> Result<(u64, Arc<Run>), RegisterError> {
+        let output_dir = crate::paths::resolve_links(output_dir);
         let mut registry = self.runs.lock().unwrap();
-        if registry.in_flight >= self.config.max_concurrent_runs {
-            return None;
+        if registry.in_flight.len() >= self.config.max_concurrent_runs {
+            return Err(RegisterError::Saturated);
+        }
+        if let Some((&id, _)) = registry.in_flight.iter().find(|(_, d)| **d == output_dir) {
+            return Err(RegisterError::OutputDirInUse(id));
         }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let run = Arc::new(Run::new());
         registry.runs.insert(id, Arc::clone(&run));
-        registry.in_flight += 1;
-        Some((id, run))
+        registry.in_flight.insert(id, output_dir);
+        Ok((id, run))
     }
 
-    /// Marks a run finished: frees its concurrency slot and enforces the
-    /// completed-run cap (#36).
+    /// Marks a run finished: frees its concurrency slot and output directory,
+    /// and enforces the completed-run cap (#36).
     ///
-    /// Called exactly once per run, by the supervisor, **before** the terminal
-    /// wake — so a subscriber whose stream has closed is guaranteed to observe
-    /// the post-eviction registry, which is what makes eviction deterministically
-    /// testable rather than a race.
+    /// Called exactly once per run, by the supervisor, **before** the log is
+    /// marked done — so a subscriber whose stream has closed is guaranteed to
+    /// observe the post-eviction registry, and can start a run in the same
+    /// directory at once.
     ///
     /// Eviction drops the `Arc<Run>` from the map only; a subscriber already
     /// streaming an evicted run holds its own `Arc` and finishes undisturbed.
     pub fn complete_run(&self, id: u64) {
         let mut registry = self.runs.lock().unwrap();
-        registry.in_flight = registry.in_flight.saturating_sub(1);
+        registry.in_flight.remove(&id);
         registry.completed.push_back(id);
         while registry.completed.len() > self.config.run_retention {
             let Some(evicted) = registry.completed.pop_front() else {
@@ -173,6 +189,21 @@ fn failed_event(error: String) -> StoredEvent {
     StoredEvent {
         kind: "failed",
         json,
+    }
+}
+
+/// `trainer panicked: <message>`; the message is omitted when the payload is
+/// not a string (or the task was cancelled rather than panicking).
+fn panic_message(join: tokio::task::JoinError) -> String {
+    let payload = join.try_into_panic().ok();
+    let message = payload.as_ref().and_then(|p| {
+        p.downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| p.downcast_ref::<&'static str>().copied())
+    });
+    match message {
+        Some(message) => format!("trainer panicked: {message}"),
+        None => "trainer panicked".into(),
     }
 }
 
@@ -231,18 +262,18 @@ pub fn spawn_run(
             trainer.train(&config, &mut sink)
         })
         .await;
+        // Retire the run BEFORE `done`: a subscriber that observes the closed
+        // stream has, by that ordering, also observed the retirement.
+        state.complete_run(id);
         {
             let mut log = run.log.lock().unwrap();
             match joined {
                 Ok(Ok(_)) => {} // trainer emitted Finished itself
                 Ok(Err(e)) => log.events.push(failed_event(format!("{e:#}"))),
-                Err(_join) => log.events.push(failed_event("trainer panicked".into())),
+                Err(join) => log.events.push(failed_event(panic_message(join))),
             }
             log.done = true;
         }
-        // Retire the run BEFORE the terminal wake: a subscriber that observes
-        // the closed stream has, by that ordering, also observed the eviction.
-        state.complete_run(id);
         // MISSED-WAKE FIX: wake on EVERY arm, incl. Ok — a subscriber that
         // consumed the Finished wake and re-parked before `done` was set
         // would otherwise hang forever.

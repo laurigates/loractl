@@ -854,7 +854,18 @@ fn empty_dataset_folder_fails_fast() {
     };
     let device = Default::default();
     let result = prepare_dataset::<B>(&config, "mock-v1", &device, Ok, mock_encode_caption, |_| {});
-    assert!(result.is_err(), "an imageless dataset dir must error");
+    let empty = err_of(result, "an imageless dataset dir must error");
+    assert!(!empty.contains("skipped"), "{empty}");
+
+    // A folder holding only formats the scan skips says so.
+    std::fs::write(dir.join("a.WebP"), "").unwrap();
+    std::fs::write(dir.join("b.webp"), "").unwrap();
+    let result = prepare_dataset::<B>(&config, "mock-v1", &device, Ok, mock_encode_caption, |_| {});
+    let skipped = err_of(result, "no trainable image");
+    assert!(
+        skipped.ends_with("; skipped 2 image(s) in other formats (a.WebP, b.webp)"),
+        "{skipped}"
+    );
     std::fs::remove_dir_all(&dir).ok();
 }
 

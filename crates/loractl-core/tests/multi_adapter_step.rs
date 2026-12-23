@@ -77,7 +77,8 @@ fn multi_site_step_routes_grads_to_every_delta_only() {
 
     // Build adapters at every injectable site (4 per block × n_layer blocks).
     let sites = model.injectable_sites();
-    let mut set: LoraAdapters<AB> = build_adapters(&sites, &all_sites_config(), &device);
+    let mut set: LoraAdapters<AB> =
+        build_adapters(&sites, &all_sites_config(), &device).expect("valid target patterns");
     let n = set.deltas.len();
     assert_eq!(
         n,

@@ -99,6 +99,39 @@ impl TrainConfig {
             .iter()
             .any(|k| k.eq_ignore_ascii_case(first))
     }
+
+    /// Reject numeric values that would otherwise be clamped, train in the
+    /// wrong direction, or fail after the model has loaded. Every message
+    /// names the config key. Called by every trainer before any backend work.
+    ///
+    /// `steps: 0` is not an error: the trainers run it as one step.
+    pub fn validate(&self) -> anyhow::Result<()> {
+        self.optim.validate(self.steps)?;
+        self.dataset.validate()?;
+        self.lora.validate()?;
+        if self.task == TaskKind::FlowMatching {
+            self.flow.validate()?;
+        }
+        Ok(())
+    }
+}
+
+/// Reject `value` unless it is finite and greater than 0 as an `f32`, the type
+/// the tensor ops receive it in (`1e39` is finite as `f64` and infinite there).
+fn require_positive(key: &str, value: f64) -> anyhow::Result<()> {
+    let v = value as f32;
+    if !(v.is_finite() && v > 0.0) {
+        anyhow::bail!("{key} = {value} must be a finite f32 greater than 0");
+    }
+    Ok(())
+}
+
+/// Reject `value` unless it is finite as an `f32`.
+fn require_finite(key: &str, value: f64) -> anyhow::Result<()> {
+    if !(value as f32).is_finite() {
+        anyhow::bail!("{key} = {value} must be a finite f32");
+    }
+    Ok(())
 }
 
 impl Default for TrainConfig {
@@ -234,7 +267,9 @@ pub struct ModelConfig {
     /// instead of `base/<variant default | checkpoint>`. Absolute paths are
     /// used verbatim; relative paths join onto `base`. fp8-vs-bf16 (including
     /// ComfyUI's scaled-fp8 with `comfy_quant` markers) is auto-detected from
-    /// the header. Env: `LORACTL_MODEL__DENOISER`.
+    /// the header. A repack with integer weights (ComfyUI's int8 files) is
+    /// refused before the encode phase; use bf16/f16/f32 or scaled-fp8 and set
+    /// `compute.quant` instead. Env: `LORACTL_MODEL__DENOISER`.
     #[serde(default)]
     pub denoiser: Option<PathBuf>,
     /// Full path to the **text encoder** file (Qwen3-VL), overriding
@@ -382,6 +417,33 @@ impl Default for LoraConfig {
             dropout: 0.0,
             targets: Vec::new(),
         }
+    }
+}
+
+impl LoraConfig {
+    /// Reject a zero rank, a non-positive or non-finite alpha (both including
+    /// the per-target overrides), and a dropout outside `[0, 1)`.
+    pub fn validate(&self) -> anyhow::Result<()> {
+        let check = |prefix: &str, rank: Option<u32>, alpha: Option<f32>| {
+            if rank == Some(0) {
+                anyhow::bail!("{prefix}.rank = 0 must be at least 1");
+            }
+            match alpha {
+                Some(alpha) => require_positive(&format!("{prefix}.alpha"), alpha as f64),
+                None => Ok(()),
+            }
+        };
+        check("lora", Some(self.rank), Some(self.alpha))?;
+        for (i, target) in self.targets.iter().enumerate() {
+            check(&format!("lora.targets[{i}]"), target.rank, target.alpha)?;
+        }
+        if !(0.0..1.0).contains(&self.dropout) {
+            anyhow::bail!(
+                "lora.dropout = {} must be in [0, 1) (0 disables dropout)",
+                self.dropout
+            );
+        }
+        Ok(())
     }
 }
 
@@ -563,11 +625,14 @@ pub struct DatasetConfig {
 }
 
 impl DatasetConfig {
-    /// Reject a `caption_dropout_rate` outside `[0, 1]` (NaN included —
-    /// `!(0.0..=1.0).contains(&NaN)` is true, so a NaN cannot slip through a
-    /// plain `<`/`>` pair). Called by every trainer before any backend work
-    /// and again by the dataset entry points, which are `pub`.
+    /// Reject a zero `batch_size` and a `caption_dropout_rate` outside `[0, 1]`
+    /// (NaN included — `!(0.0..=1.0).contains(&NaN)` is true, so a NaN cannot
+    /// slip through a plain `<`/`>` pair). Called by every trainer before any
+    /// backend work and again by the dataset entry points, which are `pub`.
     pub fn validate(&self) -> anyhow::Result<()> {
+        if self.batch_size == 0 {
+            anyhow::bail!("dataset.batch_size = 0 must be at least 1");
+        }
         if !(0.0..=1.0).contains(&self.caption_dropout_rate) {
             anyhow::bail!(
                 "dataset.caption_dropout_rate = {} must be a probability in [0, 1] \
@@ -631,9 +696,18 @@ impl OptimConfig {
         self.schedule.lr_at(self.lr, step, total)
     }
 
-    /// Validate the schedule against this `lr` and the run's `steps`. Called
-    /// by every trainer before any backend work.
+    /// Reject an `lr` that is not finite and positive, a `weight_decay` that is
+    /// negative or not finite, and a schedule that does not fit this `lr` and
+    /// the run's `steps`. Called by every trainer before any backend work.
     pub fn validate(&self, total_steps: u64) -> anyhow::Result<()> {
+        require_positive("optim.lr", self.lr)?;
+        require_finite("optim.weight_decay", self.weight_decay)?;
+        if self.weight_decay < 0.0 {
+            anyhow::bail!(
+                "optim.weight_decay = {} must not be negative",
+                self.weight_decay
+            );
+        }
         self.schedule.validate(self.lr, total_steps)
     }
 }
@@ -1149,6 +1223,30 @@ impl Default for FlowConfig {
     }
 }
 
+impl FlowConfig {
+    /// Reject sampler values that collapse or poison the timesteps. Only the
+    /// fields the selected [`ShiftMode`] reads are checked.
+    pub fn validate(&self) -> anyhow::Result<()> {
+        require_finite("flow.logit_mean", self.logit_mean)?;
+        require_positive("flow.logit_std", self.logit_std)?;
+        match self.shift_mode {
+            ShiftMode::Constant => require_positive("flow.shift", self.shift),
+            ShiftMode::Resolution => {
+                require_finite("flow.base_shift", self.base_shift)?;
+                require_finite("flow.max_shift", self.max_shift)?;
+                if self.base_image_seq_len == self.max_image_seq_len {
+                    anyhow::bail!(
+                        "flow.base_image_seq_len and flow.max_image_seq_len are both {}; \
+                         shift_mode: resolution needs two different anchor points",
+                        self.base_image_seq_len
+                    );
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
 /// Field defaults that can't be expressed with `Default::default()` alone.
 mod defaults {
     pub fn steps() -> u64 {
@@ -1324,5 +1422,123 @@ mod tests {
         let mut listed = TrainConfig::TOP_LEVEL_KEYS.to_vec();
         listed.sort_unstable();
         assert_eq!(listed, fields);
+    }
+
+    /// Each malformed value is refused with a message naming its key.
+    #[test]
+    fn malformed_numeric_values_are_rejected_by_key() {
+        fn flow(edit: fn(&mut FlowConfig)) -> TrainConfig {
+            let mut cfg = TrainConfig {
+                task: TaskKind::FlowMatching,
+                ..TrainConfig::default()
+            };
+            edit(&mut cfg.flow);
+            cfg
+        }
+        fn with(edit: impl Fn(&mut TrainConfig)) -> TrainConfig {
+            let mut cfg = TrainConfig::default();
+            edit(&mut cfg);
+            cfg
+        }
+        fn target(rank: Option<u32>, alpha: Option<f32>) -> TrainConfig {
+            with(|c| {
+                c.lora.targets = vec![
+                    TargetSpec {
+                        pattern: "a".into(),
+                        rank: None,
+                        alpha: None,
+                    },
+                    TargetSpec {
+                        pattern: "b".into(),
+                        rank,
+                        alpha,
+                    },
+                ]
+            })
+        }
+        let mut cases = vec![
+            ("lora.rank", with(|c| c.lora.rank = 0)),
+            ("lora.targets[1].rank", target(Some(0), None)),
+            ("lora.targets[1].alpha", target(None, Some(-1.0))),
+            ("dataset.batch_size", with(|c| c.dataset.batch_size = 0)),
+            (
+                "flow.base_image_seq_len",
+                flow(|f| {
+                    f.shift_mode = ShiftMode::Resolution;
+                    f.base_image_seq_len = f.max_image_seq_len;
+                }),
+            ),
+            (
+                "flow.max_shift",
+                flow(|f| {
+                    f.shift_mode = ShiftMode::Resolution;
+                    f.max_shift = f64::NAN;
+                }),
+            ),
+            ("flow.logit_mean", flow(|f| f.logit_mean = f64::INFINITY)),
+            ("flow.logit_std", flow(|f| f.logit_std = 0.0)),
+            ("flow.shift", flow(|f| f.shift = 0.0)),
+            ("flow.shift", flow(|f| f.shift = -2.0)),
+        ];
+        // 1e39 and 1e-50 are ordinary f64 values that become inf and 0 as f32.
+        for lr in [0.0, -0.01, f64::NAN, f64::INFINITY, 1e39, 1e-50] {
+            cases.push(("optim.lr", with(|c| c.optim.lr = lr)));
+        }
+        for wd in [-0.01, f64::NAN, f64::INFINITY, 1e39] {
+            cases.push(("optim.weight_decay", with(|c| c.optim.weight_decay = wd)));
+        }
+        for alpha in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+            cases.push(("lora.alpha", with(|c| c.lora.alpha = alpha)));
+        }
+        for dropout in [-0.1, 1.0, 1.5, f32::NAN] {
+            cases.push(("lora.dropout", with(|c| c.lora.dropout = dropout)));
+        }
+        for (key, cfg) in cases {
+            let err = cfg
+                .validate()
+                .expect_err(&format!("{key} must be rejected"))
+                .to_string();
+            assert!(err.starts_with(key), "expected {key} first, got: {err}");
+        }
+    }
+
+    /// The defaults, the boundary values and the fields a mode ignores pass.
+    #[test]
+    fn valid_and_unread_numeric_values_pass() {
+        TrainConfig::default().validate().unwrap();
+
+        let mut cfg = TrainConfig {
+            // The trainers clamp this to one step.
+            steps: 0,
+            ..TrainConfig::default()
+        };
+        cfg.lora.rank = 1;
+        cfg.lora.alpha = 0.5;
+        cfg.lora.dropout = 0.99;
+        cfg.validate().unwrap();
+
+        // `shift` is read under `constant`, the anchors under `resolution`.
+        let mut flow = FlowConfig {
+            base_image_seq_len: 256,
+            max_image_seq_len: 256,
+            ..FlowConfig::default()
+        };
+        flow.validate().unwrap();
+        flow = FlowConfig {
+            shift: 0.0,
+            shift_mode: ShiftMode::Resolution,
+            ..FlowConfig::default()
+        };
+        flow.validate().unwrap();
+        // The classification demo never reads `flow`.
+        TrainConfig {
+            flow: FlowConfig {
+                shift: 0.0,
+                ..FlowConfig::default()
+            },
+            ..TrainConfig::default()
+        }
+        .validate()
+        .unwrap();
     }
 }

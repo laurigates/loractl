@@ -13,6 +13,7 @@ task: flow-matching
 model:
   base: /home/you/ComfyUI/models    # your ComfyUI models/ root
   variant: krea2                    # architecture; the denoiser below is a Krea-2 scaled-fp8 repack
+  # bf16, f16, f32 and scaled-fp8 files load. int8 repacks (`*_int8_convrot`) are refused.
   denoiser:     diffusion_models/krea2/krea2_raw_fp8_scaled.safetensors
   text_encoder: text_encoders/qwen/qwen3vl_4b_fp8_scaled.safetensors
   vae:          vae/qwen/qwen_image_vae.safetensors

@@ -7,15 +7,10 @@
 //! every caption always co-occurs with the trigger, so training has little to
 //! tell the two apart by.
 
-use crate::dataset::{is_dataset_image, read_caption};
+use crate::dataset::{is_dataset_image, is_skipped_image, read_caption};
 use anyhow::{Context, Result, bail};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-
-/// Image formats a user may expect to be trained on, but the scan skips.
-const SKIPPED_EXTENSIONS: [&str; 10] = [
-    "webp", "bmp", "gif", "tif", "tiff", "avif", "heic", "heif", "jxl", "jfif",
-];
 
 /// Words that say nothing on their own; a shared phrase neither starts nor
 /// ends with one.
@@ -65,18 +60,14 @@ pub fn check_captions(dir: &Path, trigger_words: &[String]) -> Result<CaptionRep
         .with_context(|| format!("reading dataset directory {}", dir.display()))?
     {
         let path = entry?.path();
-        let extension = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(str::to_ascii_lowercase);
         if is_dataset_image(&path) {
             images.push(path);
-        } else if extension
-            .as_deref()
-            .is_some_and(|e| SKIPPED_EXTENSIONS.contains(&e))
-        {
+        } else if is_skipped_image(&path) {
             skipped.push(path);
-        } else if extension.as_deref() == Some("txt") {
+        } else if path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("txt"))
+        {
             texts.push(path);
         }
     }
