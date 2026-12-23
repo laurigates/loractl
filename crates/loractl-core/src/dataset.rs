@@ -184,6 +184,7 @@
 //! Like the rest of `loractl-core`, this module emits no output and imports
 //! no CLI.
 
+use crate::atomic_file::with_ordinary_mode;
 use crate::config::{BucketMode, DatasetConfig};
 use crate::export::{OwnedF32Tensor, to_owned_f32};
 use crate::tag_dropout::{has_droppable_tags, tag_variant};
@@ -953,23 +954,20 @@ impl DatasetCache {
     /// Write one cache file **atomically**: serialize to a per-process temp
     /// name in the same directory, then `rename` into place.
     ///
-    /// `safetensors::serialize_to_file` is `File::create` + incremental
-    /// `write_all`, so writing straight to `path` truncates it in place and
-    /// grows it back over many syscalls. That leaves two windows this cache
-    /// has no other defence against: an interrupted run leaves a
-    /// short-but-present file that the next run reads as a hit (caught as a
-    /// parse error, but only after the header check that `read_cache_shapes`
-    /// does — and only because that check exists), and a *concurrent* run
-    /// over the same dataset directory can truncate a file this process has
-    /// mmapped, which is a SIGBUS rather than an error. `rename` within one
-    /// directory is atomic, so a cache file is only ever absent or complete.
+    /// Without that, an interrupted run could leave a short-but-present file
+    /// that the next run reads as a hit, and a *concurrent* run over the same
+    /// dataset directory could truncate a file this process has mmapped, which
+    /// is a SIGBUS rather than an error. `rename` within one directory is
+    /// atomic, so a cache file is only ever absent or complete.
     fn write(&self, path: &Path, tensors: Vec<(&str, OwnedF32Tensor)>) -> Result<()> {
         let views: Vec<(&str, &OwnedF32Tensor)> = tensors.iter().map(|(k, t)| (*k, t)).collect();
         // Per-process temp name: two concurrent runs must not share the
         // staging file either, or the rename would publish a torn one.
         let tmp = path.with_extension(format!("tmp{}", std::process::id()));
-        safetensors::serialize_to_file(views, None, &tmp)
-            .with_context(|| format!("writing cache file {}", tmp.display()))?;
+        with_ordinary_mode(&tmp, |tmp| {
+            Ok(safetensors::serialize_to_file(views, None, tmp)?)
+        })
+        .with_context(|| format!("writing cache file {}", tmp.display()))?;
         std::fs::rename(&tmp, path)
             .with_context(|| format!("publishing cache file {}", path.display()))
     }

@@ -102,6 +102,35 @@ fn cache_snapshot(dataset: &Path) -> Vec<(String, std::time::SystemTime)> {
     listing
 }
 
+/// Every file in `dirs` has the mode `File::create` gives a new one, so another
+/// user (a ComfyUI in a container) can read an adapter. safetensors writes
+/// through a temporary file of its own, whose mode is 0600.
+#[cfg(unix)]
+fn assert_ordinary_modes(dirs: &[&Path]) {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    for dir in dirs {
+        let control = dir.join("control");
+        std::fs::File::create(&control).unwrap();
+        let expected = mode(&control);
+        std::fs::remove_file(&control).unwrap();
+        let files: Vec<PathBuf> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.is_file())
+            .collect();
+        assert!(
+            !files.is_empty(),
+            "nothing was written to {}",
+            dir.display()
+        );
+        for file in files {
+            let actual = mode(&file);
+            assert_eq!(actual, expected, "{actual:o} on {}", file.display());
+        }
+    }
+}
+
 fn config(out: &TempDir, dataset: PathBuf) -> TrainConfig {
     TrainConfig {
         steps: STEPS,
@@ -205,6 +234,9 @@ fn tiny_krea2_lora_trains_end_to_end_and_exports_kohya() {
     ] {
         assert!(keys.contains(&expect.to_string()), "missing key {expect}");
     }
+
+    #[cfg(unix)]
+    assert_ordinary_modes(&[adapter.parent().unwrap(), &dataset.join(".loractl-cache")]);
 
     // Mid-run checkpoints are the SAME kohya export, not just files that
     // exist: each must deserialize to the identical key layout (review — a

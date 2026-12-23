@@ -1,10 +1,14 @@
 //! Write-then-rename for the artifacts a run cannot afford to lose.
 //!
-//! `safetensors::serialize_to_file` and `std::fs::write` truncate the
-//! destination before the first byte of the new content exists. On a resume
-//! the destination is usually the file the run resumed from, so a kill or a
-//! full disk mid-write would destroy the old adapter without producing a new
-//! one. [`write_atomically`] keeps the old file until the new one is complete.
+//! `std::fs::write` truncates the destination before the first byte of the new
+//! content exists. On a resume the destination is usually the file the run
+//! resumed from, so a kill or a full disk mid-write would destroy the old
+//! adapter without producing a new one. [`write_atomically`] keeps the old file
+//! until the new one is complete and on disk.
+//!
+//! `safetensors::serialize_to_file` renames a temporary of its own into place,
+//! but does not sync it, and leaves it readable by its owner only
+//! ([`with_ordinary_mode`]).
 
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
@@ -17,7 +21,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// `path`'s parent directory must exist.
 pub(crate) fn write_atomically(path: &Path, write: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
     let tmp = temp_sibling(path);
-    let result = write(&tmp)
+    let result = with_ordinary_mode(&tmp, write)
         .and_then(|()| {
             // Opened for writing because Windows refuses to flush a read-only
             // handle. Synced before the rename so a power loss cannot publish
@@ -36,6 +40,24 @@ pub(crate) fn write_atomically(path: &Path, write: impl FnOnce(&Path) -> Result<
         let _ = std::fs::remove_file(&tmp);
     }
     result
+}
+
+/// Run `write` on `tmp` and leave the file with the mode `File::create` gives a
+/// new one. `tmp` is truncated first, so it must not be a file worth keeping.
+///
+/// safetensors 0.8 creates its files with mode 0600, which would keep an adapter
+/// from a ComfyUI that runs as another user.
+pub(crate) fn with_ordinary_mode(
+    tmp: &Path,
+    write: impl FnOnce(&Path) -> Result<()>,
+) -> Result<()> {
+    let ordinary = std::fs::File::create(tmp)
+        .and_then(|file| file.metadata())
+        .with_context(|| format!("creating {}", tmp.display()))?
+        .permissions();
+    write(tmp)?;
+    std::fs::set_permissions(tmp, ordinary)
+        .with_context(|| format!("setting the mode of {}", tmp.display()))
 }
 
 /// A sibling of `path` no other writer uses: the process id separates
@@ -111,6 +133,30 @@ mod tests {
         write_atomically(&path, |tmp| Ok(std::fs::write(tmp, b"new")?)).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"new");
         assert_eq!(dir.names(), vec!["lora.safetensors"]);
+    }
+
+    /// safetensors replaces the path it is given with a temporary of its own,
+    /// which only its owner can read.
+    #[cfg(unix)]
+    #[test]
+    fn a_private_file_from_the_writer_is_published_with_an_ordinary_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new("atomic-mode");
+        let mode = |name: &str| {
+            let meta = std::fs::metadata(dir.0.join(name)).unwrap();
+            meta.permissions().mode() & 0o777
+        };
+        std::fs::write(dir.0.join("ordinary"), b"").unwrap();
+        let path = dir.0.join("lora.safetensors");
+        write_atomically(&path, |tmp| {
+            let private = tmp.with_extension("private");
+            std::fs::write(&private, b"new")?;
+            std::fs::set_permissions(&private, PermissionsExt::from_mode(0o600))?;
+            Ok(std::fs::rename(&private, tmp)?)
+        })
+        .unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        assert_eq!(mode("lora.safetensors"), mode("ordinary"));
     }
 
     /// Two runs inside one `loractl-api` process share a process id, so the
