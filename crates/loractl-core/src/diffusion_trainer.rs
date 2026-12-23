@@ -1429,9 +1429,10 @@ fn check_optimizer_state(
 ///   on it, and instead of exporting an adapter from it.
 ///
 /// This is the backstop. Since cubecl 0.11 a buffer whose allocation or launch
-/// failed carries that error, and reading anything computed from it returns it,
-/// so such a run ends earlier, at the loss or gradient readback
-/// ([`checked_read`]). A panic outside a launch can still be only logged, and
+/// failed carries that error, and so do results computed from it, so such a run
+/// ends earlier, at the loss or gradient readback ([`checked_read`]). A partial
+/// write clears the mark, which is why the model joins tensors with
+/// [`cat`](crate::compute::cat). A panic outside a launch can still be only logged, and
 /// [`Device::sync`] reports neither (ADR-0005, Addendum 5).
 ///
 /// [ADR-0005]: ../../../docs/adrs/0005-int4-training-vram-bound.md
@@ -1838,7 +1839,7 @@ fn run_diffusion(
         let img_tokens = patchify(xt, patch);
         let txt_len = batch.conditioning.dims()[1];
         let pos = krea2_positions(txt_len, gh, gw, b, &device);
-        let mask = Tensor::cat(
+        let mask = crate::compute::cat(
             vec![
                 batch.mask.clone().float(),
                 Tensor::ones([b, gh * gw], &device),

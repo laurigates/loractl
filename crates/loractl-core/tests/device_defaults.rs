@@ -83,3 +83,12 @@ fn the_pattern_sees_each_spelling_and_leaves_configs_alone() {
         assert!(!pattern.is_match(fine), "false hit: {fine}");
     }
 }
+
+/// burn's `Tensor::cat` hides a piece whose GPU work failed (`compute::cat`
+/// explains why), so the training forward must not use it.
+#[test]
+fn the_model_joins_tensors_without_hiding_a_failure() {
+    let src = std::fs::read_to_string("src/mmdit.rs").expect("the model source");
+    assert!(src.contains("cat("), "the pattern still matches something");
+    assert!(!src.contains("Tensor::cat("), "use crate::compute::cat");
+}

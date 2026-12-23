@@ -4424,6 +4424,7 @@ dependencies = [
  "figment",
  "image 0.25.10",
  "llvm-sys",
+ "log",
  "loractl-bench",
  "memmap2",
  "rayon",

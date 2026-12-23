@@ -121,3 +121,9 @@ What it does not settle, so it stays open rather than being asserted here:
 - Throughput levers that spend time to buy VRAM (#158 host offload, #174
   fusion, #176/#177 load path) are priced with this harness against the
   baseline above, on a matching configuration.
+
+## Addendum (2026-12-23)
+
+The baseline was measured on burn 0.21 and has not been re-measured since the
+move to 0.22. Where the text above names `Backend::sync`, burn 0.22 has
+`Device::sync`; the per-step loss readback is still the fence.

@@ -1380,8 +1380,8 @@ impl PreparedDataset {
             }
         }
         Ok(DatasetBatch {
-            latents: Tensor::cat(latents, 0),
-            conditioning: Tensor::cat(conditioning, 0),
+            latents: crate::compute::cat(latents, 0),
+            conditioning: crate::compute::cat(conditioning, 0),
             mask: Tensor::cat(masks, 0),
         })
     }

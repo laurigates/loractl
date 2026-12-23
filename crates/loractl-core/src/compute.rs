@@ -10,7 +10,8 @@
 //! one the config selected.
 
 use crate::config::{BackendKind, CANDLE_REMOVED, ComputeConfig, Precision};
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Result, bail};
+use burn::tensor::Tensor;
 use burn::tensor::{Device, FloatDType};
 
 /// The always-available CPU device: the dataset encode, `sample`, and tests.
@@ -117,22 +118,42 @@ fn gpu_kind(index: usize) -> burn::tensor::DeviceKind {
     }
 }
 
-/// Make `precision` the default float dtype of `device`.
+/// [`Tensor::cat`], except that a failed input fails the result.
+///
+/// burn writes the pieces into one new buffer, and cubecl clears a buffer's
+/// failure mark on every successful write. A healthy last piece would therefore
+/// hide that an earlier one was never computed, and training would go on over
+/// garbage. Adding zero times one element of each earlier piece to the last one
+/// carries the failure over without changing a value.
+pub fn cat<const D: usize>(mut parts: Vec<Tensor<D>>, dim: usize) -> Tensor<D> {
+    if let Some(mut last) = parts.pop() {
+        for part in parts.iter().filter(|p| !p.dims().contains(&0)) {
+            let element = part.clone().detach().slice([(); D].map(|()| 0..1));
+            last = last + element * 0.0;
+        }
+        parts.push(last);
+    }
+    Tensor::cat(parts, dim)
+}
+
+/// Make `precision` the default float dtype of `device`, and hold it: a device
+/// left at its default would still take another run's precision until its first
+/// tensor.
 fn with_precision(mut device: Device, precision: Precision) -> Result<Device> {
     let want = match precision {
         Precision::F32 => FloatDType::F32,
         Precision::F16 => FloatDType::F16,
         Precision::Bf16 => FloatDType::BF16,
     };
-    let current = device.settings().float_dtype;
-    if current != want {
-        device.configure(want).map_err(|err| {
-            anyhow!(
+    if let Err(err) = device.configure(want) {
+        let current = device.settings().float_dtype;
+        if current != want {
+            bail!(
                 "compute.precision {want:?} cannot be used on {device:?}, which is set to \
-                 {current:?}. A process fixes a device's precision at its first tensor, so \
-                 a run at another one needs a new process: {err}"
-            )
-        })?;
+                 {current:?}. A process fixes a device's precision at the first run that \
+                 uses it, so a run at another one needs a new process: {err}"
+            );
+        }
     }
     Ok(device)
 }
@@ -140,7 +161,28 @@ fn with_precision(mut device: Device, precision: Precision) -> Result<Device> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use burn::tensor::Tensor;
+
+    #[test]
+    fn cat_changes_neither_values_nor_gradients() {
+        let device = cpu_device().autodiff();
+        let run = |join: fn(Vec<Tensor<2>>, usize) -> Tensor<2>| {
+            let a = Tensor::<2>::from_floats([[1.5, -2.0]], &device).require_grad();
+            let b = Tensor::<2>::from_floats([[3.0, 0.25]], &device).require_grad();
+            let out = join(vec![a.clone(), b.clone()], 0);
+            let grads = out.clone().powi_scalar(2).sum().backward();
+            [
+                out.inner(),
+                a.grad(&grads).unwrap(),
+                b.grad(&grads).unwrap(),
+            ]
+            .map(|t| t.into_data())
+        };
+        assert_eq!(run(cat), run(Tensor::cat));
+
+        let empty = Tensor::<2>::zeros([0, 2], &device);
+        let one = Tensor::<2>::ones([1, 2], &device);
+        assert_eq!(cat(vec![empty, one], 0).dims(), [1, 2]);
+    }
 
     /// The device's dtype is process-wide, so this shares the CPU device with
     /// every other test in the binary and must leave it at f32.

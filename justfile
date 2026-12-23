@@ -41,7 +41,7 @@ install features="detect":
         echo "install: refreshed ~/.zfunc/_loractl (open shells need: exec zsh)"
     fi
 
-# Install the NVIDIA CUDA toolkit (nvcc — what the `cuda` build feature needs)
+# Install the NVIDIA CUDA toolkit (libraries the `cuda` backend loads at run time)
 # from NVIDIA's official apt repo, on the GPU host itself. The version is
 # detected from the installed driver's ceiling (`nvidia-smi`'s "CUDA Version"),
 # overridable: `just install-cuda 12.9`. Installs `cuda-toolkit-X-Y` ONLY —
@@ -165,7 +165,7 @@ lint-metal:
 
 # Lint the opt-in cuda GPU-backend path. Linux/Windows only. Neither nvcc nor a
 # GPU is needed to COMPILE (the CUDA libraries are loaded at run time; the first
-# build downloads a ~320 MB prebuilt LLVM to ~/.local/share/tracel) and nothing
+# build downloads a prebuilt LLVM, 320 MB in ~/.local/share/tracel) and nothing
 # runs; `just test-cuda` runs the smokes on a real GPU.
 lint-cuda:
     cargo clippy -p loractl-core --all-targets --features cuda -- -D warnings

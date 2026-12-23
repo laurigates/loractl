@@ -118,8 +118,11 @@ Consequences:
 2. `metal_bisect -- verify-load / stages / adapters / workaround <bundle>`
    (mode semantics + observed baselines: the example's doc header)
 3. `cargo run --release -p loractl-core --features wgpu --example grad_compare -- <bundle>`
-   (value-level comparison of every backend in the build; on a Mac use
-   `--features metal` to add the metal f32 and bf16 arms)
+   (value-level comparison of every backend in the build). On a Mac run it a
+   second time with `--features metal` for the metal f32 and bf16 arms. That does
+   not replace the first run: with `metal` compiled in, cubecl also gives the
+   `wgpu` arms the MSL compiler, so they say nothing about the WGSL build
+   burn#5162 was measured on (read from cubecl-wgpu 0.11.4, not run)
 4. `just test-wgpu`, then a 2-step real-model probe, then the #25 real run.
 
 ## Watch / status

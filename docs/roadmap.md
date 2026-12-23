@@ -72,7 +72,8 @@ VAE, and text encoder were all greenfield in burn.
   `metadata:` config block; everything a run knows is derived. `loractl
   inspect` prints any file's header.
 - **M7 — GPU compute backend** ([#18](https://github.com/laurigates/loractl/issues/18)).
-  The training loop is generic over `B: AutodiffBackend`; `BurnTrainer`
+  The training loop takes a burn device (generic over the backend until burn
+  0.22); `BurnTrainer`
   dispatches a config-selected backend (`compute.backend`) at run time —
   `ndarray` (CPU, always compiled, the offline/CI default), `wgpu` (GPU: Metal
   on Apple Silicon), and compile-gated `cuda`/`tch`. Selecting a backend the

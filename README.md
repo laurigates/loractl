@@ -115,7 +115,7 @@ hardware:
 with `just install <features>` or `just install cpu`. On a Linux/NVIDIA host
 that lacks the CUDA toolkit, `just install-cuda` installs it from NVIDIA's
 official apt repo (toolkit only, never the driver). The first `cuda` build also
-downloads a prebuilt LLVM (320 MB) to `~/.local/share/tracel`.
+downloads a prebuilt LLVM (45 MB, 320 MB unpacked in `~/.local/share/tracel`).
 
 When `~/.zfunc` exists, `just install` also rewrites `~/.zfunc/_loractl` from the
 new binary, so zsh completions match it. A plain `cargo install` does not.
@@ -612,7 +612,7 @@ Selecting a GPU backend in a binary built **without** its feature fails loudly
 loop runs, loss decreases), not a bit-exact numerics one — the numerics-golden
 tests stay on ndarray, since GPU float-reduction order differs.
 
-A device keeps the float precision of the first run in a process. `loractl-api`
+A device keeps the float precision of the first run that uses it. `loractl-api`
 therefore refuses a later run at another precision on the same device; restart it
 to change precision.
 
@@ -622,19 +622,20 @@ Fitting the ~12.8B Krea 2 base on a single GPU is a memory problem, addressed
 by three orthogonal knobs above: `precision: f16` (wgpu, ~24.6 GB on a 48 GiB
 host — **[burn#5162](https://github.com/tracel-ai/burn/issues/5162) blocked the
 wgpu f16 route under burn 0.21, and it has not been retried on a GPU since; cuda
-f32 + int4 is the working 24 GB route**), `grad_checkpointing`, and frozen-base `quant:
+f32 + int4 is the 24 GB route, measured on 0.21**), `grad_checkpointing`, and frozen-base `quant:
 int8`/`int4` (the QLoRA pattern — quantized frozen base, f32 adapters;
 `ndarray`/`cuda` + f32 only).
 The monolithic training step is **VRAM-bound** on a 24 GB card at *any* LoRA
 target set — a single trained site peaks like all 196, because retention is
 topology-driven; **int4 + block-level gradient checkpointing is the route that fixes
-it**, measured at 19.4 GB peak (512px, 196/196 sites). The full analysis is
+it**, measured at 19.4 GB peak (512px, 196/196 sites; burn 0.21, not
+re-measured on 0.22). The full analysis is
 [ADR-0005](docs/adrs/0005-int4-training-vram-bound.md); the precision-accuracy
 trade-off is [ADR-0006](docs/adrs/0006-reduced-precision-accuracy-gate.md).
 
 What that route costs in time: on an **RTX 4090**, Krea 2 at 512px with
 `quant: int4` and `grad_checkpointing: true` trains at **~4.5 s/step with a
-19.7 GB peak** (batch 1, cuda + f32). Measured, single run — see
+19.7 GB peak** (batch 1, cuda + f32). Measured on burn 0.21, single run — see
 [the roadmap](docs/roadmap.md#first-measured-throughput-on-the-4090-110-2026-08-05)
 for the configuration it holds for and what it does not license. It is **not**
 comparable to other trainers' published `s/it`: a step time belongs to the
@@ -703,7 +704,7 @@ Milestones are tracked as GitHub issues; the detailed history lives in
       conditions Krea-2-Turbo generation in ComfyUI
       (`config/examples/krea2-dog.yaml`). The 24 GB training route — cuda +
       int4 + block-level gradient checkpointing ([#134](https://github.com/laurigates/loractl/issues/134)) —
-      measures 19.4 GB peak; the VRAM investigation is
+      measured 19.4 GB peak on burn 0.21; the VRAM investigation is
       [ADR-0005](docs/adrs/0005-int4-training-vram-bound.md).
 - [x] **M15 — Train on Krea-2-Turbo** ([#82](https://github.com/laurigates/loractl/issues/82)). `variant: krea2-turbo` +
       scaled-fp8 checkpoint loading; resolution-based timestep shift

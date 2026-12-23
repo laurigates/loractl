@@ -63,8 +63,9 @@ GPU tests; the five cuda ones leave a 5.3 GB target directory. Do not run
 `cargo test --features cuda` without `--test` on this box.
 
 Since burn 0.22 the `cuda` build also downloads a prebuilt LLVM into
-`~/.local/share/tracel` (320 MB, once per LLVM version). It is outside the target
-directory, so clearing that does not free it, and it needs network access to
+`~/.local/share/tracel` (320 MB, once per LLVM version) and keeps the 45 MB
+archive in `~/.cache/tracel`. Both are outside the target directory, so clearing
+that does not free them, and it needs network access to
 tracel-ai's GitHub releases.
 
 ## 2. `non-finite loss (NaN) at step 1` usually means a CONTENDED GPU

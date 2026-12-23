@@ -486,8 +486,12 @@ are 0.21 results until a zero-panic `just step-probe` repeats them.
 
 **How a device failure reaches the run.** This replaces what Addendum 4 expected
 from reading the source. A buffer whose allocation or launch failed carries that
-error, and so does everything computed from it; `Device::sync` does not report
-it, only a read does. The loss, the gradient check and the adapter export read
+error, and so do results computed from it; `Device::sync` does not report it, only
+a read does. There is one gap: a later successful write into the same buffer
+clears the error, and burn's `cat` writes its pieces one by one, so a healthy last
+piece hides a failed earlier one. In a trial with a failed allocation in the image
+path, a run finished and exported an adapter. `compute::cat` carries the failure
+over, and the model uses it wherever it joins tensors. The loss, the gradient check and the adapter export read
 fallibly, so such a run ends with the device's reason and writes no adapter. The
 optimizer sidecar goes through burn's record, whose read panics on the same error.
 Tested by asking for a 64 TiB tensor
@@ -497,8 +501,9 @@ under Mesa's software Vulkan driver, and `just test-cuda` runs the same test.
 Still open: a real out-of-memory in the middle of a step on the RTX 4090. A panic
 on the device thread outside a launch is still caught and only logged
 (`cubecl-common-0.11.4/src/device/handle/channel.rs:188`), so the negative-loss
-check stays as a backstop and the fit gate stays a zero-panic run. The CLI-side
-panic counter that Addendum 4 kept in reserve is not needed.
+check stays as a backstop. A failed allocation is now logged instead of
+panicking, so the fit gate is a run with zero panics and zero device warnings;
+`step_probe` prints and counts those.
 
 [burn#5193]: https://github.com/tracel-ai/burn/issues/5193
 [burn#5194]: https://github.com/tracel-ai/burn/pull/5194

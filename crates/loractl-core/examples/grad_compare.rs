@@ -11,7 +11,8 @@
 //! Usage:
 //!   cargo run --release -p loractl-core --features wgpu \
 //!     --example grad_compare -- crates/loractl-core/tests/fixtures/tiny-krea2
-//!   # on macOS, with the bf16 arm: --features metal
+//!   # on macOS, a second run with the bf16 arm: --features metal
+//!   # (its wgpu arms use Metal shaders too, so keep the first run)
 //!   # on a Linux+NVIDIA host:      --features cuda,wgpu
 
 #[path = "support/mod.rs"]

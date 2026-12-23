@@ -66,6 +66,7 @@
 //! no CLI. Parity: `tests/mmdit_parity.rs` vs `reference/mmdit_reference.py`.
 
 use crate::adapters::{LoraAdapters, LoraSite};
+use crate::compute::cat;
 use crate::config::{DEFAULT_DEQUANT_CHUNK_MIB, ModelVariant};
 use crate::quant::{QUANT_BLOCK, quantize_linear_weight_chunked};
 use burn::module::{Module, Param};
@@ -393,7 +394,7 @@ fn apply_rope(x: Tensor<4>, tables: &RopeTables) -> Tensor<4> {
     let sin = tables.sin.clone().reshape([b, 1, l, half, 1]);
     let y0 = cos.clone() * x0.clone() - sin.clone() * x1.clone();
     let y1 = sin * x0 + cos * x1;
-    Tensor::cat(vec![y0, y1], 4).reshape([b, h, l, hd])
+    cat(vec![y0, y1], 4).reshape([b, h, l, hd])
 }
 
 /// A frozen quantized replacement for a base [`Linear`] at a trunk site (int8
@@ -435,7 +436,7 @@ impl QuantLinear {
         if chunks.len() == 1 {
             chunks.pop().expect("QuantLinear holds at least one chunk")
         } else {
-            Tensor::cat(chunks, 0)
+            cat(chunks, 0)
         }
     }
 }
@@ -503,7 +504,7 @@ impl BaseLinear {
                             crate::quant::quant_matmul_t(x2.clone(), &wq) // [n, rows_i]
                         })
                         .collect();
-                    Tensor::cat(ys, 1) // [n, d_out]
+                    cat(ys, 1) // [n, d_out]
                 };
                 let d_out = y.dims()[1];
                 if let Some(bias) = &q.bias {
@@ -1366,16 +1367,16 @@ impl Mmdit {
 
         // 4. Concatenate text + image and zero-pad to a multiple of 256
         // (mask false, positions zero), exactly like the reference.
-        let mut combined = Tensor::cat(vec![after_txtmlp.clone(), img], 1);
+        let mut combined = cat(vec![after_txtmlp.clone(), img], 1);
         let mut mask = mask;
         let mut pos = pos;
         let fulllen = combined.dims()[1];
         let padlen = fulllen.div_ceil(SEQUENCE_PAD) * SEQUENCE_PAD - fulllen;
         if padlen > 0 {
             let f = self.config.features;
-            combined = Tensor::cat(vec![combined, Tensor::zeros([b, padlen, f], &device)], 1);
-            mask = Tensor::cat(vec![mask, Tensor::zeros([b, padlen], &device)], 1);
-            pos = Tensor::cat(vec![pos, Tensor::zeros([b, padlen, 3], &device)], 1);
+            combined = cat(vec![combined, Tensor::zeros([b, padlen, f], &device)], 1);
+            mask = cat(vec![mask, Tensor::zeros([b, padlen], &device)], 1);
+            pos = cat(vec![pos, Tensor::zeros([b, padlen, 3], &device)], 1);
         }
 
         let mask4 = additive_mask(mask, &device);
@@ -1500,7 +1501,7 @@ fn temb(t: Tensor<1>, dim: usize, device: &Device) -> Tensor<3> {
     let freqs =
         Tensor::<1>::from_data(TensorData::new(freqs, [half]), device).reshape([1, 1, half]);
     let args = t.mul_scalar(1e3).reshape([b, 1, 1]) * freqs;
-    Tensor::cat(vec![args.clone().cos(), args.sin()], 2)
+    cat(vec![args.clone().cos(), args.sin()], 2)
 }
 
 /// The token geometry a square `resolution` implies, derived from the config
@@ -1589,5 +1590,5 @@ pub fn krea2_positions(
         }
     }
     let one = Tensor::<2>::from_data(TensorData::new(pos, [len, 3]), device);
-    Tensor::cat(vec![one.unsqueeze_dim::<3>(0); batch], 0)
+    cat(vec![one.unsqueeze_dim::<3>(0); batch], 0)
 }

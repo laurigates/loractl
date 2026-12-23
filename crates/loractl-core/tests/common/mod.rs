@@ -223,6 +223,14 @@ pub fn a_failed_allocation_fails_the_read(device: &Device) {
     let err = sum(dependent.clone()).expect_err("computed from a failed allocation");
     println!("the read reported: {err}");
 
+    // Joined before a healthy piece, as the text is before the image.
+    let joined = |cat: fn(Vec<Tensor<2>>, usize) -> Tensor<2>| {
+        sum(cat(vec![dependent.clone(), healthy()], 0))
+    };
+    joined(loractl_core::compute::cat).expect_err("one piece was never computed");
+    // When this fails, burn reports it by itself and `compute::cat` can go.
+    joined(Tensor::cat).expect("burn's own cat hides the failure");
+
     let mut set = LoraAdapters {
         deltas: vec![LoraDelta::new(4, 6, 2, 8.0, 0.0, device)],
         targets: vec!["transformer.h.0.attn.c_attn".into()],

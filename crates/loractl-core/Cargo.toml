@@ -113,11 +113,12 @@ llvm-sys = { version = "=231.0.5", default-features = false, optional = true }
 # - `wgpu`: WGSL shaders on Metal, Vulkan or DX12 (`just test-wgpu`).
 # - `metal`: runs on macOS only, compiles on Linux too. burn's native Metal
 #   shaders (MSL), the one backend with bf16, the Krea-2 checkpoint's own dtype.
-#   Turns `wgpu` on too. No training run has been made on it yet.
+#   Turns `wgpu` on too, and `compute.backend: wgpu` then also compiles to MSL
+#   on a Mac (cubecl picks it; read from its source). No training run has been made on it yet.
 # - `cuda`: NVIDIA only, not buildable on darwin. Compiles on Linux without
 #   nvcc or a GPU (`just lint-cuda`, and CI); running needs the NVIDIA driver
 #   and the CUDA toolkit's libraries. The build downloads a prebuilt LLVM 23
-#   (~320 MB, kept under `~/.local/share/tracel`).
+#   (320 MB unpacked, kept under `~/.local/share/tracel`).
 # - `tch`: libtorch; needs a linked libtorch binary — NOT exercised here.
 wgpu = ["burn/wgpu"]
 metal = ["wgpu", "burn/metal"]
@@ -154,10 +155,13 @@ flex = ["burn/flex"]
 flex-simd = ["flex", "burn/simd"]
 
 [dev-dependencies]
+# `examples/step_probe.rs` counts the warnings cubecl logs: since 0.11 a failed
+# allocation is only logged, so a probe without a logger would miss it.
+log = "=0.4.34"
 # `tests/adapter_metadata.rs` recomputes the exported LoRA's
 # `sshs_model_hash` from the finished file — an INDEPENDENT check of the
 # consumer's algorithm, so it must hash for itself rather than trust the
-# exporter. Same version the library already pins (held at 0.10.x, see above).
+# exporter. Same version the library pins.
 sha2 = "=0.10.9"
 # int4 (Q4S) frozen-base quantization goldens (#96). burn-ndarray gates its Q4
 # `quantize` behind the empty `export_tests` feature (Q8/int8 is always on; Q4 is
