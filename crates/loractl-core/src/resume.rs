@@ -207,8 +207,8 @@ impl ResumePlan {
 ///
 /// - **`from` set** — the file must exist (a typo must not silently retrain
 ///   from scratch), and its provenance is reported but never refused. Naming a
-///   `checkpoint-N.safetensors` *is* the statement of intent, and every one of
-///   those is unfinished by construction.
+///   `checkpoint-N.safetensors` *is* the statement of intent, and every mid-run
+///   one is unfinished by construction.
 /// - **`auto`** — an unfinished artifact at the final-export path is anomalous
 ///   (that path is only ever written with a finish timestamp), so it is a hard
 ///   error naming `allow_unfinished`. See the field docs for why an error and
