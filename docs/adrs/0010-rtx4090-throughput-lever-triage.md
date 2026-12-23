@@ -297,10 +297,10 @@ order stand. Three statements above no longer hold:
 
 - **Decision 3 and "Alternatives considered": the `cuda` feature compiles without
   nvcc.** `just lint-cuda` passes on a Linux machine without it, and CI has the
-  lane. The same
-  build with fusion added also type-checks (tried once with a scratch feature). The
-  panic surface is still there: `burn-fusion-0.22.1/src/ops/transaction.rs:21`
-  has the same `todo!` for quantized transaction reads.
+  lane. The same build with fusion added also type-checks (tried once with a scratch
+  feature). The panic surface is still there:
+  `burn-fusion-0.22.1/src/ops/transaction.rs:21` has the same `todo!` for quantized
+  transaction reads.
 - **Decision 3: the wrapper is not a separate impl any more.** `quant.rs`
   implements its backend trait for `burn::backend::Cube`, an alias that becomes the
   fused backend when burn's `fusion` feature is on. The A/B is a build flag.

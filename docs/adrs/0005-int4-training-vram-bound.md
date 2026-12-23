@@ -487,9 +487,10 @@ are 0.21 results until a zero-panic `just step-probe` repeats them.
 **How a device failure reaches the run.** This replaces what Addendum 4 expected
 from reading the source. A buffer whose allocation or launch failed carries that
 error, and so does everything computed from it; `Device::sync` does not report
-it, only a read does. The loss, the gradient check, the adapter export and the
-optimizer sidecar all read fallibly, so such a run ends with the device's reason
-and the step, and writes no adapter. Tested by asking for a 64 TiB tensor
+it, only a read does. The loss, the gradient check and the adapter export read
+fallibly, so such a run ends with the device's reason and writes no adapter. The
+optimizer sidecar goes through burn's record, whose read panics on the same error.
+Tested by asking for a 64 TiB tensor
 (`a_failed_allocation_fails_the_read` in `tests/common/mod.rs`): it holds on wgpu
 under Mesa's software Vulkan driver, and `just test-cuda` runs the same test.
 
