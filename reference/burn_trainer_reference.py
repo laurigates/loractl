@@ -32,7 +32,7 @@ What that does and does not prove:
 
 ## AdamW: burn == torch, on purpose
 
-burn's `AdamW` (burn-optim 0.21 `adamw.rs`) computes
+burn's `AdamW` (burn-optim 0.22 `adamw.rs`) computes
 `p := p*(1 - lr*wd) - lr * m̂/(sqrt(v̂) + eps)` with defaults
 `beta_1=0.9, beta_2=0.999, epsilon=1e-5` — i.e. decoupled decay, identical in
 form to `torch.optim.AdamW`. torch's eps default is 1e-8, so it is set to 1e-5
@@ -60,7 +60,7 @@ import torch.nn.functional as F
 
 torch.set_default_dtype(torch.float32)
 
-# burn-optim 0.21 AdamWConfig defaults (adamw.rs) — NOT torch's defaults.
+# burn-optim 0.22 AdamWConfig defaults (adamw.rs) — NOT torch's defaults.
 BETAS = (0.9, 0.999)
 EPS = 1e-5
 

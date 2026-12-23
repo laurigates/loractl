@@ -8,11 +8,10 @@
 # ]
 # ///
 """Reference LoRA trainer for Krea-2-Raw on torch/MPS — the known-good
-substrate for the M14 real-run proof while burn's Metal backends are blocked
-(wgpu autodiff produces corrupt gradients; the candle Metal backend needs
-two unreleased candle fixes to fit the ~25 GB model's training step — see
-crates/loractl-core/examples/grad_compare.rs, huggingface/candle#3464 and
-loractl#266).
+substrate for the M14 real-run proof while no burn Metal backend is known to
+train correctly (under burn 0.21 wgpu autodiff produced corrupt gradients; the
+native metal backend of 0.22 has not been tried — see
+crates/loractl-core/examples/grad_compare.rs).
 
 Everything except the backward pass is loractl's own work product:
 

@@ -13,6 +13,13 @@ record. Sibling to [`burn-wgpu-metal-numerics.md`](burn-wgpu-metal-numerics.md)
 (the wgpu/Metal autodiff bug, which is unchanged and still blocks the f16
 route).
 
+**Every measurement below is from burn 0.21 (cubecl 0.10).** burn 0.22 brings
+cubecl 0.11.4, whose allocator is new, and no figure has been re-measured on it.
+Two things known to change (ADR-0005, Addendum 5): a failed allocation now marks
+its buffer, so the run ends at the next loss or gradient read with the device's
+reason instead of printing `Memory page 0 doesn't exist` and going on; and the
+fork PRs named under "What survives" are superseded by that.
+
 ## The reclassification (measured, not argued)
 
 - **Genuine OOM.** At the first failed `malloc` the driver reports **~0.58 GB
@@ -76,7 +83,7 @@ are the canonical record — read them before touching this problem:
    (10.5 GiB), and quant-site outputs (~9.6 GiB), all eagerly pinned by
    burn-autodiff's compute-bound checkpoint cloning + the untracked-parent
    fallback. `src/block_ckpt.rs::checkpointed_step` removes every dominant
-   class — **not** as a custom op (a nested `backward()` deadlocks on burn
+   class — **not** as a custom op (a nested `backward()` deadlocked on burn
    0.21) but as a two-phase step: graph-free capture forward storing only
    block inputs, then a reverse per-block sweep of standalone graphs.
    Measured result: **19.4 GB** peak, zero panics, 3/3 steps, 196/196 sites

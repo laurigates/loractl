@@ -2,9 +2,23 @@
 paths:
   - "crates/**/*.rs"
 ---
-# burn 0.21 wgpu/Metal Numerics Are Broken — Suspect the Backend Before Your Math
+# wgpu/Metal Numerics Were Broken on burn 0.21 — Suspect the Backend Before Your Math
 
-On this Apple-Silicon host, burn 0.21's wgpu (Metal) backend produces **silent
+**The workspace is on burn 0.22.1 and the tables below are from 0.21.** They have not
+been repeated on a real GPU or a Mac, so treat #5162 as open until the ladder at the
+end says otherwise. The one 0.22 data point is `grad_compare` on Mesa's software
+Vulkan driver (lavapipe, 2026-12-23), loaded weights, params-only:
+
+| arm | loss | LoRA B-grads |
+|---|---|---|
+| ndarray f32 | 0.802559 | ground truth |
+| wgpu f32 | 0.802559 | ratio 1.000, all 14 sites |
+| wgpu f16 | 0.801758 | **all NaN** |
+
+There is no 0.21 run on lavapipe to compare with, so it does not show that f32 is
+fixed.
+
+On this Apple-Silicon host, burn 0.21's wgpu (Metal) backend produced **silent
 numeric corruption** in exactly the configuration LoRA training uses: a
 `.no_grad()` model with a few tracked adapter params. Filed upstream with a
 deterministic repro as [tracel-ai/burn#5162]; the third burn rule in this
@@ -85,32 +99,15 @@ Consequences:
 - **Not distillable to plain burn**: six standalone attempts (generic
   transformer block, expand-GQA, pad-row masks, broadcast-matmul micro)
   all pass — the trigger needs the MMDiT graph.
-- candle-metal bf16 is numerically sound, and the 12B step fits this host
-  once two candle bugs are fixed; neither fix is in a release yet
-  (measured 2026-11-18, [huggingface/candle#3464], #266):
-  1. `broadcast_matmul` copied burn's `[1, k, n]` linear weight across the
-     512-row text-fusion layerwise batch: one 16.875 GiB buffer, rounded to
-     32 GiB, past `maxBufferLength`. Fix: huggingface/candle#4134.
-  2. The Metal pool reuses the smallest free buffer of any larger size, so
-     the reverse sweep's small, long-lived adapter grads each pinned a
-     64–256 MiB buffer freed by the previous block (OOM at 41.3 GB). Fix:
-     huggingface/candle#3851 (reuse cap).
-
-     The trap in diagnosing it: a pooled buffer counted as in-use can be a
-     small tensor sitting in a far larger buffer. Before blaming retention on
-     the caller, count reuses where the served buffer is many times the
-     request; this one was first misread as our own live set.
-
-  With both applied (burn-candle 0.21 patched to candle 0.11.1), one bf16
-  512px step completes at a 35.6 GB peak with all 196 adapters updated.
-  Until they ship and burn-candle moves to that candle, **there is no
-  practical workaround on this Metal host**: wgpu f32 is correct with input
-  tracking but f32 weights (~49 GB) don't fit 48 GB. The pure-Rust real run is no
-  longer blocked, though: #25 closed 2026-07-23 on the Linux RTX 4090 via
-  cuda f32 + `quant: int4` + `grad_checkpointing: true` (ADR-0005
-  Addendum 3, #134/PR #135). The wgpu and f16 routes remain unvalidated
-  here — re-run the ladder below after any burn/cubecl bump rather than
-  assuming #5162's state.
+- **bf16 on Metal has no tested route.** burn 0.21's candle backend trained
+  correctly in bf16 (one 12B 512px step, 35.6 GB peak, with two candle patches:
+  huggingface/candle#4134 and #3851). burn 0.22 has no candle backend. Its
+  replacement here is `compute.backend: metal`, burn's native Metal shaders, which
+  has bf16 and has not been run.
+- f32 weights (~49 GB) do not fit the 48 GB Mac, so wgpu f32 is no real-model route
+  there. The pure-Rust real run closed on the Linux RTX 4090 instead (#25,
+  2026-07-23): cuda f32 + `quant: int4` + `grad_checkpointing: true` (ADR-0005
+  Addendum 3).
 
 ## The validation ladder (in order, after any burn/cubecl version bump)
 
@@ -119,7 +116,8 @@ Consequences:
 2. `metal_bisect -- verify-load / stages / adapters / workaround <bundle>`
    (mode semantics + observed baselines: the example's doc header)
 3. `cargo run --release -p loractl-core --features wgpu --example grad_compare -- <bundle>`
-   (deterministic value-level 4-backend comparison)
+   (value-level comparison of every backend in the build; on a Mac use
+   `--features metal` to add the metal f32 and bf16 arms)
 4. `just test-wgpu`, then a 2-step real-model probe, then the #25 real run.
 
 ## Watch / status
@@ -129,10 +127,8 @@ Consequences:
   The 2026-07-16 cross-platform table above (Vulkan repro + cuda-f16 repro +
   cuda-f32 clean) belongs on #5162 — it moves the bug from "Metal compiler"
   to "cubecl/burn autodiff path".
-- burn 0.22 (`main`) has graph-capture/fusion/memory rework in exactly this
-  neighborhood — re-run the ladder there. The migration itself is
-  milestone-scale (backend-erased `Tensor`); map and plan live in issue #79.
+- burn 0.22 reworked graph capture, fusion and memory in exactly this
+  neighborhood. Running the ladder on it is the open item from #79.
 
 [tracel-ai/burn#5162]: https://github.com/tracel-ai/burn/issues/5162
 [tracel-ai/cubecl#1375]: https://github.com/tracel-ai/cubecl/issues/1375
-[huggingface/candle#3464]: https://github.com/huggingface/candle/issues/3464

@@ -6,7 +6,7 @@ carry it, so it can't drift.
 
 ## Prerequisites
 
-- **Rust** — edition 2024, MSRV `1.92` (pinned in the workspace `Cargo.toml`).
+- **Rust** — edition 2024, MSRV `1.95` (pinned in the workspace `Cargo.toml`).
 - **[`just`](https://github.com/casey/just)** — the task runner; `just` lists
   every recipe. `Cargo.lock` is committed, so a plain `cargo build` also works.
 - **A C toolchain and `cmake`** — `aws-lc-sys` (the rustls crypto backend
@@ -32,14 +32,14 @@ just fmt-check && just lint && just test
   synthetic convergence; no network, no GPU.
 - Supply-chain gates: `just audit` (RustSec advisories) and `just deny`
   (licenses/bans/sources). CI additionally runs `feature-lints` over the
-  opt-in `mnist` / `gpt2-real` / `wgpu` / `cuda` paths — mirror those locally
-  with `just lint-mnist` / `lint-gpt2-real` / `lint-wgpu` / `lint-cuda` (no
-  nvcc or GPU needed) / `lint-plot` when you
+  opt-in `mnist` / `gpt2-real` / `wgpu` / `metal` / `cuda` paths — mirror those
+  locally with `just lint-mnist` / `lint-gpt2-real` / `lint-wgpu` / `lint-metal`
+  / `lint-cuda` (no nvcc or GPU needed) / `lint-plot` when you
   touch a feature-gated path. The CLI's opt-in `plot` feature (#215) also has
   offline tests: `just test-plot`.
 
-Features are **offline by default**: `mnist`, `gpt2-real`, and `wgpu` are
-opt-in and never part of the default build or `just test`.
+Features are **offline by default**: `mnist`, `gpt2-real` and the GPU backends
+(`wgpu`, `metal`, `cuda`, `tch`) are opt-in and never part of the default build or `just test`.
 
 ## The docs drift gate (`just surf`)
 

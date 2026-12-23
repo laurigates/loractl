@@ -50,7 +50,8 @@ trainer first and answers `400` with its message, which names the config key.
 
 Only the config is read at this point. A problem that needs a file (a missing
 checkpoint, an empty dataset folder) still surfaces as a `failed` event on the
-run's stream.
+run's stream. So does a run whose `compute.precision` differs from that of an
+earlier run on the same device: the server process keeps the first one.
 
 ## Authentication
 

@@ -457,7 +457,7 @@ DS_ROOT="$REPO_ROOT/tmp/datasets/${DATASET_KEY}-${N_MAX}"
 # Re-enable burn-ndarray's DEFAULT `multi-threads` (rayon +
 # `matrixmultiply/threading`) in the worktree being built.
 #
-# loractl-core declares the burn umbrella with `default-features = false`, which
+# On burn 0.21 loractl-core declares the burn umbrella with `default-features = false`, which
 # silently drops it, so the encode phase -- which `diffusion_trainer.rs` forces
 # onto the ndarray CPU backend on purpose (f16 overflows the Qwen encoders and
 # burn 0.21's wgpu f32 corrupted sequential encoder outputs) -- runs the 4B text
@@ -495,12 +495,16 @@ DS_ROOT="$REPO_ROOT/tmp/datasets/${DATASET_KEY}-${N_MAX}"
 # 32.0 for multi-threads. Isolated by feature: multi-threads alone passes that
 # test, simd alone fails it, at any thread count.
 #
+# Revisions on burn 0.22 or later enable the threads through burn's own `rayon`
+# feature and are left alone.
+#
 # `--no-encode-threads` opts out. The knob exists because the threaded GEMM
 # reassociates float sums, so latent bytes are not identical to a serial encode
 # -- irrelevant to a VRAM measurement, but if a future arm ever compares latent
 # VALUES it must be turned off.
 enable_ndarray_threads() {
     local wt="$1"
+    grep -q '^burn = { version = "=0\.21\.' "$wt/crates/loractl-core/Cargo.toml" || return 0
     ( cd "$wt" && cargo add burn-ndarray@0.21 --no-default-features \
         --features std,multi-threads \
         --manifest-path crates/loractl-core/Cargo.toml ) >/dev/null

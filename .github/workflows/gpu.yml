@@ -142,10 +142,10 @@ jobs:
         run: just test-cuda
 
   # wgpu on this Linux box resolves to the Vulkan path, which burn#5162
-  # corrupts (params-only pruned backward — see the cross-platform truth table
-  # in .claude/rules/burn-wgpu-metal-numerics.md). This job may come back RED
-  # until the upstream fix lands; it is kept as the CAEF-mirror portability
-  # proof and the canary that flips green when burn#5162 is fixed.
+  # corrupted under burn 0.21 (params-only pruned backward — see the
+  # cross-platform truth table in .claude/rules/burn-wgpu-metal-numerics.md).
+  # Not re-measured on a GPU under 0.22, so this job may still come back RED; it
+  # is kept as the CAEF-mirror portability proof.
   wgpu-smokes:
     name: wgpu smokes (self-hosted GPU)
     if: inputs.suite == 'wgpu' || inputs.suite == 'all'

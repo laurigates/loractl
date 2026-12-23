@@ -304,7 +304,7 @@ outer backward holds its graph's `state` mutex across the entire step execution
 `cleanup_orphaned_entries()`, which blocking-locks **every** registered graph's
 mutex — including the outer one the same thread already holds; `parking_lot`
 mutexes are non-reentrant. Established by source read **and an executed
-watchdog probe** (kept as `crates/loractl-core/examples/nested_backward_probe.rs`),
+watchdog probe** (now `crates/loractl-core/tests/nested_backward.rs`),
 then filed upstream as [burn#5193]; the two-line `try_lock` fix
 [burn#5194] was merged upstream **2026-07-24**, so the op-shaped design
 becomes available at burn 0.22 ([#79](https://github.com/laurigates/loractl/issues/79)) —
@@ -453,6 +453,51 @@ checks remain the only in-run signal, and the gate stays a zero-panic
 
 If #79 slips for long, the version to build is a CLI-only counter of panics on
 `DS*` threads that turns a finished run into a non-zero exit.
+
+## Addendum 5 (2026-12-23 — burn 0.22; #79, #181)
+
+The workspace moved from burn 0.21.0 (cubecl 0.10) to burn 0.22.1 (cubecl
+0.11.4). **No VRAM or throughput figure in this ADR has been re-measured since.**
+cubecl 0.11 has a new allocator, so the 19.4 GB peak and the ~4 GB of headroom
+are 0.21 results until a zero-panic `just step-probe` repeats them.
+
+**Both memory mechanisms stay.** Addendum 3 lists two workarounds as deletable at
+0.22, and `quant.rs` expected burn's native QLoRA to replace it.
+
+- `quant_matmul_t` stays. burn-autodiff still checkpoints the right-hand side of a
+  tracked matmul (`burn-autodiff-0.22.1/src/ops/tensor.rs:667`), and the docs of
+  burn's `QLora` say that autodiff keeps the dense weight for the backward
+  (`burn-core-0.22.1/src/module/lora.rs`, "Memory limitations"). For a 1024×1024
+  int8 weight on ndarray, the bytes still held after the forward were:
+
+  | Forward | Held |
+  |---|---|
+  | `quant_matmul_t` | 148,128 B |
+  | stock matmul over the dequantized weight | 4,211,536 B |
+  | stock matmul with the quantized weight as right-hand side | 4,211,536 B |
+
+  The f32 weight is 4,194,304 B. `tests/quant_retention.rs` pins the first two.
+- The two-phase `checkpointed_step` stays. A backward inside a custom op's
+  backward returns on 0.22 (`tests/nested_backward.rs`), so the op-shaped design
+  is possible now, but the current one is measured and bit-identical to the
+  monolithic step.
+- `track_adapters` is deleted. `Param::clone` keeps its training flag, and
+  `Module::train()` marks the replayed adapters.
+
+**How a device failure reaches the run.** This replaces what Addendum 4 expected
+from reading the source. A buffer whose allocation or launch failed carries that
+error, and so does everything computed from it; `Device::sync` does not report
+it, only a read does. The loss, the gradient check, the adapter export and the
+optimizer sidecar all read fallibly, so such a run ends with the device's reason
+and the step, and writes no adapter. Tested by asking for a 64 TiB tensor
+(`a_failed_allocation_fails_the_read` in `tests/common/mod.rs`): it holds on wgpu
+under Mesa's software Vulkan driver, and `just test-cuda` runs the same test.
+
+Still open: a real out-of-memory in the middle of a step on the RTX 4090. A panic
+on the device thread outside a launch is still caught and only logged
+(`cubecl-common-0.11.4/src/device/handle/channel.rs:188`), so the negative-loss
+check stays as a backstop and the fit gate stays a zero-panic run. The CLI-side
+panic counter that Addendum 4 kept in reserve is not needed.
 
 [burn#5193]: https://github.com/tracel-ai/burn/issues/5193
 [burn#5194]: https://github.com/tracel-ai/burn/pull/5194

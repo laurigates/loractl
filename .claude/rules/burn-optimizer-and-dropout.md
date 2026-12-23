@@ -28,7 +28,7 @@ numerics goldens (they all pin `weight_decay = 0.0`).
 // Decoupled (matches a config documented as "AdamW-style"):
 let mut adam = AdamWConfig::new()
     .with_weight_decay(config.optim.weight_decay as f32) // AdamWConfig default is 1e-4 — set explicitly
-    .init::<B, Model<B>>();
+    .init();
 ```
 
 - **Verify the field's *intended* semantics before wiring.** `loractl`'s
@@ -41,62 +41,57 @@ let mut adam = AdamWConfig::new()
   streams mean the value is being dropped (the original bug). Don't assert the
   field exists — assert it *changes training*.
 
-## 2. burn `Dropout` is identity at `prob == 0.0` **and** on a non-autodiff backend
+## 2. burn `Dropout` is identity at `prob == 0.0`, without autodiff, **and** once frozen
 
-`burn::nn::Dropout::forward` early-returns the input unchanged when
-`!B::ad_enabled(&input.device()) || self.prob == 0.0`. Two consequences worth
-banking:
+`burn::nn::Dropout::forward` masks only when three things hold: the probability is
+above zero, the input is on an autodiff device, and the module's own training flag
+is set (burn 0.22 added the last one). Consequences:
 
-- **Train/eval separation is free — no manual flag.** Training runs on
-  `Autodiff<B>` (`ad_enabled` true → dropout active); inference/sampling runs on
-  a plain backend or via `.valid()` (`ad_enabled` false → dropout is identity).
-  You do **not** thread a `training: bool` through the model; the backend type
-  already encodes it. Put the `Dropout` on the LoRA path (`B(A(dropout(x)))`),
-  never on the base, and it just works in both modes.
-- **At `prob == 0.0` it draws NO RNG** (the early return skips the Bernoulli
-  mask). So adding a `Dropout` field is a *true* no-op at the default — it does
-  not perturb the frozen-base seed stream (see `burn-lazy-param-init.md`) and the
-  numerics goldens stay bit-identical. `Dropout` also carries **no `Param`**, so
-  it doesn't affect module snapshots / adapter save-load filters.
-- **Kill-test both directions.** On `Autodiff<B>`, two applications of a
+- **Train/eval separation is free.** Training runs on `device.autodiff()`;
+  inference and sampling run on a plain device or via `.valid()`. You do **not**
+  thread a `training: bool` through the model. Put the `Dropout` on the LoRA path
+  (`B(A(dropout(x)))`), never on the base.
+- **`Module::freeze()` switches it off; `no_grad()` does not.** Use `no_grad()` for
+  the base and never `freeze()` a module that holds the adapters. The input decides
+  the rest: a batch created on a plain device trains without dropout, silently.
+- **At `prob == 0.0` it draws NO RNG.** So adding a `Dropout` field is a *true*
+  no-op at the default — it does not perturb the frozen-base seed stream (see
+  `burn-lazy-param-init.md`) and the numerics goldens stay bit-identical. `Dropout`
+  also carries **no tensor parameter**, so it doesn't affect module snapshots /
+  adapter save-load filters.
+- **Kill-test both directions.** On an autodiff device, two applications of a
   `prob > 0` dropout to the same tensor must **differ** (masks are random →
-  dropout is live). On a plain backend it must be **identity** (eval safety). A
+  dropout is live). On a plain device it must be **identity** (eval safety). A
   test that only runs at `prob = 0` proves nothing.
 
-## 3. Persisting optimizer state: the record is `ParamId`-keyed and `hashbrown`-typed
+## 3. Persisting optimizer state: the record is keyed by random parameter ids
 
 Found while making resume lossless (#180, `crates/loractl-core/src/resume.rs`).
-`Optimizer::to_record`/`load_record` are the only way in or out of an
-`OptimizerAdaptor`'s state, and two properties of that record decide whether a
-persisted copy actually restores anything:
 
 - **`ParamId` is random per construction, not a stable counter.**
   `ParamId::new()` → `IdGenerator::generate()` → `gen_random::<[u8; 8]>()`
   (`burn-std`'s `id.rs`), so the ids a fresh module build mints in the next
-  process share nothing with this one's. `Optimizer::Record` is
-  `HashMap<ParamId, AdaptorRecord<O, B>>`, so **a record serialized as-is
-  restores nothing on the next run** — every lookup misses, and it misses
-  *silently*: training proceeds with re-warmed moments and looks fine. Key any
-  on-disk copy by something stable (a module/site path) and rebuild the
-  `ParamId` map against the freshly-built module at load. Also note
-  `Param::from_tensor` mints a **new** id, so anything that replaces a param
-  (an import, a merge) must have its optimizer state read *after* that
-  replacement, not before.
-- **The record's map is `hashbrown::HashMap`, not `std`'s.** Naming
-  `std::collections::HashMap` in your signature is an E0308 whose message reads
-  as if the two were the same type ("similar names, actually distinct types").
-  The fix that needs no new dependency: seed the map from a fresh optimizer's
-  `to_record()` (empty, correctly typed) and `insert` into that. Do **not** add
-  `hashbrown` directly — a version skew from burn's own pin reintroduces the
-  same error.
-- **`AdamWState` is `{ momentum: AdaptiveMomentumState { time, moment_1,
-  moment_2, max_moment_2 } }`**, converted via `AdaptorRecord::into_state::<D>` /
-  `from_state::<D>`. `time` is a scalar step count, and it is **not** implied by
-  the moments: persisting only `moment_1`/`moment_2` silently loses AdamW's bias
-  correction, so the first step after a "lossless" resume is wrong by a factor
-  nobody can see. `max_moment_2` is `None` while `amsgrad` is off
-  (`AdamWConfig::new()`'s default) — assert that rather than assume it, so
-  turning amsgrad on later fails loudly instead of dropping half the state.
+  process share nothing with this one's. burn's `OptimizerRecord` is keyed by them,
+  so **a record saved as-is restores nothing on the next run** — every lookup
+  misses, and it misses *silently*: training proceeds with re-warmed moments and
+  looks fine. Key any on-disk copy by something stable (a module/site path) and
+  rebuild the ids against the freshly-built module at load. Also note
+  `Param::from_tensor` mints a **new** id, so anything that replaces a param (an
+  import, a merge) must have its optimizer state read *after* that replacement.
+- **The record's fields are private (burn 0.22).** The public way in and out is its
+  burnpack bytes: `ModuleOptimizer::into_bytes` with `burn_pack::Reader`, and
+  `burn_pack::Writer` with `OptimizerRecord::from_bytes`. Entries are named
+  `{param_id}.momentum.moment_1`, `.moment_2` and `.time`, plus one
+  `{param_id}.__rank` scalar.
+- **A record that burn cannot match is skipped, not refused.** `load_record`
+  leaves out a parameter whose entries are incomplete and re-initializes it at the
+  next step. Check completeness before handing the record over.
+- **`time` is not implied by the moments.** Persisting only `moment_1` and
+  `moment_2` silently loses AdamW's bias correction, so the first step after a
+  "lossless" resume is wrong by a factor nobody can see. `max_moment_2` is absent
+  while `amsgrad` is off (`AdamWConfig::new()`'s default) — assert that rather than
+  assume it, so turning amsgrad on later fails loudly instead of dropping half the
+  state.
 - **Kill-test the round-trip, not the file.** §1's doctrine applies verbatim: a
   continuation with restored moments must produce **different** weights from one
   with the sidecar deleted. Asserting the file exists cannot distinguish a

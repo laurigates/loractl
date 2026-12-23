@@ -295,7 +295,7 @@ test-cuda:
     cargo test -p loractl-core --features cuda -- --ignored cuda
 
 # Train on an NVIDIA GPU through the real CLI, backend selected purely from
-# config/flags. f32-only (burn#5162 breaks non-f32 autodiff on cuda).
+# config/flags. f32-only (burn#5162 broke non-f32 autodiff on cuda under 0.21).
 run-cuda config="config/examples/lora.yaml":
     cargo run --release -p loractl-cli --features cuda -- train {{config}} --backend cuda
 
@@ -461,12 +461,12 @@ lint-flex:
 # from a burn-autodiff fork pinned via the workspace [patch.crates-io] block,
 # removed once #132 closed. As it stands this recipe writes only loractl's own
 # PHASE markers, and scripts/ledger-report.py aggregates whatever is present.
-# TO RE-PIN: restore PR #133's [patch.crates-io] block (all 26 burn crates ->
-# laurigates/burn @ feat/retention-ledger-v0.21 = v0.21.0 + 12b0ba1e/07c099e8)
-# plus deny.toml's matching allow-git entry. Patch the WHOLE burn workspace,
-# not just burn-autodiff, or the Backend traits stop unifying. NOTE: that
-# branch is v0.21-based — after the burn 0.22 migration (#79) the two ledger
-# commits must be PORTED forward, not merely re-pinned.
+# TO BRING IT BACK: the fork branch (laurigates/burn @
+# feat/retention-ledger-v0.21) is v0.21-based and this workspace is on 0.22, so
+# its two ledger commits (12b0ba1e, 07c099e8) have to be ported first. Then
+# restore PR #133's [patch.crates-io] block for the WHOLE burn workspace, not
+# just burn-autodiff, or the Backend traits stop unifying, plus deny.toml's
+# matching allow-git entry.
 ledger-probe:
     rm -rf tmp/ledger-probe
     mkdir -p tmp/ledger-probe/dataset

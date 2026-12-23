@@ -56,6 +56,11 @@ survives, which is what a failing smoke is read for, and codegen is untouched.
 consecutive failures. `--release` builds were never affected, which is why the
 bench compiled cleanly throughout.
 
+Since burn 0.22 the `cuda` build also downloads a prebuilt LLVM into
+`~/.local/share/tracel` (320 MB, once per LLVM version). It is outside the target
+directory, so clearing that does not free it, and it needs network access to
+tracel-ai's GitHub releases.
+
 ## 2. `non-finite loss (NaN) at step 1` usually means a CONTENDED GPU
 
 On an f32 GPU config the message says to check contention first, then the

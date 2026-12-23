@@ -326,3 +326,19 @@ checkpointer, so `crates/loractl-core/src/resume.rs` was compared with it at
 
 Revisit if burn keys optimizer records by module path on load, or if the kohya
 file stops being the resume source.
+
+## Addendum (2026-12-23): burn 0.22
+
+The sidecar format did not change, and a 0.21 run's artifacts resume (#79).
+
+- The moments no longer come from `Optimizer::Record`, whose replacement has
+  private fields. `resume.rs` reads and writes them through the record's burnpack
+  bytes, which name each entry `{param_id}.momentum.{field}`. Parameter ids are
+  still random per construction, so Decision 5's rejection of burn's own format
+  stands.
+- burn builds a loaded optimizer state on its default device and moves it to each
+  parameter's device at the next step. In a binary with several GPU backends a
+  resume therefore also touches the default one (CUDA first).
+- burn still cannot save or restore its RNG state.
+- safetensors 0.8 writes through a temporary file with mode 0600. The atomic
+  writer restores the ordinary mode.
