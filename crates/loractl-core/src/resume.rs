@@ -403,7 +403,7 @@ pub(crate) fn refuse_newer_checkpoint(
 }
 
 /// `path` as one shell word, for the commands the errors print.
-fn shell_path(path: &Path) -> String {
+pub(crate) fn shell_path(path: &Path) -> String {
     let path = path.display().to_string();
     if path.contains(|c: char| c.is_whitespace() || "'\"$&;()`\\*?".contains(c)) {
         format!("'{}'", path.replace('\'', r"'\''"))

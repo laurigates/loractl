@@ -75,6 +75,7 @@ use crate::config::{
     BackendKind, ComputeConfig, ModelConfig, ModelVariant, Precision, Quant, TaskKind, TrainConfig,
 };
 use crate::dataset::{CaptionDropout, plan_dataset, plan_for_step, prepare_dataset};
+use crate::device_watch::{DeviceWatch, explain};
 use crate::event::{PhaseCounters, PhaseName, TrainEvent};
 use crate::export::{ExportFormat, export_adapters, import_adapters};
 use crate::flow::{interpolate, resolve_shift, velocity_target};
@@ -97,6 +98,7 @@ use burn_store::{
 use regex::Regex;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -322,6 +324,42 @@ pub struct DiffusionTrainer;
 
 impl Trainer for DiffusionTrainer {
     fn train(&mut self, config: &TrainConfig, sink: &mut dyn FnMut(TrainEvent)) -> Result<PathBuf> {
+        let watch = DeviceWatch::start();
+        let mut last_checkpoint = None;
+        // A device panic inside a blocking read also panics this thread, so the
+        // unwind is caught here to report it like any other device failure.
+        let outcome = catch_unwind(AssertUnwindSafe(|| {
+            self.run(config, &watch, &mut |event| {
+                if let TrainEvent::Checkpoint { path, .. } = &event {
+                    last_checkpoint = Some(path.clone());
+                }
+                sink(event);
+            })
+        }));
+        let failure = watch.failure();
+        match (outcome, failure) {
+            (Ok(Ok(adapter)), _) => Ok(adapter),
+            (Ok(Err(err)), Some(failure)) => {
+                Err(err.context(explain(&failure, config, last_checkpoint.as_deref())))
+            }
+            (Err(_), Some(failure)) => Err(anyhow!("{failure}").context(explain(
+                &failure,
+                config,
+                last_checkpoint.as_deref(),
+            ))),
+            (Ok(Err(err)), None) => Err(err),
+            (Err(panic), None) => resume_unwind(panic),
+        }
+    }
+}
+
+impl DiffusionTrainer {
+    fn run(
+        &mut self,
+        config: &TrainConfig,
+        watch: &DeviceWatch,
+        sink: &mut dyn FnMut(TrainEvent),
+    ) -> Result<PathBuf> {
         // Validate before any backend work, identically on every backend.
         config.optim.validate(config.steps)?;
         config.dataset.validate()?;
@@ -492,13 +530,16 @@ impl Trainer for DiffusionTrainer {
 
         match config.compute.backend {
             BackendKind::Ndarray => {
-                dispatch_checkpointing::<NdArray>(config, Default::default(), sink)
+                dispatch_checkpointing::<NdArray>(config, watch, Default::default(), sink)
             }
             #[cfg(feature = "wgpu")]
             BackendKind::Wgpu => match config.compute.precision {
-                Precision::F32 => dispatch_checkpointing::<Wgpu>(config, Default::default(), sink),
+                Precision::F32 => {
+                    dispatch_checkpointing::<Wgpu>(config, watch, Default::default(), sink)
+                }
                 Precision::F16 => dispatch_checkpointing::<Wgpu<burn::tensor::f16>>(
                     config,
+                    watch,
                     Default::default(),
                     sink,
                 ),
@@ -516,11 +557,11 @@ impl Trainer for DiffusionTrainer {
                 let device = burn::backend::candle::CandleDevice::metal(config.compute.device);
                 match config.compute.precision {
                     Precision::F32 => {
-                        dispatch_checkpointing::<burn::backend::Candle>(config, device, sink)
+                        dispatch_checkpointing::<burn::backend::Candle>(config, watch, device, sink)
                     }
                     Precision::Bf16 => dispatch_checkpointing::<
                         burn::backend::Candle<burn::tensor::bf16>,
-                    >(config, device, sink),
+                    >(config, watch, device, sink),
                     Precision::F16 => unreachable!("validated above"),
                 }
             }
@@ -529,9 +570,12 @@ impl Trainer for DiffusionTrainer {
             // The first fully-clean GPU configuration (grad ratio 1.00 vs
             // ndarray at every adapter site — PR #94's 4090 validation).
             #[cfg(feature = "cuda")]
-            BackendKind::Cuda => {
-                dispatch_checkpointing::<Cuda>(config, CudaDevice::new(config.compute.device), sink)
-            }
+            BackendKind::Cuda => dispatch_checkpointing::<Cuda>(
+                config,
+                watch,
+                CudaDevice::new(config.compute.device),
+                sink,
+            ),
             _ => unreachable!("backend validated above"),
         }
     }
@@ -836,6 +880,7 @@ fn emit_counted(
 /// models fit either way.)
 fn dispatch_checkpointing<B: burn::tensor::backend::Backend + QuantBackend>(
     config: &TrainConfig,
+    watch: &DeviceWatch,
     device: B::Device,
     sink: &mut dyn FnMut(TrainEvent),
 ) -> Result<PathBuf> {
@@ -846,7 +891,7 @@ fn dispatch_checkpointing<B: burn::tensor::backend::Backend + QuantBackend>(
                 .into(),
         });
     }
-    run_diffusion::<Autodiff<B>>(config, device, sink)
+    run_diffusion::<Autodiff<B>>(config, watch, device, sink)
 }
 
 /// A burn-store adapter that casts every float snapshot to `target` before
@@ -1346,6 +1391,20 @@ fn checked_read<T>(read: Result<T, ExecutionError>, what: &str, step: u64) -> Re
     })
 }
 
+/// Drain the device queue and fail if any of its work did.
+///
+/// Called before every write: the last update is queued after the step's final
+/// readback, so nothing else would notice that it failed.
+fn check_device<B: burn::tensor::backend::Backend>(
+    watch: &DeviceWatch,
+    device: &B::Device,
+    during: &str,
+) -> Result<()> {
+    let synced = B::sync(device);
+    watch.check().with_context(|| during.to_string())?;
+    synced.map_err(|err| anyhow!("{during}: the device reported an error: {err}"))
+}
+
 /// Read a one-element tensor back to the host. This drains the device queue.
 fn read_scalar<B: burn::tensor::backend::Backend>(
     tensor: Tensor<B, 1>,
@@ -1440,9 +1499,8 @@ fn check_optimizer_state<AB: AutodiffBackend>(
 ///   training on it, and instead of exporting an adapter from it.
 ///
 /// An error cubecl *records* ends the run earlier, at the loss readback
-/// ([`checked_read`]). A swallowed panic is not recorded in cubecl 0.10, and
-/// `Backend::sync` returns `Ok` after one, so these checks are the only signal
-/// for it inside a run (ADR-0005, Addendum 4).
+/// ([`checked_read`]). A swallowed panic is not recorded in cubecl 0.10, so
+/// [`DeviceWatch`] reports it, before this check runs (ADR-0005, Addendum 5).
 ///
 /// [ADR-0005]: ../../../docs/adrs/0005-int4-training-vram-bound.md
 fn check_step_loss(loss_value: f32, step: u64, compute: &ComputeConfig) -> Result<()> {
@@ -1474,6 +1532,7 @@ fn check_step_loss(loss_value: f32, step: u64, compute: &ComputeConfig) -> Resul
 /// `Autodiff<B, C>: QuantBackend` impl.
 fn run_diffusion<AB: AutodiffBackend + QuantBackend>(
     config: &TrainConfig,
+    watch: &DeviceWatch,
     device: AB::Device,
     sink: &mut dyn FnMut(TrainEvent),
 ) -> Result<PathBuf>
@@ -1781,6 +1840,8 @@ where
     // never changes, so hoist it once. `None` when the knob is off.
     let mmdit_inner = config.compute.grad_checkpointing.then(|| mmdit.valid());
 
+    check_device::<AB>(watch, &device, "loading the model")?;
+
     for step in start_step..=total {
         // #212: the scheduled rate for this GLOBAL step. Pure in `(step, total)`,
         // so a resumed run (which starts at `plan.start_step()`) is already on
@@ -1861,6 +1922,7 @@ where
                 target.inner(),
                 loss_scale,
             );
+            watch.check().with_context(|| format!("step {step}"))?;
             let (loss_value, grads) = checked_read(stepped, "the loss", step)?;
             crate::probe::phase("BACKWARD_END", step);
             check_step_loss(loss_value, step, &config.compute)?;
@@ -1883,7 +1945,9 @@ where
 
             let diff = pred - target;
             let loss = diff.clone().mul(diff).mean();
-            let loss_value = read_scalar(loss.clone(), "the loss", step)?;
+            let loss_value = read_scalar(loss.clone(), "the loss", step);
+            watch.check().with_context(|| format!("step {step}"))?;
+            let loss_value = loss_value?;
             // The readback above synced the device, so the forward is truly
             // complete here — a meaningful ledger boundary.
             crate::probe::phase("FORWARD_END", step);
@@ -1939,6 +2003,8 @@ where
             }
         };
 
+        watch.check().with_context(|| format!("step {step}"))?;
+
         if grads_finite {
             set = optim.step(lr, set, grads);
             updates_applied += 1;
@@ -1967,9 +2033,12 @@ where
             }
         }
 
+        #[cfg(test)]
+        watch.inject_update_failure(step);
         crate::probe::phase("STEP_END", step);
 
         if checkpoint_every > 0 && step % checkpoint_every == 0 && step != total {
+            check_device::<AB>(watch, &device, &format!("step {step}"))?;
             check_optimizer_state(&optim, &set, step, &config.compute)?;
             let path = config
                 .output
@@ -2040,6 +2109,7 @@ where
     // from, so that file keeps the header of the run that did train it. A
     // `resume.from` into another path still writes its output.
     let unchanged = start_step > total && plan.is_some_and(|p| p.source_is(&adapter_path));
+    check_device::<AB>(watch, &device, &format!("step {steps_done}"))?;
     if !unchanged {
         check_optimizer_state(&optim, &set, steps_done, &config.compute)?;
         save_final(&adapter_path)?;
@@ -2451,6 +2521,76 @@ mod phase_cadence_tests {
                 emit_every(total - 1, total),
                 "the final item of a {total}-item phase must report"
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod update_failure_tests {
+    use super::*;
+    use crate::config::{DatasetConfig, LoraConfig, OutputConfig, TargetSpec};
+    use crate::device_watch::FAIL_UPDATE_AT;
+
+    /// The update runs after the step's last readback, so only the check before
+    /// the write can see it fail: once for a checkpoint, once for the end.
+    #[test]
+    fn a_failed_update_is_caught_before_the_write() {
+        for checkpoint_every in [1, 0] {
+            let root = std::env::temp_dir().join(format!(
+                "loractl-update-failure-{checkpoint_every}-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&root);
+            let dataset = root.join("dataset");
+            std::fs::create_dir_all(&dataset).unwrap();
+            image::RgbImage::from_fn(32, 32, |x, y| image::Rgb([x as u8, y as u8, 0]))
+                .save(dataset.join("a.png"))
+                .unwrap();
+            std::fs::write(dataset.join("a.txt"), "a tiny gradient").unwrap();
+            // Failing at step 1 of 2 hits the checkpoint, at 1 of 1 the end.
+            let steps = if checkpoint_every == 1 { 2 } else { 1 };
+            let config = TrainConfig {
+                steps,
+                task: TaskKind::FlowMatching,
+                model: ModelConfig {
+                    base: "tests/fixtures/tiny-krea2".into(),
+                    variant: ModelVariant::TinyKrea2,
+                    ..Default::default()
+                },
+                lora: LoraConfig {
+                    dropout: 0.0,
+                    targets: vec![TargetSpec {
+                        pattern: r"blocks\.".into(),
+                        rank: None,
+                        alpha: None,
+                    }],
+                    ..Default::default()
+                },
+                dataset: DatasetConfig {
+                    path: dataset,
+                    resolution: 32,
+                    batch_size: 1,
+                    ..Default::default()
+                },
+                output: OutputConfig {
+                    dir: root.join("out"),
+                    name: "lora".into(),
+                    checkpoint_every,
+                    sample_every: 0,
+                },
+                ..Default::default()
+            };
+            FAIL_UPDATE_AT.set(Some(1));
+            let result = DiffusionTrainer.train(&config, &mut |_| {});
+            FAIL_UPDATE_AT.set(None);
+            let message = format!("{:#}", result.expect_err("the update failed"));
+            let written = std::fs::read_dir(&config.output.dir).unwrap().count();
+            let _ = std::fs::remove_dir_all(&root);
+            assert!(
+                message.contains("step 1: 1 GPU task(s) failed"),
+                "{message}"
+            );
+            assert_eq!(written, 0, "checkpoint_every {checkpoint_every}: {message}");
         }
     }
 }
