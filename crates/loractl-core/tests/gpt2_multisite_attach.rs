@@ -64,7 +64,7 @@ fn zero_init_adapters_at_all_sites_are_a_noop() {
             alpha: None,
         }],
     };
-    let set = build_adapters(&sites, &cfg, &device);
+    let set = build_adapters(&sites, &cfg, &device).expect("valid target patterns");
     assert_eq!(
         set.deltas.len(),
         Gpt2Config::tiny().n_layer * 4,

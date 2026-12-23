@@ -197,6 +197,16 @@ pub fn confine_inputs(base: &Path, config: &mut TrainConfig) -> Result<(), Strin
     Ok(())
 }
 
+/// `dir` with the symlinks in its existing part resolved, so two spellings of
+/// one directory compare equal. The rest of the path may not exist yet.
+pub fn resolve_links(dir: &Path) -> PathBuf {
+    let anchor = deepest_existing_ancestor(dir);
+    match (anchor.canonicalize(), dir.strip_prefix(&anchor)) {
+        (Ok(resolved), Ok(rest)) => resolved.join(rest),
+        _ => dir.to_path_buf(),
+    }
+}
+
 /// The deepest ancestor of `path` that exists on disk.
 ///
 /// `symlink_metadata` (not `exists()`) so a **dangling** symlink counts as

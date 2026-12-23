@@ -237,8 +237,8 @@ impl ScheduleConfig {
             );
         }
         // The upper bound only means something for a decaying kind; for
-        // `constant` the check below rejects any non-zero `min_lr`, and a
-        // default schedule must not newly reject an odd `optim.lr`.
+        // `constant` the check below rejects any non-zero `min_lr`. `optim.lr`
+        // itself is checked by `OptimConfig::validate`.
         if decays && self.min_lr > base {
             bail!(
                 "optim.schedule.min_lr = {} must be within 0..=optim.lr ({base})",

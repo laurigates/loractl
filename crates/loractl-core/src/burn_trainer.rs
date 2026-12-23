@@ -139,13 +139,8 @@ const VALIDATION_SAMPLE_SEED: u64 = 0;
 pub struct BurnTrainer;
 
 impl Trainer for BurnTrainer {
-    fn train(&mut self, config: &TrainConfig, sink: &mut dyn FnMut(TrainEvent)) -> Result<PathBuf> {
-        // Config validation FIRST — deliberately BEFORE the backend match, so
-        // it is compiled once (not per backend arm) and an invalid combination
-        // fails identically on every backend: before `B::seed`, before any
-        // TrainEvent reaches the sink, before any filesystem I/O.
-        config.optim.validate(config.steps)?;
-        config.dataset.validate()?;
+    fn validate(&self, config: &TrainConfig) -> Result<()> {
+        config.validate()?;
         // `config.rs` carries no `deny_unknown_fields`, so a knob this trainer
         // merely ignored would be the schema's quietest failure: the synthetic
         // and MNIST tasks have no captions, so there is nothing to drop.
@@ -188,6 +183,15 @@ impl Trainer for BurnTrainer {
                 config.compute.quant
             );
         }
+        Ok(())
+    }
+
+    fn train(&mut self, config: &TrainConfig, sink: &mut dyn FnMut(TrainEvent)) -> Result<PathBuf> {
+        // Config validation FIRST — deliberately BEFORE the backend match, so
+        // it is compiled once (not per backend arm) and an invalid combination
+        // fails identically on every backend: before `B::seed`, before any
+        // TrainEvent reaches the sink, before any filesystem I/O.
+        self.validate(config)?;
 
         // Runtime dispatch over the config-selected backend. The ndarray arm is
         // always compiled; each GPU arm is `#[cfg]`-gated and paired with a

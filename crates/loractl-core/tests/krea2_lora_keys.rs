@@ -97,7 +97,8 @@ fn exported_keys(dir: &std::path::Path) -> Vec<String> {
             alpha: None,
         }],
     };
-    let set = build_adapters::<TB>(&sites, &cfg, &Default::default());
+    let set =
+        build_adapters::<TB>(&sites, &cfg, &Default::default()).expect("valid target patterns");
     assert_eq!(set.deltas.len(), EXPECTED_SITES, "every site gets a delta");
 
     let path = dir.join("krea2-contract.safetensors");
