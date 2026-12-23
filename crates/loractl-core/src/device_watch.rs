@@ -29,16 +29,32 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 pub(crate) struct DeviceFailure {
     tasks: u64,
     first: String,
+    out_of_memory: bool,
 }
 
 impl DeviceFailure {
-    /// Whether the first panic is the one a failed allocation leaves behind.
-    fn is_out_of_memory(&self) -> bool {
-        self.first
-            .contains("couldn't find resource for that handle")
-            || self.first.to_ascii_lowercase().contains("out of memory")
-            || self.first.contains("OUT_OF_MEMORY")
+    fn new(message: &str) -> Self {
+        Self {
+            tasks: 1,
+            // cubecl appends a backtrace note on the following lines.
+            first: message.lines().next().unwrap_or_default().to_string(),
+            out_of_memory: is_out_of_memory(message),
+        }
     }
+
+    fn add(&mut self, message: &str) {
+        self.tasks += 1;
+        self.out_of_memory |= is_out_of_memory(message);
+    }
+}
+
+/// Whether a panic is a failed allocation, or a later task missing the buffer
+/// that allocation should have made.
+fn is_out_of_memory(message: &str) -> bool {
+    message.contains("can't allocate buffer of size")
+        || message.contains("couldn't find resource for that handle")
+        || message.contains("OUT_OF_MEMORY")
+        || message.to_ascii_lowercase().contains("out of memory")
 }
 
 impl fmt::Display for DeviceFailure {
@@ -98,10 +114,7 @@ impl DeviceWatch {
     /// Report the update of `step` as failed when the test asked for it.
     pub(crate) fn inject_update_failure(&self, step: u64) {
         if FAIL_UPDATE_AT.get() == Some(step) {
-            *lock(&self.0) = Some(DeviceFailure {
-                tasks: 1,
-                first: "couldn't find resource for that handle".into(),
-            });
+            *lock(&self.0) = Some(DeviceFailure::new("the update failed"));
         }
     }
 }
@@ -110,13 +123,12 @@ fn record(info: &PanicHookInfo<'_>) {
     if !std::thread::current().name().is_some_and(is_device_thread) {
         return;
     }
+    let message = info.payload_as_str().unwrap_or("unknown panic");
     for watch in lock(&WATCHES).iter().filter_map(Weak::upgrade) {
-        lock(&watch)
-            .get_or_insert_with(|| DeviceFailure {
-                tasks: 0,
-                first: info.payload_as_str().unwrap_or("unknown panic").to_string(),
-            })
-            .tasks += 1;
+        match &mut *lock(&watch) {
+            Some(failure) => failure.add(message),
+            unseen => *unseen = Some(DeviceFailure::new(message)),
+        }
     }
 }
 
@@ -133,7 +145,7 @@ pub(crate) fn explain(
     config: &TrainConfig,
     last_checkpoint: Option<&Path>,
 ) -> String {
-    let (cause, remedy) = if failure.is_out_of_memory() {
+    let (cause, remedy) = if failure.out_of_memory {
         (
             "the GPU ran out of memory",
             "Free GPU memory first. If nothing else is using the card, this config does not \
@@ -151,12 +163,13 @@ pub(crate) fn explain(
         .unwrap_or_default();
     let next = match last_checkpoint {
         Some(path) => format!(
-            "The last good checkpoint is {}. Continue from it with `--resume {}`.",
+            "The last good checkpoint is {}. Continue from it with `--resume {}`",
             path.display(),
             crate::resume::shell_path(path)
         ),
-        None => "No adapter or checkpoint was written, so the same command can be run again."
-            .to_string(),
+        None => {
+            "No adapter or checkpoint was written, so the same command can be run again".to_string()
+        }
     };
     format!(
         "{cause}, so the run was stopped before saving weights from the failed work.{memory} \
@@ -243,12 +256,27 @@ mod tests {
         assert!(report.contains("no other compute process"), "{report}");
     }
 
+    /// The panics of a real failed allocation, in order (RTX 4090, cubecl 0.10).
+    #[test]
+    fn a_failed_allocation_is_called_out_of_memory() {
+        let first = "called `Result::unwrap()` on an `Err` value: can't allocate buffer of \
+                     size: 1099511627776\nNo backtrace available";
+        let next = "called `Result::unwrap()` on an `Err` value: couldn't find resource for \
+                    that handle: Memory page 0 doesn't exist\nNo backtrace available";
+        for message in [first, next] {
+            assert!(DeviceFailure::new(message).out_of_memory, "{message}");
+        }
+        let mut failure = DeviceFailure::new("index out of bounds");
+        failure.add(next);
+        assert!(failure.out_of_memory, "a later panic can name the cause");
+
+        let shown = DeviceFailure::new(first).to_string();
+        assert!(shown.ends_with("size: 1099511627776"), "{shown}");
+    }
+
     #[test]
     fn an_unknown_failure_is_not_called_out_of_memory() {
-        let failure = DeviceFailure {
-            tasks: 1,
-            first: "index out of bounds".into(),
-        };
+        let failure = DeviceFailure::new("index out of bounds");
         let text = explain(&failure, &TrainConfig::default(), None);
         assert!(text.contains("a GPU task failed"), "{text}");
         assert!(!text.contains("ran out of memory"), "{text}");

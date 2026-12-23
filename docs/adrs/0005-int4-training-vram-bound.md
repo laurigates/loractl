@@ -475,7 +475,9 @@ text lacks. The hook calls the previous one, so the log output is unchanged.
 
 - The hook and the device threads are process-wide. With several runs at once in
   `loractl-api`, one run's failure ends all of them.
-- The thread names are a cubecl implementation detail. The ignored test
+- The thread names and panic texts are cubecl implementation details. In a real
+  failed allocation the first panic is `can't allocate buffer of size: N`
+  (`server.rs:124`), and the `Memory page 0` panics follow it. The ignored test
   `cuda_a_failed_allocation_stops_the_run` (`just test-cuda`) forces a real failed
   allocation and fails if they change.
 - `BurnTrainer` (synthetic and MNIST) does not check.
