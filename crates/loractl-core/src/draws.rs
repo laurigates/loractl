@@ -111,23 +111,36 @@ mod tests {
         ] {
             assert!(base.iter().zip(&other).all(|(a, b)| a != b), "{other:?}");
         }
+        assert_ne!(
+            normals(NOISE_DOMAIN, 42, 8, 0, 8),
+            normals(NOISE_DOMAIN, 42, 7, 1, 8),
+            "step and row are separate parts"
+        );
     }
 
     /// Checked apart, because either one alone makes the losses of two steps
     /// differ.
     #[test]
-    fn a_step_gets_its_own_timesteps_and_its_own_noise() {
-        let draws = |step| {
-            let (t, eps) = step_draws(42, step, [2, 3, 2, 2], FlowConfig::default(), &cpu_device());
+    fn a_step_and_a_seed_get_their_own_timesteps_and_noise() {
+        let draws = |seed, step| {
+            let (t, eps) = step_draws(
+                seed,
+                step,
+                [2, 3, 2, 2],
+                FlowConfig::default(),
+                &cpu_device(),
+            );
             let host = |data: TensorData| data.try_to_vec::<f32>().unwrap();
             (host(t.into_data()), host(eps.into_data()))
         };
-        let (t, eps) = draws(7);
-        assert_eq!((t.clone(), eps.clone()), draws(7), "a pure function");
-        let (next_t, next_eps) = draws(8);
+        let (t, eps) = draws(42, 7);
+        assert_eq!((t.clone(), eps.clone()), draws(42, 7), "a pure function");
         let all_differ = |a: &[f32], b: &[f32]| a.iter().zip(b).all(|(a, b)| a != b);
-        assert!(all_differ(&t, &next_t), "{t:?} {next_t:?}");
-        assert!(all_differ(&eps, &next_eps), "{eps:?} {next_eps:?}");
+        for (seed, step) in [(42, 8), (43, 7)] {
+            let (other_t, other_eps) = draws(seed, step);
+            assert!(all_differ(&t, &other_t), "{t:?} {other_t:?}");
+            assert!(all_differ(&eps, &other_eps), "{eps:?} {other_eps:?}");
+        }
     }
 
     /// Row `i` of the batch is row `i`'s own stream, whatever the batch size.

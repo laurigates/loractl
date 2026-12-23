@@ -238,14 +238,14 @@ fn tiny_krea2_lora_trains_end_to_end_and_exports_kohya() {
     #[cfg(unix)]
     assert_ordinary_modes(&[adapter.parent().unwrap(), &dataset.join(".loractl-cache")]);
 
-    // Mid-run checkpoints are the SAME kohya export, not just files that
+    // Checkpoints are the SAME kohya export, not just files that
     // exist: each must deserialize to the identical key layout (review — a
     // checkpoint that silently switched to a native/resume format would
     // otherwise pass).
     assert_eq!(
         checkpoints.len(),
-        2,
-        "steps 5 and 10 (12 is the final save)"
+        3,
+        "steps 5 and 10, plus the final step 12: {checkpoints:?}"
     );
     for (step, path) in &checkpoints {
         assert_eq!(
@@ -324,7 +324,8 @@ fn tiny_krea2_lora_trains_end_to_end_and_exports_kohya() {
         "the portrait must be bucketed apart from the square images: {buckets}"
     );
 
-    // Each checkpoint records ITS OWN step, and does not claim a finish time.
+    // Each checkpoint records ITS OWN step. Only the final step's snapshot
+    // claims a finish time.
     for (step, path) in &checkpoints {
         let meta = read_metadata(path).expect("checkpoints carry a header too");
         assert_eq!(
@@ -336,9 +337,10 @@ fn tiny_krea2_lora_trains_end_to_end_and_exports_kohya() {
             meta.get("ss_max_train_steps"),
             Some(STEPS.to_string().as_str())
         );
-        assert!(
-            meta.get("ss_training_finished_at").is_none(),
-            "a mid-run checkpoint must not claim the run finished"
+        assert_eq!(
+            meta.get("ss_training_finished_at").is_some(),
+            *step == STEPS,
+            "only the final step's snapshot claims the run finished (step {step})"
         );
     }
 
@@ -516,8 +518,8 @@ fn tiny_krea2_fp8_checkpoint_override_trains_e2e() {
     );
     assert_eq!(
         checkpoints.len(),
-        1,
-        "step 5 (6 is the final save): {checkpoints:?}"
+        2,
+        "step 5, plus the final step 6: {checkpoints:?}"
     );
 
     // The override actually took: fp8 quantization perturbs the weights, so
@@ -1364,10 +1366,42 @@ fn an_overflowed_optimizer_state_fails_before_anything_is_written() {
     }
 }
 
-/// `checkpoint_every: 0` disables checkpoints here too; the final adapter is
-/// still written.
+/// When the cadence lands on the final step, that step is still saved once, as
+/// the finished file.
 #[test]
-fn a_zero_cadence_writes_no_checkpoint() {
+fn a_cadence_that_hits_the_final_step_announces_it_once() {
+    let _rng = TRAIN_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let out = TempDir::new("diffusion-ckpt-last");
+    let mut cfg = config(&out, staged_dataset(&out));
+    cfg.steps = 2;
+    cfg.output.checkpoint_every = 1;
+    let mut order = Vec::new();
+    DiffusionTrainer
+        .train(&cfg, &mut |event| match event {
+            TrainEvent::Step { step, .. } => order.push(format!("step {step}")),
+            TrainEvent::Checkpoint { step, .. } => order.push(format!("checkpoint {step}")),
+            TrainEvent::Finished { .. } => order.push("finished".into()),
+            _ => {}
+        })
+        .expect("the run completes");
+    assert_eq!(
+        order,
+        [
+            "step 1",
+            "checkpoint 1",
+            "step 2",
+            "checkpoint 2",
+            "finished"
+        ]
+    );
+}
+
+/// `checkpoint_every: 0` writes none during the run; the final step is still
+/// kept under its number.
+#[test]
+fn a_zero_cadence_writes_only_the_final_step() {
     let _rng = TRAIN_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1383,6 +1417,6 @@ fn a_zero_cadence_writes_no_checkpoint() {
             }
         })
         .expect("the run completes");
-    assert_eq!(checkpoints, Vec::<u64>::new());
+    assert_eq!(checkpoints, vec![2]);
     assert!(adapter.exists());
 }

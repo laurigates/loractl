@@ -18,8 +18,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// renaming it into place. If anything fails the temporary is removed and
 /// whatever was at `path` before is untouched.
 ///
-/// `path`'s parent directory must exist.
+/// `path`'s parent directory must exist. A symlink at `path` is followed, so an
+/// output linked into another folder keeps updating the file there.
 pub(crate) fn write_atomically(path: &Path, write: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
+    let path = &link_target(path);
     let tmp = temp_sibling(path);
     let result = with_ordinary_mode(&tmp, write)
         .and_then(|()| {
@@ -29,7 +31,10 @@ pub(crate) fn write_atomically(path: &Path, write: impl FnOnce(&Path) -> Result<
             std::fs::OpenOptions::new()
                 .write(true)
                 .open(&tmp)
-                .and_then(|f| f.sync_all())
+                .and_then(|f| match f.sync_all() {
+                    Err(err) if sync_unsupported(&err) => Ok(()),
+                    result => result,
+                })
                 .with_context(|| format!("syncing {}", tmp.display()))
         })
         .and_then(|()| {
@@ -58,6 +63,27 @@ pub(crate) fn with_ordinary_mode(
     write(tmp)?;
     std::fs::set_permissions(tmp, ordinary)
         .with_context(|| format!("setting the mode of {}", tmp.display()))
+}
+
+/// The file a write to `path` lands in: `path` itself, or what it links to.
+fn link_target(path: &Path) -> PathBuf {
+    if !path.is_symlink() {
+        return path.to_path_buf();
+    }
+    path.canonicalize()
+        .or_else(|_| {
+            // A dangling link: the write creates its target.
+            std::fs::read_link(path).map(|to| path.parent().unwrap_or(Path::new("")).join(to))
+        })
+        .unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Whether the filesystem cannot sync at all, which is no reason to lose the
+/// artifact. macOS syncs with `F_FULLFSYNC`, which SMB mounts reject with
+/// `ENOTSUP` (45), an error Rust does not map to `Unsupported`.
+fn sync_unsupported(err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::Unsupported
+        || (cfg!(target_vendor = "apple") && err.raw_os_error() == Some(45))
 }
 
 /// A sibling of `path` no other writer uses: the process id separates
@@ -157,6 +183,43 @@ mod tests {
         .unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"new");
         assert_eq!(mode("lora.safetensors"), mode("ordinary"));
+    }
+
+    /// `output/lora.safetensors` may link into a consumer's model folder.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_is_followed_and_kept() {
+        let dir = TempDir::new("atomic-link");
+        let real = dir.0.join("loras");
+        std::fs::create_dir(&real).unwrap();
+        for (link, target) in [("a", "loras/a"), ("dangling", "loras/new")] {
+            let link = dir.0.join(link);
+            std::os::unix::fs::symlink(target, &link).unwrap();
+            if target == "loras/a" {
+                std::fs::write(real.join("a"), b"old").unwrap();
+            }
+            write_atomically(&link, |tmp| {
+                assert_eq!(tmp.parent().unwrap().file_name().unwrap(), "loras");
+                Ok(std::fs::write(tmp, b"new")?)
+            })
+            .unwrap();
+            assert!(link.is_symlink());
+            assert_eq!(std::fs::read(dir.0.join(target)).unwrap(), b"new");
+        }
+    }
+
+    #[test]
+    fn only_a_filesystem_that_cannot_sync_is_forgiven() {
+        use std::io::{Error, ErrorKind};
+        assert!(sync_unsupported(&Error::from(ErrorKind::Unsupported)));
+        assert!(!sync_unsupported(&Error::from(ErrorKind::StorageFull)));
+    }
+
+    /// A temporary on another filesystem could not be renamed into place.
+    #[test]
+    fn the_temporary_is_beside_its_target() {
+        let path = Path::new("/out/lora.safetensors");
+        assert_eq!(temp_sibling(path).parent(), path.parent());
     }
 
     /// Two runs inside one `loractl-api` process share a process id, so the
