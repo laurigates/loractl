@@ -22,20 +22,14 @@
 //! 4. **`base_linears_mut` coverage** — its paths equal `injectable_sites`.
 
 mod common;
-
-use burn::backend::{Autodiff, NdArray};
-use burn::tensor::backend::Backend;
+use burn::tensor::Device;
 use burn::tensor::quantization::QuantValue;
 use burn::tensor::{Tensor, TensorData};
 use common::cosine;
 use loractl_core::adapters::LoraAdapters;
+use loractl_core::cpu_device;
 use loractl_core::lora::LoraDelta;
 use loractl_core::mmdit::{Mmdit, MmditConfig, krea2_positions};
-
-/// Plain (no-autodiff) CPU backend for the forward/quantize proofs.
-type B = NdArray;
-/// Autodiff-wrapped backend for the training-step proof.
-type AB = Autodiff<NdArray>;
 
 /// Max abs deviation of the quantized forward from the plain one, normalized
 /// by the plain output's peak magnitude. A correct int8 forward drifts a few
@@ -62,50 +56,43 @@ fn ramp(n: usize, phase: f32) -> Vec<f32> {
 }
 
 /// A rank-`D` tensor from a flat `sin` ramp of the right length.
-fn seq<Bk: Backend, const D: usize>(
-    shape: [usize; D],
-    phase: f32,
-    device: &Bk::Device,
-) -> Tensor<Bk, D> {
+fn seq<const D: usize>(shape: [usize; D], phase: f32, device: &Device) -> Tensor<D> {
     let n: usize = shape.iter().product();
-    Tensor::<Bk, 1>::from_data(TensorData::new(ramp(n, phase), [n]), device).reshape(shape)
+    Tensor::<1>::from_data(TensorData::new(ramp(n, phase), [n]), device).reshape(shape)
 }
 
-fn flatten<Bk: Backend, const D: usize>(t: Tensor<Bk, D>) -> Vec<f32> {
-    t.into_data().convert::<f32>().into_vec::<f32>().unwrap()
+fn flatten<const D: usize>(t: Tensor<D>) -> Vec<f32> {
+    t.into_data()
+        .convert::<f32>()
+        .try_into_vec::<f32>()
+        .unwrap()
 }
 
 /// A tiny, dimension-consistent forward input set: b = 1, 3 text tokens, a
 /// 2×2 patch grid (4 image tokens), all-valid mask.
 #[allow(clippy::type_complexity)]
-fn inputs<Bk: Backend>(
+fn inputs(
     cfg: &MmditConfig,
-    device: &Bk::Device,
-) -> (
-    Tensor<Bk, 3>,
-    Tensor<Bk, 4>,
-    Tensor<Bk, 1>,
-    Tensor<Bk, 3>,
-    Tensor<Bk, 2>,
-) {
+    device: &Device,
+) -> (Tensor<3>, Tensor<4>, Tensor<1>, Tensor<3>, Tensor<2>) {
     let b = 1;
     let txtlen = 3;
     let (gh, gw) = (2, 2);
     let img_tokens = gh * gw;
     let img_dim = cfg.channels * cfg.patch * cfg.patch;
 
-    let img = seq::<Bk, 3>([b, img_tokens, img_dim], 0.1, device);
-    let context = seq::<Bk, 4>([b, txtlen, cfg.txtlayers, cfg.txtdim], 0.7, device);
-    let t = seq::<Bk, 1>([b], 0.3, device);
-    let pos = krea2_positions::<Bk>(txtlen, gh, gw, b, device);
-    let mask = Tensor::<Bk, 2>::ones([b, txtlen + img_tokens], device);
+    let img = seq::<3>([b, img_tokens, img_dim], 0.1, device);
+    let context = seq::<4>([b, txtlen, cfg.txtlayers, cfg.txtdim], 0.7, device);
+    let t = seq::<1>([b], 0.3, device);
+    let pos = krea2_positions(txtlen, gh, gw, b, device);
+    let mask = Tensor::<2>::ones([b, txtlen + img_tokens], device);
     (img, context, t, pos, mask)
 }
 
 /// A tiny adapter set (rank 4, α 8, zero-init B) over every injectable site.
-fn zero_init_adapters<Bk: Backend>(model: &Mmdit<Bk>, device: &Bk::Device) -> LoraAdapters<Bk> {
+fn zero_init_adapters(model: &Mmdit, device: &Device) -> LoraAdapters {
     let sites = model.injectable_sites();
-    LoraAdapters::<Bk> {
+    LoraAdapters {
         deltas: sites
             .iter()
             .map(|s| LoraDelta::new(s.d_in, s.d_out, 4, 8.0, 0.0, device))
@@ -125,10 +112,10 @@ fn single_linear_quant_matches(value: QuantValue, tol: f32) {
     use loractl_core::mmdit::{BaseLinear, QuantLinear};
     use loractl_core::quant::quantize_linear_weight;
 
-    let device = Default::default();
+    let device = cpu_device();
     // Non-square (64 → 96) so a missing transpose would mismatch shapes.
-    let lin = LinearConfig::new(64, 96).init::<B>(&device);
-    let x = seq::<B, 3>([2, 5, 64], 0.2, &device);
+    let lin = LinearConfig::new(64, 96).init(&device);
+    let x = seq::<3>([2, 5, 64], 0.2, &device);
     let plain = flatten(lin.forward(x.clone()));
     // burn `Linear` weight is `[d_in, d_out]`; the quant path wants file layout
     // `[d_out, d_in]`, so transpose before quantizing (mirrors into_quantized).
@@ -163,11 +150,11 @@ fn single_linear_int4_quant_matches_plain() {
 }
 
 fn quantized_forward_matches_plain(value: QuantValue, rel_tol: f32, cos_min: f64) {
-    let device = Default::default();
+    let device = cpu_device();
     let cfg = MmditConfig::tiny_krea2();
-    let plain = Mmdit::<B>::init(cfg.clone(), &device);
+    let plain = Mmdit::init(cfg.clone(), &device);
 
-    let (img, context, t, pos, mask) = inputs::<B>(&cfg, &device);
+    let (img, context, t, pos, mask) = inputs(&cfg, &device);
     // Materialize plain's (lazily-initialized) weights via the forward BEFORE
     // cloning — burn `Param`s draw their RNG on first `.val()`, so cloning an
     // un-materialized model and letting `into_quantized` materialize the clone
@@ -227,12 +214,12 @@ fn quantized_forward_matches_plain_within_int4_tolerance() {
 
 #[test]
 fn zero_init_adapters_are_a_noop_on_quantized_base() {
-    let device = Default::default();
+    let device = cpu_device();
     let cfg = MmditConfig::tiny_krea2();
-    let base = Mmdit::<B>::init(cfg.clone(), &device).into_quantized(QuantValue::Q8S, &device);
+    let base = Mmdit::init(cfg.clone(), &device).into_quantized(QuantValue::Q8S, &device);
     let set = zero_init_adapters(&base, &device);
 
-    let (img, context, t, pos, mask) = inputs::<B>(&cfg, &device);
+    let (img, context, t, pos, mask) = inputs(&cfg, &device);
     let plain = flatten(base.forward(
         img.clone(),
         context.clone(),
@@ -256,21 +243,17 @@ fn zero_init_adapters_are_a_noop_on_quantized_base() {
 
 #[test]
 fn one_step_lora_train_on_quantized_base() {
-    use burn::module::AutodiffModule;
     use burn::nn::loss::{MseLoss, Reduction};
-    use burn::optim::{AdamConfig, GradientsParams, Optimizer};
+    use burn::optim::{AdamConfig, GradientsParams};
 
-    let device = Default::default();
+    let device = cpu_device().autodiff();
     let cfg = MmditConfig::tiny_krea2();
-    // burn 0.21's `Autodiff` has no `quantize` op (todo!()), so quantize on
-    // the inner backend and lift the module with `from_inner` — the exact
-    // path the trainer uses (see tests/quant.rs).
-    let base_inner =
-        Mmdit::<B>::init(cfg.clone(), &device).into_quantized(QuantValue::Q8S, &device);
-    let base = <Mmdit<AB> as AutodiffModule<AB>>::from_inner(base_inner);
+    // The base stays on the plain device, as in the trainer.
+    let base =
+        Mmdit::init(cfg.clone(), &cpu_device()).into_quantized(QuantValue::Q8S, &cpu_device());
 
     let mut set = zero_init_adapters(&base, &device);
-    let (img, context, t, pos, mask) = inputs::<AB>(&cfg, &device);
+    let (img, context, t, pos, mask) = inputs(&cfg, &device);
 
     let out = base.forward_with_adapters(img, context, t, pos, mask, &set);
     let loss = MseLoss::new().forward(out.clone(), out.zeros_like(), Reduction::Mean);
@@ -300,7 +283,7 @@ fn one_step_lora_train_on_quantized_base() {
 
     // Step the adapters only (the frozen QFloat base is a constant in the
     // quant op — it can't and mustn't get grads). B moves off its zero init.
-    let mut optim = AdamConfig::new().init::<AB, LoraAdapters<AB>>();
+    let mut optim = AdamConfig::new().init();
     let grad_params = GradientsParams::from_grads(grads, &set);
     set = optim.step(1e-3, set, grad_params);
     for (delta, target) in set.deltas.iter().zip(&set.targets) {
@@ -326,14 +309,14 @@ fn chunked_streaming_load_forward_matches_unchunked_exactly() {
     use loractl_core::diffusion_trainer::load_quant_module;
     use loractl_core::mmdit::BaseLinear;
 
-    let device = Default::default();
+    let device = cpu_device();
     let cfg = MmditConfig::tiny_krea2();
     let checkpoint = std::path::Path::new("tests/fixtures/tiny-krea2/raw.safetensors");
     // 2 KiB: every block-aligned tiny site (e.g. 64x64 f32 = 16 KiB) splits.
     let chunk_bytes = 2048u64;
 
     let load = |bytes: u64, warnings: &mut Vec<String>| {
-        let skeleton = Mmdit::<B>::init(cfg.clone(), &device).into_quantized_chunked(
+        let skeleton = Mmdit::init(cfg.clone(), &device).into_quantized_chunked(
             QuantValue::Q8S,
             bytes,
             &device,
@@ -346,7 +329,7 @@ fn chunked_streaming_load_forward_matches_unchunked_exactly() {
         load_quant_module(
             skeleton,
             checkpoint,
-            &Mmdit::<B>::key_remap(),
+            &Mmdit::key_remap(),
             "MMDiT",
             QuantValue::Q8S,
             bytes,
@@ -384,7 +367,7 @@ fn chunked_streaming_load_forward_matches_unchunked_exactly() {
         "at a 2 KiB threshold the tiny sites must split into row chunks"
     );
 
-    let (img, context, t, pos, mask) = inputs::<B>(&cfg, &device);
+    let (img, context, t, pos, mask) = inputs(&cfg, &device);
     let out_whole = flatten(whole.forward(
         img.clone(),
         context.clone(),
@@ -412,19 +395,23 @@ fn chunked_streaming_load_forward_matches_unchunked_exactly() {
 #[test]
 #[ignore = "requires an NVIDIA GPU; run via `just test-cuda`"]
 fn cuda_chunked_streaming_load_matches_unchunked() {
-    use burn::backend::Cuda;
     use loractl_core::TrainEvent;
+    use loractl_core::config::{BackendKind, ComputeConfig};
     use loractl_core::diffusion_trainer::load_quant_module;
     use loractl_core::mmdit::BaseLinear;
 
-    let device = Default::default();
+    let compute = ComputeConfig {
+        backend: BackendKind::Cuda,
+        ..ComputeConfig::default()
+    };
+    let device = common::gpu_device(&compute, "Cuda");
     let cfg = MmditConfig::tiny_krea2();
     let checkpoint = std::path::Path::new("tests/fixtures/tiny-krea2/raw.safetensors");
     // 2 KiB: every block-aligned tiny site (e.g. 64x64 f32 = 16 KiB) splits.
     let chunk_bytes = 2048u64;
 
     let load = |bytes: u64, warnings: &mut Vec<String>| {
-        let skeleton = Mmdit::<Cuda>::init(cfg.clone(), &device).into_quantized_chunked(
+        let skeleton = Mmdit::init(cfg.clone(), &device).into_quantized_chunked(
             QuantValue::Q8S,
             bytes,
             &device,
@@ -437,7 +424,7 @@ fn cuda_chunked_streaming_load_matches_unchunked() {
         load_quant_module(
             skeleton,
             checkpoint,
-            &Mmdit::<Cuda>::key_remap(),
+            &Mmdit::key_remap(),
             "MMDiT",
             QuantValue::Q8S,
             bytes,
@@ -467,7 +454,8 @@ fn cuda_chunked_streaming_load_matches_unchunked() {
         "at a 2 KiB threshold the tiny sites must split into row chunks"
     );
 
-    let (img, context, t, pos, mask) = inputs::<Cuda>(&cfg, &device);
+    common::assert_in_use(&device);
+    let (img, context, t, pos, mask) = inputs(&cfg, &device);
     let out_whole = flatten(whole.forward(
         img.clone(),
         context.clone(),
@@ -489,8 +477,8 @@ fn cuda_chunked_streaming_load_matches_unchunked() {
 
 #[test]
 fn base_linears_mut_paths_match_injectable_sites() {
-    let device = Default::default();
-    let mut model = Mmdit::<B>::init(MmditConfig::tiny_krea2(), &device);
+    let device = cpu_device();
+    let mut model = Mmdit::init(MmditConfig::tiny_krea2(), &device);
     let site_paths: Vec<String> = model
         .injectable_sites()
         .into_iter()
@@ -517,9 +505,9 @@ fn base_linears_mut_paths_match_injectable_sites() {
 #[test]
 fn all_base_linears_mut_covers_every_into_quantized_site() {
     use loractl_core::mmdit::BaseLinear;
-    let device = Default::default();
+    let device = cpu_device();
 
-    let mut model = Mmdit::<B>::init(MmditConfig::tiny_krea2(), &device);
+    let mut model = Mmdit::init(MmditConfig::tiny_krea2(), &device);
     let injectable: std::collections::HashSet<String> = model
         .base_linears_mut()
         .into_iter()
@@ -563,8 +551,8 @@ fn all_base_linears_mut_covers_every_into_quantized_site() {
     // (tdim = 16). This is the agreement between the accessor and into_quantized.
     // Block alignment is scheme-independent, so the Plain/Quant split is the
     // same for int8 and int4; int8 stands in for both here.
-    let mut quantized = Mmdit::<B>::init(MmditConfig::tiny_krea2(), &device)
-        .into_quantized(QuantValue::Q8S, &device);
+    let mut quantized =
+        Mmdit::init(MmditConfig::tiny_krea2(), &device).into_quantized(QuantValue::Q8S, &device);
     let mut plain_sites: Vec<String> = quantized
         .all_base_linears_mut()
         .into_iter()

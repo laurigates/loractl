@@ -37,6 +37,10 @@
 //!                           at S=64 vs S=16384 — dropped values, not f16
 //!                           range overflow.)
 //!
+//! The observations are from burn 0.21; none of the modes has been run on 0.22
+//! yet. Arms that would mix precisions, and every `no-load` arm, run in their
+//! own process (see `support/mod.rs`).
+//!
 //! Run: cargo run --release -p loractl-core --features wgpu \
 //!        --example metal_bisect -- <mode> [bundle]
 
@@ -48,71 +52,62 @@ fn main() -> anyhow::Result<()> {
 }
 
 #[cfg(feature = "wgpu")]
+#[path = "support/mod.rs"]
+mod support;
+
+#[cfg(feature = "wgpu")]
 mod run {
+    use super::support::*;
     use anyhow::{Context, Result, bail};
-    use burn::backend::{Autodiff, NdArray, Wgpu};
     use burn::module::Module;
     use burn::optim::GradientsParams;
-    use burn::tensor::backend::{AutodiffBackend, Backend};
-    use burn::tensor::{Element, Tensor, TensorData};
-    use burn_store::{
-        KeyRemapper, ModuleAdapter, ModuleSnapshot, PyTorchToBurnAdapter, SafetensorsStore,
-    };
-    use loractl_core::CastFloatsAdapter;
-    use loractl_core::adapters::build_adapters;
-    use loractl_core::config::{LoraConfig, TargetSpec};
+    use burn::tensor::{Device, Tensor, TensorData};
+    use burn_store::{ModuleSnapshot, bridge};
     use loractl_core::mmdit::{Mmdit, MmditConfig, krea2_positions, patchify};
-    use loractl_core::quant::QuantBackend;
     use std::path::{Path, PathBuf};
+    use std::process::Command;
 
-    fn det_vals(n: usize, seed: u32) -> Vec<f32> {
-        let mut state = seed;
-        (0..n)
-            .map(|_| {
-                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
-                (state >> 8) as f32 / (1u32 << 24) as f32 * 2.0 - 1.0
-            })
-            .collect()
+    /// The device of an arm this build is known to contain.
+    fn device(arm: &str) -> Result<Device> {
+        arm_device(arm)?.with_context(|| format!("{arm} is not in this build"))
     }
 
-    fn load_mmdit<B: Backend>(base: &Path, device: &B::Device) -> Result<Mmdit<B>> {
-        let cfg = MmditConfig::tiny_krea2();
-        let mut mmdit = Mmdit::<B>::init(cfg, device);
-        let remapper = KeyRemapper::from_patterns(Mmdit::<B>::key_remap().to_vec()).unwrap();
-        let mut store = SafetensorsStore::from_file(base.join("raw.safetensors"))
-            .remap(remapper)
-            // Bridge BaseLinear's `Plain`/`Quant` enum-variant path segment
-            // (`blocks.0.attn.wq.Plain.weight`) so the checkpoint's
-            // `blocks.0.attn.wq.weight` matches — as `load_module` does.
-            .skip_enum_variants(true)
-            .with_from_adapter(PyTorchToBurnAdapter.chain(CastFloatsAdapter {
-                target: <B::FloatElem as Element>::dtype(),
-            }));
-        let result = mmdit.load_from(&mut store)?;
-        if !result.errors.is_empty() {
-            bail!("load errors: {:?}", result.errors);
+    /// Run this same mode for one arm in a child process, output inherited.
+    fn in_own_process(args: &[String], arm: &str) -> Result<()> {
+        let status = Command::new(std::env::current_exe()?)
+            .args(args)
+            .args(["--arm", arm])
+            .status()?;
+        if !status.success() {
+            println!("{arm}: the process ended with {status}");
         }
-        Ok(mmdit)
+        Ok(())
     }
 
     fn verify_load(base: &Path) -> Result<()> {
         println!("loading on ndarray f32 (reference)...");
-        let cpu: Mmdit<NdArray> = load_mmdit(base, &Default::default())?;
+        let cpu = load_mmdit(base, &device(TRUTH)?)?;
         println!("loading on wgpu f32...");
-        let gpu: Mmdit<Wgpu> = load_mmdit(base, &Default::default())?;
+        let gpu = load_mmdit(base, &device("wgpu-f32")?)?;
 
-        let cpu_snaps = cpu.collect(None, None, false);
-        let gpu_snaps = gpu.collect(None, None, false);
-        assert_eq!(cpu_snaps.len(), gpu_snaps.len());
+        let cpu_tensors = cpu.collect(None, None, false);
+        let gpu_tensors = gpu.collect(None, None, false);
+        assert_eq!(cpu_tensors.len(), gpu_tensors.len());
+        let count = cpu_tensors.len();
         let (mut n_bad, mut n_nan, mut worst, mut worst_path) =
             (0usize, 0usize, 0f32, String::new());
-        for (c, g) in cpu_snaps.iter().zip(gpu_snaps.iter()) {
-            let cpath = c.full_path();
-            assert_eq!(cpath, g.full_path());
-            let cv: Vec<f32> = c.to_data().unwrap().convert::<f32>().into_vec().unwrap();
-            let gv: Vec<f32> = g.to_data().unwrap().convert::<f32>().into_vec().unwrap();
+        for (c, g) in cpu_tensors.into_iter().zip(gpu_tensors) {
+            let path = c.name.clone();
+            assert_eq!(path, g.name);
+            let host = |tensor| {
+                bridge::into_data(tensor)
+                    .unwrap()
+                    .convert::<f32>()
+                    .try_into_vec::<f32>()
+                    .unwrap()
+            };
             let mut tensor_bad = false;
-            for (a, b) in cv.iter().zip(gv.iter()) {
+            for (a, b) in host(c).iter().zip(host(g).iter()) {
                 if !b.is_finite() {
                     n_nan += 1;
                     tensor_bad = true;
@@ -121,7 +116,7 @@ mod run {
                 let d = (a - b).abs();
                 if d > worst {
                     worst = d;
-                    worst_path = cpath.clone();
+                    worst_path = path.clone();
                 }
                 if d > 1e-5 {
                     tensor_bad = true;
@@ -130,155 +125,54 @@ mod run {
             if tensor_bad {
                 n_bad += 1;
                 if n_bad <= 8 {
-                    println!("  CORRUPT: {cpath}");
+                    println!("  CORRUPT: {path}");
                 }
             }
         }
         println!(
-            "\ntensors compared: {}  corrupted: {n_bad}  non-finite elems: {n_nan}  worst |cpu-gpu|: {worst:.3e} ({worst_path})",
-            cpu_snaps.len()
+            "\ntensors compared: {count}  corrupted: {n_bad}  non-finite elems: {n_nan}  worst |cpu-gpu|: {worst:.3e} ({worst_path})",
         );
         Ok(())
     }
 
-    /// Random-init forward+backward on one backend; no file I/O at all.
-    fn no_load_step<AB: AutodiffBackend + QuantBackend>(label: &str) -> Result<()> {
-        no_load_step_on::<AB>(label, r"blocks\.", false)
+    /// Loaded weights with the input tracked, so the input-tracking workaround
+    /// can be verified *numerically* against CPU ground truth, not just for
+    /// finiteness.
+    fn tracked_step(base: &Path, device: &Device, loss_scale: f32) -> Result<Step> {
+        let options = StepOptions {
+            track_input: true,
+            loss_scale,
+            ..StepOptions::default()
+        };
+        tiny_step(base, device, options)
     }
 
-    /// (site path, max |grad A|, max |grad B|) per adapter site.
-    type SiteGrads = Vec<(String, f32, f32)>;
-
-    /// Loaded-weights deterministic step (grad_compare's setup) with the
-    /// input optionally tracked; returns per-site (path, max|dA|, max|dB|)
-    /// so the input-tracking workaround can be verified *numerically*
-    /// against CPU ground truth, not just for finiteness.
-    fn loaded_step<AB: AutodiffBackend + QuantBackend>(
-        base: &Path,
-        input_grad: bool,
-        loss_scale: f32,
-    ) -> Result<(f32, SiteGrads)> {
-        let device = AB::Device::default();
-        let patch = MmditConfig::tiny_krea2().patch;
-        let mmdit: Mmdit<AB> = load_mmdit(base, &device)?;
-        let mmdit = mmdit.no_grad();
-
-        let lora = LoraConfig {
-            rank: 4,
-            alpha: 8.0,
-            dropout: 0.0,
-            targets: vec![TargetSpec {
-                pattern: r"blocks\.".into(),
-                rank: None,
-                alpha: None,
-            }],
+    fn workaround(args: &[String]) -> Result<()> {
+        let arm = |arm: &str, scale: &str| -> Result<Step> {
+            println!("{arm}, input tracked, S={scale}...");
+            let args: Vec<String> = args.iter().cloned().chain([scale.into()]).collect();
+            run_arm(&args, arm)?.with_context(|| format!("{arm} is not in this build"))
         };
-        let sites = mmdit.injectable_sites();
-        let mut set = build_adapters::<AB>(&sites, &lora, &device).expect("valid target patterns");
-        for (i, delta) in set.deltas.iter_mut().enumerate() {
-            let [d_in, rank] = delta.lora_a.weight.dims();
-            let vals: Vec<f32> = det_vals(d_in * rank, 100 + i as u32)
-                .iter()
-                .map(|v| v * 0.05)
-                .collect();
-            delta.lora_a.weight = burn::module::Param::from_tensor(Tensor::from_data(
-                TensorData::new(vals, [d_in, rank]),
-                &device,
-            ));
-        }
-
-        let (b, z, h, w) = (1usize, 4usize, 8usize, 8usize);
-        let latent = Tensor::<AB, 4>::from_data(
-            TensorData::new(det_vals(b * z * h * w, 7), [b, z, h, w]),
-            &device,
-        );
-        let latent = if input_grad {
-            latent.require_grad()
-        } else {
-            latent
-        };
-        let cond = Tensor::<AB, 4>::from_data(
-            TensorData::new(det_vals(16 * 2 * 32, 11), [b, 16, 2, 32]),
-            &device,
-        );
-        let eps = Tensor::<AB, 4>::from_data(
-            TensorData::new(det_vals(b * z * h * w, 13), [b, z, h, w]),
-            &device,
-        );
-        let t_frac = 0.5f32;
-        let xt = latent.clone() * (1.0 - t_frac) + eps.clone() * t_frac;
-        let target = patchify(eps - latent, patch);
-        let img = patchify(xt, patch);
-        let (gh, gw) = (h / patch, w / patch);
-        let pos = krea2_positions::<AB>(16, gh, gw, b, &device);
-        let mask = Tensor::ones([b, 16 + gh * gw], &device);
-        let t = Tensor::<AB, 1>::from_data(TensorData::new(vec![t_frac; b], [b]), &device);
-
-        let pred = mmdit.forward_with_adapters(img, cond, t, pos, mask, &set);
-        let diff = pred - target;
-        let loss = diff.clone().mul(diff).mean();
-        let loss_v: f32 = loss
-            .clone()
-            .into_data()
-            .convert::<f32>()
-            .into_vec::<f32>()
-            .unwrap()[0];
-
-        let s = loss_scale;
-        let grads = GradientsParams::from_grads((loss * s).backward(), &set);
-        let mut out = Vec::new();
-        for (delta, site) in set.deltas.iter().zip(&set.targets) {
-            let m = |id| {
-                grads
-                    .get::<AB::InnerBackend, 2>(id)
-                    .map(|g| {
-                        g.abs()
-                            .max()
-                            .into_data()
-                            .convert::<f32>()
-                            .into_vec::<f32>()
-                            .unwrap()[0]
-                            / s
-                    })
-                    .unwrap_or(f32::NAN)
-            };
-            out.push((
-                site.clone(),
-                m(delta.lora_a.weight.id),
-                m(delta.lora_b.weight.id),
-            ));
-        }
-        out.sort_by(|a, b| a.0.cmp(&b.0));
-        Ok((loss_v, out))
-    }
-
-    fn workaround(base: &Path) -> Result<()> {
-        println!("ndarray f32 (ground truth), input tracked, S=16384...");
-        let (loss_cpu, g_cpu) = loaded_step::<Autodiff<NdArray>>(base, true, 16384.0)?;
-        println!("wgpu f32, input tracked, S=16384...");
-        let (loss_32t, g_32t) = loaded_step::<Autodiff<Wgpu>>(base, true, 16384.0)?;
-        println!("wgpu f16, input tracked, S=16384...");
-        let (loss_16t, g_16t) =
-            loaded_step::<Autodiff<Wgpu<burn::tensor::f16>>>(base, true, 16384.0)?;
-        println!("wgpu f16, input tracked, S=64 (rule out f16 range overflow)...");
-        let (loss_16s, g_16s) = loaded_step::<Autodiff<Wgpu<burn::tensor::f16>>>(base, true, 64.0)?;
+        let cpu = arm(TRUTH, "16384")?;
+        let f32_ = arm("wgpu-f32", "16384")?;
+        let f16 = arm("wgpu-f16", "16384")?;
+        // The smaller scale rules out f16 range overflow.
+        let f16_small = arm("wgpu-f16", "64")?;
 
         println!(
-            "\nloss: cpu={loss_cpu:.6}  wgpu-f32(ig)={loss_32t:.6}  wgpu-f16(ig)={loss_16t:.6}  wgpu-f16(ig,S64)={loss_16s:.6}"
+            "\nloss: cpu={:.6}  wgpu-f32(ig)={:.6}  wgpu-f16(ig)={:.6}  wgpu-f16(ig,S64)={:.6}",
+            cpu.loss, f32_.loss, f16.loss, f16_small.loss
         );
         println!(
             "\n{:24} {:>11} {:>11} {:>11} {:>11} | {:>9} {:>9} {:>9}",
             "site", "B cpu", "B wf32+ig", "B wf16+ig", "B wf16+igS64", "r32", "r16", "r16s"
         );
         let mut bad32 = 0usize;
-        for (((s, _a_c, b_c), (_, _, b_3)), ((_, _, b_t), (_, _, b_s))) in g_cpu
-            .iter()
-            .zip(g_32t.iter())
-            .zip(g_16t.iter().zip(g_16s.iter()))
-        {
+        for (i, (site, _, b_c)) in cpu.sites.iter().enumerate() {
+            let [b_3, b_t, b_s] = [&f32_, &f16, &f16_small].map(|step| step.sites[i].2);
             let (r3, rt, rs) = (b_3 / b_c, b_t / b_c, b_s / b_c);
             println!(
-                "{s:24} {b_c:>11.3e} {b_3:>11.3e} {b_t:>11.3e} {b_s:>11.3e} | {r3:>9.3} {rt:>9.3} {rs:>9.3}"
+                "{site:24} {b_c:>11.3e} {b_3:>11.3e} {b_t:>11.3e} {b_s:>11.3e} | {r3:>9.3} {rt:>9.3} {rs:>9.3}"
             );
             if !r3.is_finite() || (r3 - 1.0).abs() > 0.05 {
                 bad32 += 1;
@@ -295,136 +189,59 @@ mod run {
         Ok(())
     }
 
-    fn no_load_step_on<AB: AutodiffBackend + QuantBackend>(
-        label: &str,
-        pattern: &str,
-        input_grad: bool,
-    ) -> Result<()> {
-        let device = AB::Device::default();
-        AB::seed(&device, 42);
-        let cfg = MmditConfig::tiny_krea2();
-        let patch = cfg.patch;
-        let mmdit = Mmdit::<AB>::init(cfg, &device).no_grad();
-
-        let lora = LoraConfig {
-            rank: 4,
-            alpha: 8.0,
-            dropout: 0.0,
-            targets: vec![TargetSpec {
-                pattern: pattern.into(),
-                rank: None,
-                alpha: None,
-            }],
-        };
-        let sites = mmdit.injectable_sites();
-        let mut set = build_adapters::<AB>(&sites, &lora, &device).expect("valid target patterns");
-        for (i, delta) in set.deltas.iter_mut().enumerate() {
-            let [d_in, rank] = delta.lora_a.weight.dims();
-            let vals: Vec<f32> = det_vals(d_in * rank, 100 + i as u32)
-                .iter()
-                .map(|v| v * 0.05)
-                .collect();
-            delta.lora_a.weight = burn::module::Param::from_tensor(Tensor::from_data(
-                TensorData::new(vals, [d_in, rank]),
-                &device,
-            ));
-        }
-
-        let (b, z, h, w) = (1usize, 4usize, 8usize, 8usize);
-        let latent = Tensor::<AB, 4>::from_data(
-            TensorData::new(det_vals(b * z * h * w, 7), [b, z, h, w]),
-            &device,
-        );
-        let latent = if input_grad {
-            latent.require_grad()
-        } else {
-            latent
-        };
-        let cond = Tensor::<AB, 4>::from_data(
-            TensorData::new(det_vals(16 * 2 * 32, 11), [b, 16, 2, 32]),
-            &device,
-        );
-        let eps = Tensor::<AB, 4>::from_data(
-            TensorData::new(det_vals(b * z * h * w, 13), [b, z, h, w]),
-            &device,
-        );
-        let t_frac = 0.5f32;
-        let xt = latent.clone() * (1.0 - t_frac) + eps.clone() * t_frac;
-        let target = patchify(eps - latent.clone(), patch);
-        let img = patchify(xt, patch);
-        let (gh, gw) = (h / patch, w / patch);
-        let pos = krea2_positions::<AB>(16, gh, gw, b, &device);
-        let mask = Tensor::ones([b, 16 + gh * gw], &device);
-        let t = Tensor::<AB, 1>::from_data(TensorData::new(vec![t_frac; b], [b]), &device);
-
-        let pred = mmdit.forward_with_adapters(img, cond, t, pos, mask, &set);
-        let diff = pred - target;
+    /// Random-init forward+backward on one device; no file I/O at all.
+    fn no_load_step(label: &str, device: &Device, pattern: &str, track_input: bool) {
+        device.seed(42);
+        let mmdit = Mmdit::init(MmditConfig::tiny_krea2(), device).no_grad();
+        let ad = device.clone().autodiff();
+        let set = det_adapters(&mmdit, pattern, &ad);
+        let batch = det_batch(track_input, &ad);
+        let pred = mmdit
+            .forward_with_adapters(batch.img, batch.cond, batch.t, batch.pos, batch.mask, &set);
+        let diff = pred - batch.target;
         let loss = diff.clone().mul(diff).mean();
-        let loss_v: f32 = loss
-            .clone()
-            .into_data()
-            .convert::<f32>()
-            .into_vec::<f32>()
-            .unwrap()[0];
+        let loss_v = loss.clone().into_scalar::<f32>();
 
         const S: f32 = 16384.0;
         let raw = (loss * S).backward();
-        let d_img = if input_grad {
-            match latent.grad(&raw) {
-                Some(g) => {
-                    let m: f32 = g
-                        .abs()
-                        .max()
-                        .into_data()
-                        .convert::<f32>()
-                        .into_vec::<f32>()
-                        .unwrap()[0];
-                    if m.is_finite() {
-                        format!("{m:.3e}")
-                    } else {
-                        "NaN".into()
-                    }
-                }
-                None => "-".into(),
-            }
-        } else {
-            "-".into()
+        let d_img = match batch
+            .latent
+            .is_require_grad()
+            .then(|| batch.latent.grad(&raw))
+        {
+            Some(Some(g)) => finite_or_nan(max_abs(g)),
+            _ => "-".into(),
         };
         let grads = GradientsParams::from_grads(raw, &set);
-        let (mut n_grads, mut n_nan) = (0usize, 0usize);
-        for delta in set.deltas.iter() {
-            for id in [delta.lora_a.weight.id, delta.lora_b.weight.id] {
-                if let Some(g) = grads.get::<AB::InnerBackend, 2>(id) {
-                    n_grads += 1;
-                    let m: f32 = g
-                        .abs()
-                        .max()
-                        .into_data()
-                        .convert::<f32>()
-                        .into_vec::<f32>()
-                        .unwrap()[0];
-                    if !m.is_finite() {
-                        n_nan += 1;
-                    }
-                }
-            }
-        }
+        let largest: Vec<f32> = (set.deltas.iter())
+            .flat_map(|d| [d.lora_a.weight.id, d.lora_b.weight.id])
+            .filter_map(|id| grads.get::<2>(id).map(max_abs))
+            .collect();
         println!(
-            "{label:34} loss={loss_v:>12.6}  loss_finite={:<5}  grads={n_grads}  nan_grads={n_nan}  d/img={d_img}",
-            loss_v.is_finite()
+            "{label:34} loss={loss_v:>12.6}  loss_finite={:<5}  grads={}  nan_grads={}  d/img={d_img}",
+            loss_v.is_finite(),
+            largest.len(),
+            largest.iter().filter(|m| !m.is_finite()).count()
         );
-        Ok(())
+    }
+
+    fn finite_or_nan(value: f32) -> String {
+        if value.is_finite() {
+            format!("{value:.3e}")
+        } else {
+            "NaN".into()
+        }
     }
 
     /// Stage-level localization: loss on each trace stage separately, then
     /// backward to the *inputs* (img/context/t require_grad). The earliest
     /// stage whose input grads NaN bounds the broken op.
-    fn stages<AB: AutodiffBackend + QuantBackend>(label: &str) -> Result<()> {
-        let device = AB::Device::default();
-        AB::seed(&device, 42);
+    fn stages(label: &str, device: &Device) {
+        device.seed(42);
         let cfg = MmditConfig::tiny_krea2();
         let patch = cfg.patch;
-        let mmdit = Mmdit::<AB>::init(cfg, &device).no_grad();
+        let mmdit = Mmdit::init(cfg, device).no_grad();
+        let device = &device.clone().autodiff();
 
         let (b, z, h, w) = (1usize, 4usize, 8usize, 8usize);
         let (gh, gw) = (h / patch, w / patch);
@@ -438,20 +255,20 @@ mod run {
             "output",
         ] {
             // Fresh graph per stage (backward consumes it).
-            let latent = Tensor::<AB, 4>::from_data(
+            let latent = Tensor::<4>::from_data(
                 TensorData::new(det_vals(b * z * h * w, 7), [b, z, h, w]),
-                &device,
+                device,
             );
             let img = patchify(latent, patch).require_grad();
-            let context = Tensor::<AB, 4>::from_data(
+            let context = Tensor::<4>::from_data(
                 TensorData::new(det_vals(16 * 2 * 32, 11), [b, 16, 2, 32]),
-                &device,
+                device,
             )
             .require_grad();
-            let t = Tensor::<AB, 1>::from_data(TensorData::new(vec![0.5f32; b], [b]), &device)
+            let t = Tensor::<1>::from_data(TensorData::new(vec![0.5f32; b], [b]), device)
                 .require_grad();
-            let pos = krea2_positions::<AB>(16, gh, gw, b, &device);
-            let mask = Tensor::ones([b, 16 + gh * gw], &device);
+            let pos = krea2_positions(16, gh, gw, b, device);
+            let mask = Tensor::ones([b, 16 + gh * gw], device);
 
             let trace = mmdit.forward_trace(img.clone(), context.clone(), t.clone(), pos, mask);
             let y = match stage {
@@ -464,102 +281,65 @@ mod run {
             };
             const S: f32 = 16384.0;
             let loss = (y.clone() * y).mean();
-            let loss_v: f32 = loss
-                .clone()
-                .into_data()
-                .convert::<f32>()
-                .into_vec::<f32>()
-                .unwrap()[0];
+            let loss_v = loss.clone().into_scalar::<f32>();
             let grads = (loss * S).backward();
-            let fmt = |m: Option<f32>| match m {
-                None => "-".to_string(),
-                Some(v) if v.is_finite() => format!("{v:.3e}"),
-                Some(_) => "NaN".to_string(),
-            };
-            let g_img = img.grad(&grads).map(|g| max_abs3(g) / S);
-            let g_ctx = context.grad(&grads).map(|g| max_abs4(g) / S);
-            let g_t = t.grad(&grads).map(|g| max_abs1(g) / S);
+            let show = |m: Option<f32>| m.map_or("-".into(), |v| finite_or_nan(v / S));
             println!(
                 "  {stage:16} loss={loss_v:>12.6e}  d/img={:>10}  d/ctx={:>10}  d/t={:>10}",
-                fmt(g_img),
-                fmt(g_ctx),
-                fmt(g_t)
+                show(img.grad(&grads).map(max_abs)),
+                show(context.grad(&grads).map(max_abs)),
+                show(t.grad(&grads).map(max_abs))
             );
         }
-        Ok(())
-    }
-
-    fn max_abs1<Bk: Backend>(t: Tensor<Bk, 1>) -> f32 {
-        t.abs()
-            .max()
-            .into_data()
-            .convert::<f32>()
-            .into_vec::<f32>()
-            .unwrap()[0]
-    }
-    fn max_abs3<Bk: Backend>(t: Tensor<Bk, 3>) -> f32 {
-        t.abs()
-            .max()
-            .into_data()
-            .convert::<f32>()
-            .into_vec::<f32>()
-            .unwrap()[0]
-    }
-    fn max_abs4<Bk: Backend>(t: Tensor<Bk, 4>) -> f32 {
-        t.abs()
-            .max()
-            .into_data()
-            .convert::<f32>()
-            .into_vec::<f32>()
-            .unwrap()[0]
     }
 
     pub fn main() -> Result<()> {
-        let args: Vec<String> = std::env::args().collect();
-        match args.get(1).map(String::as_str) {
-            Some("verify-load") => {
-                let base = PathBuf::from(args.get(2).context("arg 2: bundle dir")?);
-                verify_load(&base)
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        let arm = requested_arm(&args);
+        let bundle = || args.get(1).map(PathBuf::from).context("arg 2: bundle dir");
+        match (args.first().map(String::as_str), arm) {
+            (Some("verify-load"), _) => verify_load(&bundle()?)?,
+            (Some("no-load"), Some(arm)) => no_load_step(arm, &device(arm)?, r"blocks\.", false),
+            (Some("stages"), Some(arm)) => stages(arm, &device(arm)?),
+            (Some("no-load" | "stages"), None) => {
+                for arm in [TRUTH, "wgpu-f16", "wgpu-f32"] {
+                    in_own_process(&args, arm)?;
+                }
             }
-            Some("no-load") => {
-                no_load_step::<Autodiff<NdArray>>("ndarray f32")?;
-                no_load_step::<Autodiff<Wgpu<burn::tensor::f16>>>("wgpu f16")?;
-                no_load_step::<Autodiff<Wgpu>>("wgpu f32")?;
-                Ok(())
-            }
-            Some("stages") => {
-                stages::<Autodiff<NdArray>>("ndarray f32")?;
-                stages::<Autodiff<Wgpu>>("wgpu f32")?;
-                stages::<Autodiff<Wgpu<burn::tensor::f16>>>("wgpu f16")?;
-                Ok(())
-            }
-            Some("adapters") => {
-                for (name, pat) in [
+            // One process on purpose: the observation is that an earlier run
+            // heals a later one.
+            (Some("adapters"), _) => {
+                for (name, pattern) in [
                     ("all", r"blocks\."),
                     ("b0.attn.wq", r"^blocks\.0\.attn\.wq$"),
                     ("b1.attn.wq", r"^blocks\.1\.attn\.wq$"),
                     ("b1.attn.wo", r"^blocks\.1\.attn\.wo$"),
                     ("b1.mlp.down", r"^blocks\.1\.mlp\.down$"),
                 ] {
-                    for ig in [true, false] {
-                        let tag = if ig { "igrad" } else { "     " };
-                        no_load_step_on::<Autodiff<NdArray>>(
-                            &format!("cpu  {tag} {name}"),
-                            pat,
-                            ig,
-                        )?;
-                        no_load_step_on::<Autodiff<Wgpu>>(&format!("wgpu {tag} {name}"), pat, ig)?;
+                    for tracked in [true, false] {
+                        let tag = if tracked { "igrad" } else { "     " };
+                        for (short, arm) in [("cpu ", TRUTH), ("wgpu", "wgpu-f32")] {
+                            let label = format!("{short} {tag} {name}");
+                            no_load_step(&label, &device(arm)?, pattern, tracked);
+                        }
                     }
                 }
-                Ok(())
             }
-            Some("workaround") => {
-                let base = PathBuf::from(args.get(2).context("arg 2: bundle dir")?);
-                workaround(&base)
+            (Some("workaround"), Some(arm)) => {
+                let scale: f32 = args.get(2).context("arg 3: loss scale")?.parse()?;
+                println!(
+                    "{}",
+                    tracked_step(&bundle()?, &device(arm)?, scale)?.to_json()
+                );
+            }
+            (Some("workaround"), None) => {
+                bundle()?;
+                workaround(&args)?;
             }
             _ => bail!(
                 "mode: verify-load <bundle> | no-load | stages | adapters | workaround <bundle>"
             ),
         }
+        Ok(())
     }
 }

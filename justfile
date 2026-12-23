@@ -158,15 +158,15 @@ release-runners:
 lint-wgpu:
     cargo clippy -p loractl-core --all-targets --features wgpu -- -D warnings
 
-# Lint the opt-in candle GPU-backend path (Metal via candle-core; the bf16
-# arm). macOS-ONLY: candle-metal pulls objc2, which refuses to compile on
-# non-Apple platforms — so this recipe is local-only, not mirrored in CI.
-lint-candle:
-    cargo clippy -p loractl-core --all-targets --features candle -- -D warnings
+# Lint the opt-in metal GPU-backend path (native Metal shaders, bf16). Compiles
+# on Linux too; running needs macOS.
+lint-metal:
+    cargo clippy -p loractl-core --all-targets --features metal -- -D warnings
 
 # Lint the opt-in cuda GPU-backend path. Linux/Windows only. Neither nvcc nor a
-# GPU is needed to COMPILE (the CUDA libraries are loaded at run time) and
-# nothing runs; `just test-cuda` runs the smokes on a real GPU.
+# GPU is needed to COMPILE (the CUDA libraries are loaded at run time; the first
+# build downloads a ~320 MB prebuilt LLVM to ~/.local/share/tracel) and nothing
+# runs; `just test-cuda` runs the smokes on a real GPU.
 lint-cuda:
     cargo clippy -p loractl-core --all-targets --features cuda -- -D warnings
 
@@ -418,18 +418,14 @@ residency-matrix *args:
 # deprecate burn-ndarray in favour of burn-flex and asked exactly this, so the
 # answer has to be a measurement rather than a preference.
 #
-# Runs five arms of `examples/cpu_backend_probe.rs` — threading and SIMD are
-# Cargo features, not runtime switches, so each is its own build:
+# Runs five arms of `examples/cpu_backend_probe.rs`. The backend and SIMD are
+# Cargo features; threading is capped at run time:
 #
 #   1. ndarray, 1 thread   (RAYON_NUM_THREADS=1 MATMUL_NUM_THREADS=1)
 #   2. ndarray, all cores  (the config the library ships today)
-#   3. flex, scalar        (--features flex          — what burn's umbrella
-#                           actually gives a default-features=false consumer)
-#   4. flex, rayon         (--features flex-rayon)
-#   5. flex, rayon + SIMD  (--features flex-rayon,flex-simd — flex's own defaults)
-#
-# Arm 3 is not filler: it is the number that shows what the missing `rayon`
-# passthrough costs, which is the point of the upstream issue.
+#   3. flex, 1 thread      (--features flex, RAYON_NUM_THREADS=1)
+#   4. flex, all cores     (--features flex)
+#   5. flex, SIMD          (--features flex-simd)
 #
 # CPU-only and GPU-free, so it runs anywhere — but run it on the 24-core box if
 # the numbers are going anywhere public, since the figures already on burn#5332
@@ -445,16 +441,16 @@ flex-probe *args:
     RAYON_NUM_THREADS=1 MATMUL_NUM_THREADS=1 cargo run --release -p loractl-core --example cpu_backend_probe -- "$@"
     echo "=== arm 2/5: ndarray, all cores ==="
     cargo run --release -p loractl-core --example cpu_backend_probe -- "$@"
-    echo "=== arm 3/5: flex, scalar (no rayon, no simd) ==="
+    echo "=== arm 3/5: flex, single thread ==="
+    RAYON_NUM_THREADS=1 cargo run --release -p loractl-core --features flex --example cpu_backend_probe -- "$@"
+    echo "=== arm 4/5: flex, all cores ==="
     cargo run --release -p loractl-core --features flex --example cpu_backend_probe -- "$@"
-    echo "=== arm 4/5: flex, rayon ==="
-    cargo run --release -p loractl-core --features flex-rayon --example cpu_backend_probe -- "$@"
-    echo "=== arm 5/5: flex, rayon + simd ==="
-    cargo run --release -p loractl-core --features flex-rayon,flex-simd --example cpu_backend_probe -- "$@"
+    echo "=== arm 5/5: flex, all cores + simd ==="
+    cargo run --release -p loractl-core --features flex-simd --example cpu_backend_probe -- "$@"
 
 # Lint the opt-in flex probe path (compiles burn-flex + the probe; nothing runs).
 lint-flex:
-    cargo clippy -p loractl-core --all-targets --features flex-rayon,flex-simd -- -D warnings
+    cargo clippy -p loractl-core --all-targets --features flex-simd -- -D warnings
 
 # #132 retention-ledger validation (offline, ndarray): run both checkpointing
 # arms over the tiny-krea2 fixture with the ledger enabled, then report each.

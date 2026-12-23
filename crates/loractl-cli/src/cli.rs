@@ -15,8 +15,7 @@ use figment::{
 };
 use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
 use loractl_core::{
-    BackendKind, Device, NdArray, Precision, Quant, TaskKind, TrainConfig, TrainEvent, Trainer,
-    select_trainer,
+    BackendKind, Precision, Quant, TaskKind, TrainConfig, TrainEvent, Trainer, select_trainer,
 };
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -288,8 +287,9 @@ struct TrainCmd {
     steps: Option<u64>,
 
     /// Override the compute backend from the config: `ndarray` (default, CPU),
-    /// `wgpu` (GPU — Metal on macOS), `cuda`, or `tch`. GPU backends require the
-    /// matching build feature (e.g. `--features wgpu`), else the run bails.
+    /// `wgpu` (GPU — Metal on macOS), `metal` (macOS, with bf16), `cuda`, or
+    /// `tch`. GPU backends require the matching build feature (e.g.
+    /// `--features wgpu`), else the run bails.
     #[arg(long, value_parser = parse_backend)]
     backend: Option<BackendKind>,
 
@@ -303,8 +303,8 @@ struct TrainCmd {
     #[arg(long, value_parser = parse_task)]
     task: Option<TaskKind>,
 
-    /// Override the float precision from the config: `f32` (default) or
-    /// `f16` (wgpu only — halves resident weight memory; M13).
+    /// Override the float precision from the config: `f32` (default), or `f16`
+    /// (wgpu only) or `bf16` (metal only) to halve resident weight memory (M13).
     #[arg(long, value_parser = parse_precision)]
     precision: Option<Precision>,
 
@@ -1052,20 +1052,15 @@ fn run_with(trainer: &mut dyn Trainer, config: &TrainConfig, bar: &ProgressBar) 
 }
 
 fn sample(cmd: SampleCmd) -> Result<()> {
-    // Inference-only: no autodiff needed, so this is decoupled from
-    // `BurnTrainer`'s internal Autodiff-wrapped backend type. `NdArray`/
-    // `Device` are re-exported from `loractl-core` (rather than depending on
-    // `burn` directly here) so this crate's `Cargo.toml` doesn't track
-    // burn's version/features a second time in lockstep with core's.
-    type B = NdArray;
-    let device: Device<B> = Default::default();
+    // Inference-only and small, so always the CPU device, without autodiff.
+    let device = loractl_core::cpu_device();
 
     let seed = loractl_core::sample::seed_from_prompt(cmd.prompt.as_deref());
     // One core-side call loads AND samples — `sample_adapter` reads the
     // sidecar's task and refuses flow-matching adapters (a velocity net has
     // no classes), so this renderer inherits the fail-fast check instead of
     // having to remember it.
-    let output = loractl_core::sample::sample_adapter::<B>(&cmd.adapter, seed, &device)
+    let output = loractl_core::sample::sample_adapter(&cmd.adapter, seed, &device)
         .with_context(|| format!("sampling from adapter {}", cmd.adapter.display()))?;
 
     println!(

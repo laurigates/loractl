@@ -101,11 +101,14 @@ impl TrainConfig {
     }
 
     /// Reject numeric values that would otherwise be clamped, train in the
-    /// wrong direction, or fail after the model has loaded. Every message
-    /// names the config key. Called by every trainer before any backend work.
+    /// wrong direction, or fail after the model has loaded, and a backend that
+    /// no longer exists. Every message names the config key. Called by every trainer before any backend work.
     ///
     /// `steps: 0` is not an error: the trainers run it as one step.
     pub fn validate(&self) -> anyhow::Result<()> {
+        if self.compute.backend == BackendKind::Candle {
+            anyhow::bail!(CANDLE_REMOVED);
+        }
         self.optim.validate(self.steps)?;
         self.dataset.validate()?;
         self.lora.validate()?;
@@ -875,8 +878,8 @@ impl Default for ResumeConfig {
 /// The enum and its `Deserialize` are **always compiled** — never behind a
 /// `#[cfg]` — so a config naming a backend that this binary was not built with
 /// still parses; the trainer then fails loudly at run time rather than silently
-/// falling back to CPU. Only the dispatch arms in
-/// [`burn_trainer`](crate::burn_trainer) are feature-gated.
+/// falling back to CPU. Only [`compute`](crate::compute), which turns this into
+/// a device, is feature-gated.
 ///
 /// `ndarray` is the always-available CPU backend and the default, which is what
 /// keeps `cargo test` / CI offline and GPU-free.
@@ -888,9 +891,11 @@ pub enum BackendKind {
     Ndarray,
     /// wgpu (Metal on macOS, Vulkan/DX12 elsewhere). Requires `--features wgpu`.
     Wgpu,
-    /// candle-core (Metal kernels on macOS) — an independent kernel stack
-    /// from wgpu/cubecl, and the only backend offering **bf16** on Metal.
-    /// Requires `--features candle`.
+    /// Metal through native MSL shaders, the only backend with **bf16**.
+    /// macOS only. Requires `--features metal`.
+    Metal,
+    /// Removed with burn 0.22. Still parsed, so that an old config gets an error
+    /// naming `metal` from [`TrainConfig::validate`].
     Candle,
     /// CUDA (NVIDIA). Requires `--features cuda`; not runnable on macOS.
     Cuda,
@@ -908,11 +913,12 @@ impl FromStr for BackendKind {
         match s.to_ascii_lowercase().as_str() {
             "ndarray" => Ok(Self::Ndarray),
             "wgpu" => Ok(Self::Wgpu),
+            "metal" => Ok(Self::Metal),
             "candle" => Ok(Self::Candle),
             "cuda" => Ok(Self::Cuda),
             "tch" | "libtorch" => Ok(Self::Tch),
             other => Err(format!(
-                "unknown backend {other:?} (ndarray|wgpu|candle|cuda|tch)"
+                "unknown backend {other:?} (ndarray|wgpu|metal|cuda|tch)"
             )),
         }
     }
@@ -939,8 +945,9 @@ impl<'de> Deserialize<'de> for BackendKind {
 ///
 /// `F16` halves the resident weight memory — the knob that fits the ~12B
 /// Krea 2 base (~49 GB in f32, ~24.6 GB in f16) on a 48 GiB host. Only the
-/// wgpu backend supports it (Metal/Vulkan f16 kernels); selecting `F16` on
-/// any other backend fails loudly, never a silent fallback — the M7 rule.
+/// wgpu backend supports it (Metal/Vulkan f16 kernels), and only the metal
+/// backend supports `Bf16`; any other combination fails loudly, never a silent
+/// fallback — the M7 rule.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Precision {
@@ -950,7 +957,7 @@ pub enum Precision {
     /// Half precision (wgpu only).
     F16,
     /// bfloat16 — f32's exponent range in 16 bits, the dtype most modern
-    /// checkpoints ship in (candle backend only; Metal via candle-core).
+    /// checkpoints ship in (metal backend only).
     Bf16,
 }
 
@@ -1000,8 +1007,8 @@ impl<'de> Deserialize<'de> for Precision {
 /// Like [`Precision`], the enum and its `Deserialize` are **always compiled**
 /// and route through `FromStr`; the diffusion trainer's guard matrix restricts
 /// both quant modes to the numerically-validated `(ndarray, f32)` /
-/// `(cuda, f32)` combos and fails loudly everywhere else (wgpu is untested,
-/// candle/tch have no quant q-ops) — never a silent fallback.
+/// `(cuda, f32)` combos and fails loudly everywhere else (wgpu and metal are
+/// untested, tch has no quant q-ops) — never a silent fallback.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Quant {
@@ -1056,6 +1063,11 @@ impl<'de> Deserialize<'de> for Quant {
 /// pins are activations, not weight dequants. This knob bounds the transient
 /// dequant buffer; it is not a peak lever.
 pub const DEFAULT_DEQUANT_CHUNK_MIB: u32 = 512;
+
+/// The error for a config that still selects candle.
+pub(crate) const CANDLE_REMOVED: &str = "compute.backend: candle was removed, because burn 0.22 has no candle backend. Use \
+     `compute.backend: metal` instead (built with `--features metal` on macOS), which \
+     takes the same `compute.precision: bf16`";
 
 /// Compute backend + device selection.
 ///

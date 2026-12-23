@@ -1,0 +1,195 @@
+//! `compute.*` config to burn [`Device`]: the one place a backend is named.
+//!
+//! burn 0.22 keeps the backend on the device instead of in the tensor type, so
+//! selecting a backend is constructing a value. A backend whose cargo feature
+//! is absent has no constructor, hence the `cfg` pairs below: the missing arm
+//! is an error, never a fallback to the CPU.
+//!
+//! `Device::default()` is not used in this crate (`tests/device_defaults.rs`):
+//! it means the best compiled backend, CUDA first and without autodiff, not the
+//! one the config selected.
+
+use crate::config::{BackendKind, CANDLE_REMOVED, ComputeConfig, Precision};
+use anyhow::{Result, anyhow, bail};
+use burn::tensor::{Device, FloatDType};
+
+/// The always-available CPU device: the dataset encode, `sample`, and tests.
+#[allow(deprecated)] // ndarray stays the CPU backend until #226 decides on flex
+pub fn cpu_device() -> Device {
+    Device::ndarray()
+}
+
+/// Resolve `compute.backend` and `compute.device` to a device without autodiff,
+/// with `compute.precision` as its default float dtype.
+///
+/// burn fixes that dtype for the life of the process at the first tensor
+/// created on the device, so a second run at another precision on the same
+/// device (possible inside one `loractl-api`) is an error here.
+pub fn resolve_device(compute: &ComputeConfig) -> Result<Device> {
+    check_precision(compute)?;
+    with_precision(select_device(compute)?, compute.precision)
+}
+
+/// Is this binary able to run `compute` at all? Touches no hardware.
+pub(crate) fn validate(compute: &ComputeConfig) -> Result<()> {
+    check_precision(compute)?;
+    select_device(compute).map(drop)
+}
+
+/// Refuse the precisions a backend cannot train at.
+fn check_precision(compute: &ComputeConfig) -> Result<()> {
+    let precision = compute.precision;
+    match (compute.backend, precision) {
+        (_, Precision::F32)
+        | (BackendKind::Wgpu, Precision::F16)
+        | (BackendKind::Metal, Precision::Bf16) => Ok(()),
+        (BackendKind::Candle, _) => bail!(CANDLE_REMOVED),
+        (BackendKind::Metal, Precision::F16) => bail!(
+            "compute.precision = f16 is not wired on the metal backend; use bf16 (same \
+             memory, f32-like range) or f32"
+        ),
+        // burn's f16 autodiff produced exactly-zero adapter gradients on the
+        // RTX 4090 under burn 0.21 (tracel-ai/burn#5162,
+        // examples/grad_compare.rs). Not re-measured on 0.22.
+        (BackendKind::Cuda, _) => bail!(
+            "compute.precision = {precision:?} is not supported on the cuda backend — burn's \
+             non-f32 autodiff is broken on cuda (exactly-zero adapter gradients, \
+             tracel-ai/burn#5162); set compute.precision to f32"
+        ),
+        (backend, Precision::F16) => bail!(
+            "compute.precision = f16 is only supported on the wgpu backend (selected \
+             backend: {backend:?}); set compute.precision to f32 or switch \
+             compute.backend to wgpu"
+        ),
+        (backend, Precision::Bf16) => bail!(
+            "compute.precision = bf16 is only supported on the metal backend (selected \
+             backend: {backend:?}); set compute.precision to f32 or switch \
+             compute.backend to metal"
+        ),
+    }
+}
+
+/// The device `compute.backend` and `compute.device` name.
+fn select_device(compute: &ComputeConfig) -> Result<Device> {
+    Ok(match compute.backend {
+        BackendKind::Ndarray => cpu_device(),
+        #[cfg(feature = "wgpu")]
+        BackendKind::Wgpu => Device::wgpu(gpu_kind(compute.device)),
+        #[cfg(not(feature = "wgpu"))]
+        BackendKind::Wgpu => bail!(
+            "config selected the 'wgpu' backend but this binary was built without it; \
+             rebuild with `--features wgpu` (Metal on macOS, Vulkan/DX12 elsewhere)"
+        ),
+        #[cfg(feature = "metal")]
+        BackendKind::Metal => Device::metal(gpu_kind(compute.device)),
+        #[cfg(not(feature = "metal"))]
+        BackendKind::Metal => bail!(
+            "config selected the 'metal' backend but this binary was built without it; \
+             rebuild with `--features metal` on macOS"
+        ),
+        #[cfg(feature = "cuda")]
+        BackendKind::Cuda => Device::cuda(compute.device),
+        #[cfg(not(feature = "cuda"))]
+        BackendKind::Cuda => bail!(
+            "config selected the 'cuda' backend but this binary was built without it; \
+             rebuild with `--features cuda` on a Linux+NVIDIA host. cuda is not \
+             runnable on macOS"
+        ),
+        #[cfg(feature = "tch")]
+        #[allow(deprecated)]
+        BackendKind::Tch => Device::libtorch_cuda(compute.device),
+        #[cfg(not(feature = "tch"))]
+        BackendKind::Tch => bail!(
+            "config selected the 'tch' backend but this binary was built without it; \
+             rebuild with `--features tch` (a linked libtorch binary is required)"
+        ),
+        BackendKind::Candle => bail!(CANDLE_REMOVED),
+    })
+}
+
+/// The wgpu/Metal device for a config index. 0 is the adapter wgpu selects.
+#[cfg(feature = "wgpu")]
+fn gpu_kind(index: usize) -> burn::tensor::DeviceKind {
+    use burn::tensor::DeviceKind;
+    match index {
+        0 => DeviceKind::DefaultDevice,
+        index => DeviceKind::DiscreteGpu(index),
+    }
+}
+
+/// Make `precision` the default float dtype of `device`.
+fn with_precision(mut device: Device, precision: Precision) -> Result<Device> {
+    let want = match precision {
+        Precision::F32 => FloatDType::F32,
+        Precision::F16 => FloatDType::F16,
+        Precision::Bf16 => FloatDType::BF16,
+    };
+    let current = device.settings().float_dtype;
+    if current != want {
+        device.configure(want).map_err(|err| {
+            anyhow!(
+                "compute.precision {want:?} cannot be used on {device:?}, which is set to \
+                 {current:?}. A process fixes a device's precision at its first tensor, so \
+                 a run at another one needs a new process: {err}"
+            )
+        })?;
+    }
+    Ok(device)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use burn::tensor::Tensor;
+
+    /// The device's dtype is process-wide, so this shares the CPU device with
+    /// every other test in the binary and must leave it at f32.
+    #[test]
+    fn a_second_precision_on_a_used_device_is_refused_by_name() {
+        let compute = ComputeConfig::default();
+        let device = resolve_device(&compute).expect("f32 on the CPU");
+        let one = Tensor::<1>::ones([1], &device);
+        assert_eq!(one.dtype(), burn::tensor::DType::F32);
+
+        let err = with_precision(cpu_device(), Precision::F16)
+            .expect_err("the device is fixed at f32 by now")
+            .to_string();
+        assert!(err.contains("F16") && err.contains("F32"), "{err}");
+        resolve_device(&compute).expect("the first precision still resolves");
+    }
+
+    #[test]
+    fn only_the_wired_precisions_pass() {
+        let check = |backend, precision| {
+            check_precision(&ComputeConfig {
+                backend,
+                precision,
+                ..ComputeConfig::default()
+            })
+        };
+        use BackendKind::*;
+        for backend in [Ndarray, Wgpu, Metal, Cuda, Tch] {
+            check(backend, Precision::F32).expect("f32 runs everywhere");
+            let f16 = check(backend, Precision::F16);
+            assert_eq!(f16.is_ok(), backend == Wgpu, "f16 on {backend:?}: {f16:?}");
+            let bf16 = check(backend, Precision::Bf16);
+            assert_eq!(
+                bf16.is_ok(),
+                backend == Metal,
+                "bf16 on {backend:?}: {bf16:?}"
+            );
+        }
+    }
+
+    #[cfg(not(feature = "metal"))]
+    #[test]
+    fn a_backend_that_was_not_compiled_in_is_named_with_its_feature() {
+        let err = validate(&ComputeConfig {
+            backend: BackendKind::Metal,
+            ..ComputeConfig::default()
+        })
+        .expect_err("metal is not in this build")
+        .to_string();
+        assert!(err.contains("--features metal"), "{err}");
+    }
+}

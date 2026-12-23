@@ -5,13 +5,13 @@
 //! run executes on a GPU backend selected from config" and violate the
 //! project's fail-fast rule). These cases run offline on the default (ndarray)
 //! feature set, so they execute in CI and pin the `#[cfg(not(feature = ...))]
-//! => bail!` arms in `burn_trainer.rs` cheaply, without any GPU.
+//! => bail!` arms in `compute.rs` cheaply, without any GPU.
 
 use loractl_core::config::{
     BackendKind, BucketMode, ComputeConfig, DatasetConfig, LoraConfig, OptimConfig, OutputConfig,
-    TaskKind,
+    Precision, TaskKind,
 };
-use loractl_core::{BurnTrainer, TrainConfig, Trainer};
+use loractl_core::{BurnTrainer, DiffusionTrainer, TrainConfig, Trainer};
 use std::path::PathBuf;
 
 /// A minimal synthetic-demo config with the compute backend overridden. Kept
@@ -120,4 +120,23 @@ fn backend_deserialize_matches_the_cli_vocabulary() {
         serde_json::from_value::<BackendKind>(serde_json::Value::String("bogus".into())).is_err(),
         "an unknown backend spelling must be a clear error"
     );
+}
+
+/// A config written for the removed candle backend still parses, and both
+/// trainers refuse it with the replacement, whatever else it sets.
+#[test]
+fn a_candle_config_is_refused_with_the_metal_replacement() {
+    let backend: BackendKind =
+        serde_json::from_value(serde_json::Value::String("candle".into())).expect("still parses");
+    for precision in [Precision::F32, Precision::Bf16] {
+        let mut config = cfg(backend);
+        config.compute.precision = precision;
+        for err in [
+            BurnTrainer.train(&config, &mut |_| {}),
+            DiffusionTrainer.train(&config, &mut |_| {}),
+        ] {
+            let message = format!("{:#}", err.expect_err("candle is gone"));
+            assert!(message.contains("backend: metal"), "{message}");
+        }
+    }
 }

@@ -67,11 +67,11 @@
 
 use crate::adapters::{LoraAdapters, LoraSite};
 use crate::config::{DEFAULT_DEQUANT_CHUNK_MIB, ModelVariant};
-use crate::quant::{QUANT_BLOCK, QuantBackend, quantize_linear_weight_chunked};
+use crate::quant::{QUANT_BLOCK, quantize_linear_weight_chunked};
 use burn::module::{Module, Param};
 use burn::nn::{Gelu, Linear, LinearConfig};
+use burn::tensor::Device;
 use burn::tensor::activation::{sigmoid, silu, softmax};
-use burn::tensor::backend::Backend;
 use burn::tensor::quantization::QuantValue;
 use burn::tensor::{DType, Tensor, TensorData};
 
@@ -279,13 +279,13 @@ impl MmditConfig {
 /// zero-initialized `scale` parameter (matching the checkpoint's `…scale`
 /// keys).
 #[derive(Module, Debug)]
-pub struct ZRmsNorm<B: Backend> {
+pub struct ZRmsNorm {
     /// Zero-centered per-channel gain over the last dimension.
-    pub scale: Param<Tensor<B, 1>>,
+    pub scale: Param<Tensor<1>>,
 }
 
-impl<B: Backend> ZRmsNorm<B> {
-    fn init(dim: usize, device: &B::Device) -> Self {
+impl ZRmsNorm {
+    fn init(dim: usize, device: &Device) -> Self {
         Self {
             scale: Param::from_tensor(Tensor::zeros([dim], device)),
         }
@@ -299,12 +299,12 @@ impl<B: Backend> ZRmsNorm<B> {
     /// (observed ~600 post-projection on real Krea-2-Raw), so the input is
     /// scaled down by a constant first — `x/√(mean(x²)+ε) ≡
     /// (x/c)/√(mean((x/c)²)+ε/c²)` — keeping every intermediate
-    /// representable. Deliberately NOT computed via f32 casts: burn 0.21's
-    /// wgpu **f32** kernels are the numerically broken ones on this
-    /// platform (NaN/corruption; see `examples/grad_compare.rs`), while the
-    /// f16 kernels verify against CPU ground truth. The f32/f64 path is the
+    /// representable. Deliberately NOT computed via f32 casts: on burn 0.21 the
+    /// wgpu **f32** kernels were the numerically broken ones on Metal
+    /// (NaN/corruption; see `examples/grad_compare.rs`), while the f16 kernels
+    /// verified against CPU ground truth. The f32/f64 path is the
     /// literal formula, byte-identical to the parity goldens.
-    pub fn forward<const D: usize>(&self, x: Tensor<B, D>) -> Tensor<B, D> {
+    pub fn forward<const D: usize>(&self, x: Tensor<D>) -> Tensor<D> {
         let gain = (self.scale.val() + 1.0).unsqueeze::<D>();
         if x.dtype() == DType::F16 {
             // Constant-inner-scale variance — exact algebra
@@ -317,9 +317,8 @@ impl<B: Backend> ZRmsNorm<B> {
             // NaN'd under loss scaling). ε is raised to the smallest
             // f16 NORMAL value: the true 1e-5 is subnormal, and GPU
             // flush-to-zero would turn an all-zero row's `0/√(0+ε)` into
-            // 0/0 = NaN. Deliberately not an f32-cast island: burn 0.21's
-            // wgpu f32 kernels are the broken ones on this platform (see
-            // `examples/grad_compare.rs`).
+            // 0/0 = NaN. Not an f32-cast island, for the reason in the doc
+            // comment above.
             const C: f32 = 16.0;
             let variance = (x.clone() / C).powi_scalar(2).mean_dim(D - 1) * (C * C);
             x / (variance + 6.1e-5).sqrt() * gain
@@ -332,35 +331,34 @@ impl<B: Backend> ZRmsNorm<B> {
 
 /// The q/k pre-RoPE norms (`QKNorm`), each over `head_dim`.
 #[derive(Module, Debug)]
-pub struct QkNorm<B: Backend> {
+pub struct QkNorm {
     /// Query norm.
-    pub qnorm: ZRmsNorm<B>,
+    pub qnorm: ZRmsNorm,
     /// Key norm.
-    pub knorm: ZRmsNorm<B>,
+    pub knorm: ZRmsNorm,
 }
 
 /// Per-token RoPE tables: `(cos, sin)`, each `[b, l, head_dim / 2]`, built
 /// from 3-axis integer positions with per-axis frequency bands (computed in
 /// f64, like the reference).
-pub struct RopeTables<B: Backend> {
+pub struct RopeTables {
     /// Cosine table.
-    pub cos: Tensor<B, 3>,
+    pub cos: Tensor<3>,
     /// Sine table.
-    pub sin: Tensor<B, 3>,
+    pub sin: Tensor<3>,
 }
 
 /// Build [`RopeTables`] from positions `[b, l, 3]` for a head dim split
 /// across [`MmditConfig::rope_axes`].
-pub fn rope_tables<B: Backend>(
-    pos: Tensor<B, 3>,
-    head_dim: usize,
-    theta: f64,
-    device: &B::Device,
-) -> RopeTables<B> {
+pub fn rope_tables(pos: Tensor<3>, head_dim: usize, theta: f64, device: &Device) -> RopeTables {
     let [b, l, three] = pos.dims();
     assert_eq!(three, 3, "positions carry 3 axes");
     let axes = MmditConfig::rope_axes(head_dim);
-    let pos: Vec<f32> = pos.into_data().convert::<f32>().into_vec::<f32>().unwrap();
+    let pos: Vec<f32> = pos
+        .into_data()
+        .convert::<f32>()
+        .try_into_vec::<f32>()
+        .unwrap();
 
     let half = head_dim / 2;
     let mut cos = Vec::with_capacity(b * l * half);
@@ -384,7 +382,7 @@ pub fn rope_tables<B: Backend>(
 
 /// Apply consecutive-pair rotation RoPE to `[b, heads, l, head_dim]`:
 /// for each pair `(x₀, x₁)`, `x₀' = cos·x₀ − sin·x₁`, `x₁' = sin·x₀ + cos·x₁`.
-fn apply_rope<B: Backend>(x: Tensor<B, 4>, tables: &RopeTables<B>) -> Tensor<B, 4> {
+fn apply_rope(x: Tensor<4>, tables: &RopeTables) -> Tensor<4> {
     let [b, h, l, hd] = x.dims();
     let half = hd / 2;
     let pairs = x.reshape([b, h, l, half, 2]);
@@ -411,7 +409,7 @@ fn apply_rope<B: Backend>(x: Tensor<B, 4>, tables: &RopeTables<B>) -> Tensor<B, 
 /// and [`BaseLinear::forward`] restores `x·W` as `x · dequant(wq)ᵀ`, so a
 /// quantized site equals its plain twin up to the scheme's quant error.
 #[derive(Module, Debug)]
-pub struct QuantLinear<B: Backend> {
+pub struct QuantLinear {
     /// Frozen quantized weight in FILE layout `[d_out, d_in]` (`QFloat`
     /// primitives; never transposed, never receives a gradient — the quant op
     /// treats it as a constant), stored as **row chunks along `d_out`** that
@@ -422,19 +420,18 @@ pub struct QuantLinear<B: Backend> {
     /// pre-#128 unchunked layout). Chunking caps the per-matmul f32 dequant
     /// transient — forward and backward — at one chunk instead of one full
     /// weight (the ADR-0005 backward working-set fix).
-    pub weight: Vec<Param<Tensor<B, 2>>>,
+    pub weight: Vec<Param<Tensor<2>>>,
     /// Optional bias `[d_out]`, kept in full precision (never quantized).
-    pub bias: Option<Param<Tensor<B, 1>>>,
+    pub bias: Option<Param<Tensor<1>>>,
 }
 
-impl<B: Backend> QuantLinear<B> {
+impl QuantLinear {
     /// Dequantize every row chunk and concatenate back into the full
     /// `[d_out, d_in]` f32 weight. **Diagnostics only** (e.g. the dequant-error
     /// sampling in `examples/quant_probe.rs`) — it materializes exactly the
     /// full-weight f32 transient the chunked forward exists to avoid.
-    pub fn dequantized_weight(&self) -> Tensor<B, 2> {
-        let mut chunks: Vec<Tensor<B, 2>> =
-            self.weight.iter().map(|w| w.val().dequantize()).collect();
+    pub fn dequantized_weight(&self) -> Tensor<2> {
+        let mut chunks: Vec<Tensor<2>> = self.weight.iter().map(|w| w.val().dequantize()).collect();
         if chunks.len() == 1 {
             chunks.pop().expect("QuantLinear holds at least one chunk")
         } else {
@@ -449,19 +446,19 @@ impl<B: Backend> QuantLinear<B> {
 /// *this* output at [`site`], unaffected by which arm is active — quantizing
 /// the base does not disturb the attach seam.
 #[derive(Module, Debug)]
-pub enum BaseLinear<B: Backend> {
+pub enum BaseLinear {
     /// The plain, full-precision loaded linear.
-    Plain(Linear<B>),
+    Plain(Linear),
     /// A quantized frozen linear (the memory knob for the ~12B base — int8 or
     /// int4).
-    Quant(QuantLinear<B>),
+    Quant(QuantLinear),
 }
 
-impl<B: Backend> BaseLinear<B> {
+impl BaseLinear {
     /// The inner plain [`Linear`], for tests/diagnostics that read the base
     /// weight directly. Panics on the `Quant` arm — a low-traffic accessor,
     /// not a hot path.
-    pub fn as_plain(&self) -> &Linear<B> {
+    pub fn as_plain(&self) -> &Linear {
         match self {
             BaseLinear::Plain(lin) => lin,
             BaseLinear::Quant(_) => {
@@ -471,7 +468,7 @@ impl<B: Backend> BaseLinear<B> {
     }
 }
 
-impl<B: QuantBackend> BaseLinear<B> {
+impl BaseLinear {
     /// Forward through whichever arm is active — a numerical drop-in for
     /// [`Linear::forward`] up to the scheme's quant error. `Plain` delegates
     /// directly;
@@ -480,7 +477,7 @@ impl<B: QuantBackend> BaseLinear<B> {
     /// [`quant_matmul_t`](crate::quant::QuantBackend::quant_matmul_t)
     /// (`x · dequant(wq)ᵀ`), adds the broadcast bias, and reshapes back with
     /// `d_out` as the last dimension.
-    pub fn forward<const D: usize>(&self, x: Tensor<B, D>) -> Tensor<B, D> {
+    pub fn forward<const D: usize>(&self, x: Tensor<D>) -> Tensor<D> {
         match self {
             BaseLinear::Plain(lin) => lin.forward(x),
             BaseLinear::Quant(q) => {
@@ -496,14 +493,14 @@ impl<B: QuantBackend> BaseLinear<B> {
                 // the output dim — chunks concatenate along d_out in order.
                 let mut y = if let [only] = q.weight.as_slice() {
                     let wq = only.val(); // file layout [d_out, d_in]
-                    B::quant_matmul_t(x2, &wq) // [n, d_out]
+                    crate::quant::quant_matmul_t(x2, &wq) // [n, d_out]
                 } else {
-                    let ys: Vec<Tensor<B, 2>> = q
+                    let ys: Vec<Tensor<2>> = q
                         .weight
                         .iter()
                         .map(|w| {
                             let wq = w.val(); // [rows_i, d_in]
-                            B::quant_matmul_t(x2.clone(), &wq) // [n, rows_i]
+                            crate::quant::quant_matmul_t(x2.clone(), &wq) // [n, rows_i]
                         })
                         .collect();
                     Tensor::cat(ys, 1) // [n, d_out]
@@ -523,12 +520,12 @@ impl<B: QuantBackend> BaseLinear<B> {
 /// `path` (the M6 attach seam; `None` is the plain loaded forward). `base`
 /// carries whichever precision the frozen weight has — the seam is identical
 /// for [`BaseLinear::Plain`] and [`BaseLinear::Quant`].
-fn site<B: QuantBackend, const D: usize>(
-    adapters: Option<&LoraAdapters<B>>,
+fn site<const D: usize>(
+    adapters: Option<&LoraAdapters>,
     path: &str,
-    base: &BaseLinear<B>,
-    x: Tensor<B, D>,
-) -> Tensor<B, D> {
+    base: &BaseLinear,
+    x: Tensor<D>,
+) -> Tensor<D> {
     match adapters {
         Some(a) => a.apply(path, x.clone(), base.forward(x)),
         None => base.forward(x),
@@ -537,19 +534,19 @@ fn site<B: QuantBackend, const D: usize>(
 
 /// The gated-sigmoid GQA attention (`mmdit.py`'s `Attention`).
 #[derive(Module, Debug)]
-pub struct MmditAttention<B: Backend> {
+pub struct MmditAttention {
     /// Query projection.
-    pub wq: BaseLinear<B>,
+    pub wq: BaseLinear,
     /// Key projection (KV heads wide).
-    pub wk: BaseLinear<B>,
+    pub wk: BaseLinear,
     /// Value projection (KV heads wide).
-    pub wv: BaseLinear<B>,
+    pub wv: BaseLinear,
     /// The sigmoid gate projection (`dim → dim`), from the block input.
-    pub gate: BaseLinear<B>,
+    pub gate: BaseLinear,
     /// Output projection.
-    pub wo: BaseLinear<B>,
+    pub wo: BaseLinear,
     /// Pre-RoPE q/k norms.
-    pub qknorm: QkNorm<B>,
+    pub qknorm: QkNorm,
     /// Query-head count.
     #[module(skip)]
     pub heads: usize,
@@ -558,8 +555,8 @@ pub struct MmditAttention<B: Backend> {
     pub kvheads: usize,
 }
 
-impl<B: Backend> MmditAttention<B> {
-    fn init(dim: usize, heads: usize, kvheads: usize, device: &B::Device) -> Self {
+impl MmditAttention {
+    fn init(dim: usize, heads: usize, kvheads: usize, device: &Device) -> Self {
         let head_dim = dim / heads;
         let lin = |d_in: usize, d_out: usize| {
             BaseLinear::Plain(LinearConfig::new(d_in, d_out).with_bias(false).init(device))
@@ -580,23 +577,23 @@ impl<B: Backend> MmditAttention<B> {
     }
 }
 
-impl<B: QuantBackend> MmditAttention<B> {
+impl MmditAttention {
     /// `x` is `[b, l, dim]`; `rope` is `None` in the text-fusion blocks;
     /// `mask` the additive `[b, 1, l, l]` attention mask. `adapters`/`prefix`
     /// route the projections through injected LoRA deltas.
     fn forward(
         &self,
-        x: Tensor<B, 3>,
-        rope: Option<&RopeTables<B>>,
-        mask: Option<Tensor<B, 4>>,
-        adapters: Option<&LoraAdapters<B>>,
+        x: Tensor<3>,
+        rope: Option<&RopeTables>,
+        mask: Option<Tensor<4>>,
+        adapters: Option<&LoraAdapters>,
         prefix: &str,
-    ) -> Tensor<B, 3> {
+    ) -> Tensor<3> {
         let [b, l, dim] = x.dims();
         let (heads, kv) = (self.heads, self.kvheads);
         let hd = dim / heads;
 
-        let split = |t: Tensor<B, 3>, n: usize| t.reshape([b, l, n, hd]).swap_dims(1, 2);
+        let split = |t: Tensor<3>, n: usize| t.reshape([b, l, n, hd]).swap_dims(1, 2);
         let q = split(
             site(adapters, &format!("{prefix}.wq"), &self.wq, x.clone()),
             heads,
@@ -620,7 +617,7 @@ impl<B: QuantBackend> MmditAttention<B> {
 
         // GQA: repeat KV heads over their query groups (HF repeat_kv order).
         let groups = heads / kv;
-        let expand_kv = |t: Tensor<B, 4>| {
+        let expand_kv = |t: Tensor<4>| {
             t.reshape([b, kv, 1, l, hd])
                 .expand([b, kv, groups, l, hd])
                 .reshape([b, heads, l, hd])
@@ -633,9 +630,9 @@ impl<B: QuantBackend> MmditAttention<B> {
         // products ~3.6e5 > f16 max), so both operands are pre-scaled down
         // and the score rescaled after the reduction — the TRUE scores
         // (observed ≤ ~800 on the real model) fit f16 comfortably; only the
-        // intermediates don't. Deliberately NOT an f32-cast island: burn
-        // 0.21's wgpu f32 kernels are the broken ones on this platform (see
-        // `examples/grad_compare.rs`), while all-f16 gradients verify
+        // intermediates don't. Deliberately NOT an f32-cast island: on burn
+        // 0.21 the wgpu f32 kernels were the broken ones on Metal (see
+        // `examples/grad_compare.rs`), while all-f16 gradients verified
         // against CPU ground truth. The softmaxed weights are ≤ 1 and the
         // value mix is convex (bounded by max |v|), so the ctx matmul needs
         // no treatment. f32/f64 backends take the literal formula,
@@ -668,17 +665,17 @@ impl<B: QuantBackend> MmditAttention<B> {
 /// The SwiGLU feed-forward (`down(silu(gate(x)) · up(x))`), inner width per
 /// [`MmditConfig::swiglu_dim`].
 #[derive(Module, Debug)]
-pub struct SwiGlu<B: Backend> {
+pub struct SwiGlu {
     /// Gate projection.
-    pub gate: BaseLinear<B>,
+    pub gate: BaseLinear,
     /// Up projection.
-    pub up: BaseLinear<B>,
+    pub up: BaseLinear,
     /// Down projection.
-    pub down: BaseLinear<B>,
+    pub down: BaseLinear,
 }
 
-impl<B: Backend> SwiGlu<B> {
-    fn init(features: usize, multiplier: usize, device: &B::Device) -> Self {
+impl SwiGlu {
+    fn init(features: usize, multiplier: usize, device: &Device) -> Self {
         let inner = MmditConfig::swiglu_dim(features, multiplier);
         let lin = |d_in: usize, d_out: usize| {
             BaseLinear::Plain(LinearConfig::new(d_in, d_out).with_bias(false).init(device))
@@ -691,13 +688,8 @@ impl<B: Backend> SwiGlu<B> {
     }
 }
 
-impl<B: QuantBackend> SwiGlu<B> {
-    fn forward(
-        &self,
-        x: Tensor<B, 3>,
-        adapters: Option<&LoraAdapters<B>>,
-        prefix: &str,
-    ) -> Tensor<B, 3> {
+impl SwiGlu {
+    fn forward(&self, x: Tensor<3>, adapters: Option<&LoraAdapters>, prefix: &str) -> Tensor<3> {
         let gated = silu(site(
             adapters,
             &format!("{prefix}.gate"),
@@ -711,15 +703,15 @@ impl<B: QuantBackend> SwiGlu<B> {
 /// The per-block learned modulation bias: `tvec + lin`, chunked into
 /// pre/post scale, shift, gate (each `[b, 1, features]`).
 #[derive(Module, Debug)]
-pub struct DoubleSharedModulation<B: Backend> {
+pub struct DoubleSharedModulation {
     /// The learned bias, `[6 · features]`, zero-initialized (the checkpoint's
     /// `blocks.N.mod.lin` — `mod` is a Rust keyword, remapped at load).
-    pub lin: Param<Tensor<B, 1>>,
+    pub lin: Param<Tensor<1>>,
 }
 
-impl<B: Backend> DoubleSharedModulation<B> {
+impl DoubleSharedModulation {
     /// `tvec` is `[b, 1, 6 · features]` → six `[b, 1, features]` chunks.
-    fn forward(&self, tvec: Tensor<B, 3>) -> [Tensor<B, 3>; 6] {
+    fn forward(&self, tvec: Tensor<3>) -> [Tensor<3>; 6] {
         let f = self.lin.dims()[0] / 6;
         let out = tvec + self.lin.val().unsqueeze::<3>();
         core::array::from_fn(|i| out.clone().narrow(2, i * f, f))
@@ -728,14 +720,14 @@ impl<B: Backend> DoubleSharedModulation<B> {
 
 /// The output layer's 2-way modulation (`SimpleModulation`).
 #[derive(Module, Debug)]
-pub struct SimpleModulation<B: Backend> {
+pub struct SimpleModulation {
     /// The learned bias, `[2, features]`, zero-initialized.
-    pub lin: Param<Tensor<B, 2>>,
+    pub lin: Param<Tensor<2>>,
 }
 
-impl<B: Backend> SimpleModulation<B> {
+impl SimpleModulation {
     /// `t` is `[b, 1, features]` → `(scale, shift)`, each `[b, 1, features]`.
-    fn forward(&self, t: Tensor<B, 3>) -> (Tensor<B, 3>, Tensor<B, 3>) {
+    fn forward(&self, t: Tensor<3>) -> (Tensor<3>, Tensor<3>) {
         let out = t + self.lin.val().unsqueeze::<3>(); // [b, 2, features]
         (out.clone().narrow(1, 0, 1), out.narrow(1, 1, 1))
     }
@@ -744,25 +736,19 @@ impl<B: Backend> SimpleModulation<B> {
 /// One text-fusion block: plain pre-norm attention + SwiGLU residuals (no
 /// RoPE, no modulation).
 #[derive(Module, Debug)]
-pub struct TextFusionBlock<B: Backend> {
+pub struct TextFusionBlock {
     /// Pre-attention norm.
-    pub prenorm: ZRmsNorm<B>,
+    pub prenorm: ZRmsNorm,
     /// Pre-MLP norm.
-    pub postnorm: ZRmsNorm<B>,
+    pub postnorm: ZRmsNorm,
     /// The attention (no GQA in the real config: 20/20 heads).
-    pub attn: MmditAttention<B>,
+    pub attn: MmditAttention,
     /// The feed-forward.
-    pub mlp: SwiGlu<B>,
+    pub mlp: SwiGlu,
 }
 
-impl<B: Backend> TextFusionBlock<B> {
-    fn init(
-        dim: usize,
-        heads: usize,
-        kvheads: usize,
-        multiplier: usize,
-        device: &B::Device,
-    ) -> Self {
+impl TextFusionBlock {
+    fn init(dim: usize, heads: usize, kvheads: usize, multiplier: usize, device: &Device) -> Self {
         Self {
             prenorm: ZRmsNorm::init(dim, device),
             postnorm: ZRmsNorm::init(dim, device),
@@ -772,8 +758,8 @@ impl<B: Backend> TextFusionBlock<B> {
     }
 }
 
-impl<B: QuantBackend> TextFusionBlock<B> {
-    fn forward(&self, x: Tensor<B, 3>, mask: Option<Tensor<B, 4>>) -> Tensor<B, 3> {
+impl TextFusionBlock {
+    fn forward(&self, x: Tensor<3>, mask: Option<Tensor<4>>) -> Tensor<3> {
         let x = x.clone()
             + self
                 .attn
@@ -786,20 +772,20 @@ impl<B: QuantBackend> TextFusionBlock<B> {
 /// (per token), a `Linear(txtlayers → 1)` projector, then 2 blocks along the
 /// sequence.
 #[derive(Module, Debug)]
-pub struct TextFusionTransformer<B: Backend> {
+pub struct TextFusionTransformer {
     /// The per-token, across-layers blocks.
-    pub layerwise_blocks: Vec<TextFusionBlock<B>>,
+    pub layerwise_blocks: Vec<TextFusionBlock>,
     /// Collapses the layer axis (`txtlayers → 1`, no bias).
-    pub projector: Linear<B>,
+    pub projector: Linear,
     /// The along-sequence refiner blocks.
-    pub refiner_blocks: Vec<TextFusionBlock<B>>,
+    pub refiner_blocks: Vec<TextFusionBlock>,
 }
 
-impl<B: QuantBackend> TextFusionTransformer<B> {
+impl TextFusionTransformer {
     /// `x` is the conditioner stack `[b, l, txtlayers, txtdim]`; `mask` the
     /// additive text mask `[b, 1, l, l]` (layerwise blocks run unmasked, like
     /// the reference).
-    fn forward(&self, x: Tensor<B, 4>, mask: Tensor<B, 4>) -> Tensor<B, 3> {
+    fn forward(&self, x: Tensor<4>, mask: Tensor<4>) -> Tensor<3> {
         let [b, l, n, d] = x.dims();
         let mut y = x.reshape([b * l, n, d]);
         for block in &self.layerwise_blocks {
@@ -807,7 +793,7 @@ impl<B: QuantBackend> TextFusionTransformer<B> {
         }
         // [b·l, n, d] -> [b, l, d, n] -> project the layer axis away.
         let y = y.reshape([b, l, n, d]).swap_dims(2, 3);
-        let mut y: Tensor<B, 3> = self.projector.forward(y).squeeze_dim(3);
+        let mut y: Tensor<3> = self.projector.forward(y).squeeze_dim(3);
         for block in &self.refiner_blocks {
             y = block.forward(y, Some(mask.clone()));
         }
@@ -817,21 +803,21 @@ impl<B: QuantBackend> TextFusionTransformer<B> {
 
 /// One trunk block: modulated pre-norm attention + SwiGLU residuals.
 #[derive(Module, Debug)]
-pub struct SingleStreamBlock<B: Backend> {
+pub struct SingleStreamBlock {
     /// The per-block modulation bias (`mod` in the checkpoint).
-    pub modulation: DoubleSharedModulation<B>,
+    pub modulation: DoubleSharedModulation,
     /// Pre-attention norm.
-    pub prenorm: ZRmsNorm<B>,
+    pub prenorm: ZRmsNorm,
     /// Pre-MLP norm.
-    pub postnorm: ZRmsNorm<B>,
+    pub postnorm: ZRmsNorm,
     /// The gated GQA attention.
-    pub attn: MmditAttention<B>,
+    pub attn: MmditAttention,
     /// The feed-forward.
-    pub mlp: SwiGlu<B>,
+    pub mlp: SwiGlu,
 }
 
-impl<B: Backend> SingleStreamBlock<B> {
-    fn init(config: &MmditConfig, device: &B::Device) -> Self {
+impl SingleStreamBlock {
+    fn init(config: &MmditConfig, device: &Device) -> Self {
         Self {
             modulation: DoubleSharedModulation {
                 lin: Param::from_tensor(Tensor::zeros([6 * config.features], device)),
@@ -844,16 +830,16 @@ impl<B: Backend> SingleStreamBlock<B> {
     }
 }
 
-impl<B: QuantBackend> SingleStreamBlock<B> {
+impl SingleStreamBlock {
     pub(crate) fn forward(
         &self,
-        x: Tensor<B, 3>,
-        tvec: Tensor<B, 3>,
-        rope: &RopeTables<B>,
-        mask: Tensor<B, 4>,
-        adapters: Option<&LoraAdapters<B>>,
+        x: Tensor<3>,
+        tvec: Tensor<3>,
+        rope: &RopeTables,
+        mask: Tensor<4>,
+        adapters: Option<&LoraAdapters>,
         prefix: &str,
-    ) -> Tensor<B, 3> {
+    ) -> Tensor<3> {
         let [prescale, preshift, pregate, postscale, postshift, postgate] =
             self.modulation.forward(tvec);
         let attn_in = (prescale + 1.0) * self.prenorm.forward(x.clone()) + preshift;
@@ -872,17 +858,17 @@ impl<B: QuantBackend> SingleStreamBlock<B> {
 
 /// The output head: modulated norm + linear back to patch pixels.
 #[derive(Module, Debug)]
-pub struct LastLayer<B: Backend> {
+pub struct LastLayer {
     /// Pre-head norm.
-    pub norm: ZRmsNorm<B>,
+    pub norm: ZRmsNorm,
     /// `features → patch² · channels` (with bias).
-    pub linear: Linear<B>,
+    pub linear: Linear,
     /// The 2-way modulation.
-    pub modulation: SimpleModulation<B>,
+    pub modulation: SimpleModulation,
 }
 
-impl<B: Backend> LastLayer<B> {
-    pub(crate) fn forward(&self, x: Tensor<B, 3>, t: Tensor<B, 3>) -> Tensor<B, 3> {
+impl LastLayer {
+    pub(crate) fn forward(&self, x: Tensor<3>, t: Tensor<3>) -> Tensor<3> {
         let (scale, shift) = self.modulation.forward(t);
         let x = (scale + 1.0) * self.norm.forward(x) + shift;
         self.linear.forward(x)
@@ -892,52 +878,52 @@ impl<B: Backend> LastLayer<B> {
 /// The timestep MLP (`tmlp`, a `Sequential` in the reference — indices
 /// remapped to fields at load).
 #[derive(Module, Debug)]
-pub struct TimestepMlp<B: Backend> {
+pub struct TimestepMlp {
     /// `tdim → features` (the reference's `tmlp.0`).
-    pub fc1: BaseLinear<B>,
+    pub fc1: BaseLinear,
     /// `features → features` (`tmlp.2`).
-    pub fc2: BaseLinear<B>,
+    pub fc2: BaseLinear,
 }
 
 /// The modulation projector (`tproj`): GELU then `features → 6·features`.
 #[derive(Module, Debug)]
-pub struct TimestepProj<B: Backend> {
+pub struct TimestepProj {
     /// The projection (`tproj.1`).
-    pub fc: BaseLinear<B>,
+    pub fc: BaseLinear,
 }
 
 /// The fused-text projector (`txtmlp`): norm, up, GELU, out.
 #[derive(Module, Debug)]
-pub struct TextMlp<B: Backend> {
+pub struct TextMlp {
     /// `txtmlp.0` — the zero-centered norm.
-    pub norm: ZRmsNorm<B>,
+    pub norm: ZRmsNorm,
     /// `txtmlp.1` — `txtdim → features`.
-    pub fc1: BaseLinear<B>,
+    pub fc1: BaseLinear,
     /// `txtmlp.3` — `features → features`.
-    pub fc2: BaseLinear<B>,
+    pub fc2: BaseLinear,
 }
 
 /// The pre-trunk state `prepare_trunk` hands the trunk loop and head — one
 /// computation shared byte-identically by `forward_inner` and
 /// [`Mmdit::forward_capture`].
-struct PreTrunk<B: Backend> {
+struct PreTrunk {
     /// Text + image tokens, concatenated and padded to a multiple of 256.
-    combined: Tensor<B, 3>,
+    combined: Tensor<3>,
     /// The 6-way modulation vector, `[b, 1, 6·features]`.
-    tvec: Tensor<B, 3>,
+    tvec: Tensor<3>,
     /// The timestep embedding after `tmlp`, `[b, 1, features]` — the head's
     /// modulation input.
-    t_embed: Tensor<B, 3>,
+    t_embed: Tensor<3>,
     /// RoPE cos/sin tables over the padded sequence.
-    rope: RopeTables<B>,
+    rope: RopeTables,
     /// The additive attention mask, `[b, 1, l, l]`.
-    mask4: Tensor<B, 4>,
+    mask4: Tensor<4>,
     txt_len: usize,
     img_len: usize,
     // Trace intermediates (forward_inner's MmditTrace).
-    after_first: Tensor<B, 3>,
-    after_txtfusion: Tensor<B, 3>,
-    after_txtmlp: Tensor<B, 3>,
+    after_first: Tensor<3>,
+    after_txtfusion: Tensor<3>,
+    after_txtmlp: Tensor<3>,
 }
 
 /// Everything [`Mmdit::forward_capture`] records for the #134
@@ -945,19 +931,19 @@ struct PreTrunk<B: Backend> {
 /// per-step constants a block replay needs. All tensors live on the plain
 /// inner backend — the memory cost is `blocks.len()` residual-stream tensors
 /// (`[b, l, features]`), nothing block-internal.
-pub struct TrunkCapture<B: Backend> {
+pub struct TrunkCapture {
     /// The input to trunk block `i` (`block_inputs[i]`), in forward order.
-    pub block_inputs: Vec<Tensor<B, 3>>,
+    pub block_inputs: Vec<Tensor<3>>,
     /// The trunk output — the head's input.
-    pub x_final: Tensor<B, 3>,
+    pub x_final: Tensor<3>,
     /// The 6-way modulation vector, shared by every block.
-    pub tvec: Tensor<B, 3>,
+    pub tvec: Tensor<3>,
     /// The timestep embedding after `tmlp` — the head's modulation input.
-    pub t_embed: Tensor<B, 3>,
+    pub t_embed: Tensor<3>,
     /// RoPE tables over the padded sequence, shared by every block.
-    pub rope: RopeTables<B>,
+    pub rope: RopeTables,
     /// The additive attention mask, shared by every block.
-    pub mask4: Tensor<B, 4>,
+    pub mask4: Tensor<4>,
     /// Text-token count (the head slices image tokens back out with these).
     pub txt_len: usize,
     /// Image-token count.
@@ -967,20 +953,20 @@ pub struct TrunkCapture<B: Backend> {
 /// Intermediate activations captured by [`Mmdit::forward_trace`], for parity
 /// localization. Stages at masked/padded positions are attention garbage by
 /// contract — zero them (via the masks) before comparing to a golden.
-pub struct MmditTrace<B: Backend> {
+pub struct MmditTrace {
     /// After the patchified-input projection (`first`).
-    pub after_first: Tensor<B, 3>,
+    pub after_first: Tensor<3>,
     /// The 6-way modulation vector (`tproj` output), `[b, 1, 6·features]`.
-    pub tvec: Tensor<B, 3>,
+    pub tvec: Tensor<3>,
     /// The fused text after [`TextFusionTransformer`], `[b, txtlen, txtdim]`.
-    pub after_txtfusion: Tensor<B, 3>,
+    pub after_txtfusion: Tensor<3>,
     /// The fused text projected to trunk width, `[b, txtlen, features]`.
-    pub after_txtmlp: Tensor<B, 3>,
+    pub after_txtmlp: Tensor<3>,
     /// The combined (padded-to-256) sequence after trunk block 0.
-    pub after_block0: Tensor<B, 3>,
+    pub after_block0: Tensor<3>,
     /// The final velocity prediction over the image tokens,
     /// `[b, img_tokens, patch² · channels]`.
-    pub output: Tensor<B, 3>,
+    pub output: Tensor<3>,
 }
 
 /// The Krea 2 single-stream MMDiT denoiser.
@@ -990,30 +976,30 @@ pub struct MmditTrace<B: Backend> {
 /// [`forward`](Self::forward) (or [`forward_with_adapters`](Self::forward_with_adapters)
 /// with an M6 LoRA set injected).
 #[derive(Module, Debug)]
-pub struct Mmdit<B: Backend> {
+pub struct Mmdit {
     /// Patchified-latent input projection (`channels·patch² → features`).
-    pub first: Linear<B>,
+    pub first: Linear,
     /// Timestep MLP.
-    pub tmlp: TimestepMlp<B>,
+    pub tmlp: TimestepMlp,
     /// Modulation projector.
-    pub tproj: TimestepProj<B>,
+    pub tproj: TimestepProj,
     /// The text-fusion transformer.
-    pub txtfusion: TextFusionTransformer<B>,
+    pub txtfusion: TextFusionTransformer,
     /// The fused-text projector to trunk width.
-    pub txtmlp: TextMlp<B>,
+    pub txtmlp: TextMlp,
     /// The trunk.
-    pub blocks: Vec<SingleStreamBlock<B>>,
+    pub blocks: Vec<SingleStreamBlock>,
     /// The output head.
-    pub last: LastLayer<B>,
+    pub last: LastLayer,
     /// The architecture — drives the forward, not a loadable parameter.
     #[module(skip)]
     pub config: MmditConfig,
 }
 
-impl<B: Backend> Mmdit<B> {
+impl Mmdit {
     /// Build an MMDiT with placeholder weights of the right shapes, ready to
     /// be overwritten by `load_from`.
-    pub fn init(config: MmditConfig, device: &B::Device) -> Self {
+    pub fn init(config: MmditConfig, device: &Device) -> Self {
         let f = config.features;
         let lin = |d_in: usize, d_out: usize| LinearConfig::new(d_in, d_out).init(device);
         let lin_nb = |d_in: usize, d_out: usize| {
@@ -1112,14 +1098,10 @@ impl<B: Backend> Mmdit<B> {
     /// every quantizable site is block-aligned; only tiny fixtures (e.g.
     /// `tmlp.fc1` at `tdim = 16`) keep a stray `Plain` site.
     ///
-    /// Must run on a **non-autodiff** backend: burn 0.21's `Autodiff` has no
-    /// `quantize` op (`todo!()`), so the trainer quantizes on the inner
-    /// backend and lifts the module with
-    /// [`AutodiffModule::from_inner`](burn::module::AutodiffModule::from_inner)
-    /// — the pattern `tests/quant.rs` and `tests/quant_mmdit.rs` follow. The
-    /// `device` argument is reserved for a future scheme that needs it
-    /// (`quantize_dynamic` quantizes on each tensor's own device today).
-    pub fn into_quantized(self, value: QuantValue, device: &B::Device) -> Self {
+    /// The trainer calls this on the plain device, where the whole frozen base
+    /// lives. The `device` argument is reserved for a future scheme that needs
+    /// it (`quantize_dynamic` quantizes on each tensor's own device today).
+    pub fn into_quantized(self, value: QuantValue, device: &Device) -> Self {
         self.into_quantized_chunked(value, u64::from(DEFAULT_DEQUANT_CHUNK_MIB) << 20, device)
     }
 
@@ -1135,7 +1117,7 @@ impl<B: Backend> Mmdit<B> {
         mut self,
         value: QuantValue,
         chunk_bytes: u64,
-        _device: &B::Device,
+        _device: &Device,
     ) -> Self {
         for block in &mut self.blocks {
             quantize_attention(&mut block.attn, value, chunk_bytes);
@@ -1162,8 +1144,8 @@ impl<B: Backend> Mmdit<B> {
     /// order [`injectable_sites`](Self::injectable_sites) advertises (pinned
     /// by `tests/quant_mmdit.rs`). PR-B3's streaming loader fills each site
     /// from a checkpoint through this handle.
-    pub fn base_linears_mut(&mut self) -> Vec<(String, &mut BaseLinear<B>)> {
-        let mut out: Vec<(String, &mut BaseLinear<B>)> = Vec::with_capacity(self.blocks.len() * 7);
+    pub fn base_linears_mut(&mut self) -> Vec<(String, &mut BaseLinear)> {
+        let mut out: Vec<(String, &mut BaseLinear)> = Vec::with_capacity(self.blocks.len() * 7);
         for (i, block) in self.blocks.iter_mut().enumerate() {
             let p = format!("blocks.{i}");
             let SingleStreamBlock { attn, mlp, .. } = block;
@@ -1202,14 +1184,14 @@ impl<B: Backend> Mmdit<B> {
     /// `tmlp.fc1`, `tproj.fc`, `txtmlp.fc2`, … — the keys a checkpoint snapshot
     /// carries once [`key_remap`](Self::key_remap) has been applied, so the
     /// loader looks up `{path}.weight` directly.
-    pub fn all_base_linears_mut(&mut self) -> Vec<(String, &mut BaseLinear<B>)> {
+    pub fn all_base_linears_mut(&mut self) -> Vec<(String, &mut BaseLinear)> {
         // Push an attention block's five projections (wq, wk, wv, gate, wo) —
         // the order `quantize_attention` uses. Disjoint field reborrows of the
         // `&mut attn`, exactly as `base_linears_mut` does inline.
-        fn push_attn<'a, B: Backend>(
-            out: &mut Vec<(String, &'a mut BaseLinear<B>)>,
+        fn push_attn<'a>(
+            out: &mut Vec<(String, &'a mut BaseLinear)>,
             prefix: &str,
-            attn: &'a mut MmditAttention<B>,
+            attn: &'a mut MmditAttention,
         ) {
             out.push((format!("{prefix}.attn.wq"), &mut attn.wq));
             out.push((format!("{prefix}.attn.wk"), &mut attn.wk));
@@ -1219,17 +1201,17 @@ impl<B: Backend> Mmdit<B> {
         }
         // Push a SwiGLU's three projections (gate, up, down) —
         // `quantize_swiglu`'s order.
-        fn push_swiglu<'a, B: Backend>(
-            out: &mut Vec<(String, &'a mut BaseLinear<B>)>,
+        fn push_swiglu<'a>(
+            out: &mut Vec<(String, &'a mut BaseLinear)>,
             prefix: &str,
-            mlp: &'a mut SwiGlu<B>,
+            mlp: &'a mut SwiGlu,
         ) {
             out.push((format!("{prefix}.mlp.gate"), &mut mlp.gate));
             out.push((format!("{prefix}.mlp.up"), &mut mlp.up));
             out.push((format!("{prefix}.mlp.down"), &mut mlp.down));
         }
 
-        let mut out: Vec<(String, &mut BaseLinear<B>)> = Vec::new();
+        let mut out: Vec<(String, &mut BaseLinear)> = Vec::new();
         for (i, block) in self.blocks.iter_mut().enumerate() {
             let p = format!("blocks.{i}");
             let SingleStreamBlock { attn, mlp, .. } = block;
@@ -1263,7 +1245,7 @@ impl<B: Backend> Mmdit<B> {
 /// then [`quantize_linear_weight_chunked`] under the row-chunk threshold);
 /// a `Quant` arm, or a `Plain` whose `d_in` is not a multiple of
 /// [`QUANT_BLOCK`], is left untouched.
-fn quantize_field<B: Backend>(base: &mut BaseLinear<B>, value: QuantValue, chunk_bytes: u64) {
+fn quantize_field(base: &mut BaseLinear, value: QuantValue, chunk_bytes: u64) {
     let BaseLinear::Plain(lin) = base else {
         return;
     };
@@ -1280,11 +1262,7 @@ fn quantize_field<B: Backend>(base: &mut BaseLinear<B>, value: QuantValue, chunk
 }
 
 /// Quantize an attention block's five projections in place.
-fn quantize_attention<B: Backend>(
-    attn: &mut MmditAttention<B>,
-    value: QuantValue,
-    chunk_bytes: u64,
-) {
+fn quantize_attention(attn: &mut MmditAttention, value: QuantValue, chunk_bytes: u64) {
     quantize_field(&mut attn.wq, value, chunk_bytes);
     quantize_field(&mut attn.wk, value, chunk_bytes);
     quantize_field(&mut attn.wv, value, chunk_bytes);
@@ -1293,13 +1271,13 @@ fn quantize_attention<B: Backend>(
 }
 
 /// Quantize a SwiGLU's three projections in place.
-fn quantize_swiglu<B: Backend>(mlp: &mut SwiGlu<B>, value: QuantValue, chunk_bytes: u64) {
+fn quantize_swiglu(mlp: &mut SwiGlu, value: QuantValue, chunk_bytes: u64) {
     quantize_field(&mut mlp.gate, value, chunk_bytes);
     quantize_field(&mut mlp.up, value, chunk_bytes);
     quantize_field(&mut mlp.down, value, chunk_bytes);
 }
 
-impl<B: QuantBackend> Mmdit<B> {
+impl Mmdit {
     /// Denoise: `img` is the pre-patchified latent tokens
     /// `[b, img_tokens, channels·patch²]`, `context` the M10 conditioner
     /// stack `[b, txtlen, txtlayers, txtdim]`, `t` the per-sample timesteps
@@ -1309,12 +1287,12 @@ impl<B: QuantBackend> Mmdit<B> {
     /// `[b, img_tokens, channels·patch²]`.
     pub fn forward(
         &self,
-        img: Tensor<B, 3>,
-        context: Tensor<B, 4>,
-        t: Tensor<B, 1>,
-        pos: Tensor<B, 3>,
-        mask: Tensor<B, 2>,
-    ) -> Tensor<B, 3> {
+        img: Tensor<3>,
+        context: Tensor<4>,
+        t: Tensor<1>,
+        pos: Tensor<3>,
+        mask: Tensor<2>,
+    ) -> Tensor<3> {
         self.forward_inner(img, context, t, pos, mask, None).output
     }
 
@@ -1323,13 +1301,13 @@ impl<B: QuantBackend> Mmdit<B> {
     /// bit-identical to the plain forward — the free attach-integrity check.
     pub fn forward_with_adapters(
         &self,
-        img: Tensor<B, 3>,
-        context: Tensor<B, 4>,
-        t: Tensor<B, 1>,
-        pos: Tensor<B, 3>,
-        mask: Tensor<B, 2>,
-        adapters: &LoraAdapters<B>,
-    ) -> Tensor<B, 3> {
+        img: Tensor<3>,
+        context: Tensor<4>,
+        t: Tensor<1>,
+        pos: Tensor<3>,
+        mask: Tensor<2>,
+        adapters: &LoraAdapters,
+    ) -> Tensor<3> {
         self.forward_inner(img, context, t, pos, mask, Some(adapters))
             .output
     }
@@ -1337,12 +1315,12 @@ impl<B: QuantBackend> Mmdit<B> {
     /// [`forward`](Self::forward) capturing localizing intermediates.
     pub fn forward_trace(
         &self,
-        img: Tensor<B, 3>,
-        context: Tensor<B, 4>,
-        t: Tensor<B, 1>,
-        pos: Tensor<B, 3>,
-        mask: Tensor<B, 2>,
-    ) -> MmditTrace<B> {
+        img: Tensor<3>,
+        context: Tensor<4>,
+        t: Tensor<1>,
+        pos: Tensor<3>,
+        mask: Tensor<2>,
+    ) -> MmditTrace {
         self.forward_inner(img, context, t, pos, mask, None)
     }
 
@@ -1351,12 +1329,12 @@ impl<B: QuantBackend> Mmdit<B> {
     /// #134 capture path can share them byte-identically).
     fn prepare_trunk(
         &self,
-        img: Tensor<B, 3>,
-        context: Tensor<B, 4>,
-        t: Tensor<B, 1>,
-        pos: Tensor<B, 3>,
-        mask: Tensor<B, 2>,
-    ) -> PreTrunk<B> {
+        img: Tensor<3>,
+        context: Tensor<4>,
+        t: Tensor<1>,
+        pos: Tensor<3>,
+        mask: Tensor<2>,
+    ) -> PreTrunk {
         let device = img.device();
         let [b, imglen, _] = img.dims();
         let txtlen = context.dims()[1];
@@ -1370,13 +1348,7 @@ impl<B: QuantBackend> Mmdit<B> {
         let t = self
             .tmlp
             .fc2
-            .forward(
-                gelu.forward(
-                    self.tmlp
-                        .fc1
-                        .forward(temb::<B>(t, self.config.tdim, &device)),
-                ),
-            );
+            .forward(gelu.forward(self.tmlp.fc1.forward(temb(t, self.config.tdim, &device))));
         let tvec = self.tproj.fc.forward(gelu.forward(t.clone()));
 
         // 3. Fuse the 12-layer conditioner stack, then project to trunk width.
@@ -1425,13 +1397,13 @@ impl<B: QuantBackend> Mmdit<B> {
 
     fn forward_inner(
         &self,
-        img: Tensor<B, 3>,
-        context: Tensor<B, 4>,
-        t: Tensor<B, 1>,
-        pos: Tensor<B, 3>,
-        mask: Tensor<B, 2>,
-        adapters: Option<&LoraAdapters<B>>,
-    ) -> MmditTrace<B> {
+        img: Tensor<3>,
+        context: Tensor<4>,
+        t: Tensor<1>,
+        pos: Tensor<3>,
+        mask: Tensor<2>,
+        adapters: Option<&LoraAdapters>,
+    ) -> MmditTrace {
         let pre = self.prepare_trunk(img, context, t, pos, mask);
         let mut combined = pre.combined;
 
@@ -1473,13 +1445,13 @@ impl<B: QuantBackend> Mmdit<B> {
     /// then replays single blocks on small standalone graphs in backward.
     pub fn forward_capture(
         &self,
-        img: Tensor<B, 3>,
-        context: Tensor<B, 4>,
-        t: Tensor<B, 1>,
-        pos: Tensor<B, 3>,
-        mask: Tensor<B, 2>,
-        adapters: Option<&LoraAdapters<B>>,
-    ) -> TrunkCapture<B> {
+        img: Tensor<3>,
+        context: Tensor<4>,
+        t: Tensor<1>,
+        pos: Tensor<3>,
+        mask: Tensor<2>,
+        adapters: Option<&LoraAdapters>,
+    ) -> TrunkCapture {
         let pre = self.prepare_trunk(img, context, t, pos, mask);
         let mut x = pre.combined;
         let mut block_inputs = Vec::with_capacity(self.blocks.len());
@@ -1510,7 +1482,7 @@ impl<B: QuantBackend> Mmdit<B> {
 /// The symmetric additive attention mask: `MASK_NEG` wherever the query⊗key
 /// outer product of the 0/1 key mask is 0 (the reference's `_mask` with bool
 /// semantics folded into an additive form).
-fn additive_mask<B: Backend>(mask: Tensor<B, 2>, _device: &B::Device) -> Tensor<B, 4> {
+fn additive_mask(mask: Tensor<2>, _device: &Device) -> Tensor<4> {
     let [b, l] = mask.dims();
     let outer = mask.clone().reshape([b, 1, l, 1]) * mask.reshape([b, 1, 1, l]);
     (-outer + 1.0) * MASK_NEG
@@ -1519,14 +1491,14 @@ fn additive_mask<B: Backend>(mask: Tensor<B, 2>, _device: &B::Device) -> Tensor<
 /// The sinusoidal timestep embedding (`temb`): cos-first, period 1e4, the
 /// timestep scaled ×1000, shaped `[b, 1, dim]` so downstream modulation
 /// broadcasts per sample.
-fn temb<B: Backend>(t: Tensor<B, 1>, dim: usize, device: &B::Device) -> Tensor<B, 3> {
+fn temb(t: Tensor<1>, dim: usize, device: &Device) -> Tensor<3> {
     let b = t.dims()[0];
     let half = dim / 2;
     let freqs: Vec<f32> = (0..half)
         .map(|j| (-(1e4f64.ln()) * j as f64 / half as f64).exp() as f32)
         .collect();
     let freqs =
-        Tensor::<B, 1>::from_data(TensorData::new(freqs, [half]), device).reshape([1, 1, half]);
+        Tensor::<1>::from_data(TensorData::new(freqs, [half]), device).reshape([1, 1, half]);
     let args = t.mul_scalar(1e3).reshape([b, 1, 1]) * freqs;
     Tensor::cat(vec![args.clone().cos(), args.sin()], 2)
 }
@@ -1583,7 +1555,7 @@ pub fn token_geometry(
 /// `[b, (h/p)·(w/p), c·p²]` — `sampling.py`'s
 /// `rearrange("b c (h ph) (w pw) -> b (h w) (c ph pw)")`, channel-major
 /// within each patch. `h`/`w` must divide by `patch`.
-pub fn patchify<B: Backend>(latent: Tensor<B, 4>, patch: usize) -> Tensor<B, 3> {
+pub fn patchify(latent: Tensor<4>, patch: usize) -> Tensor<3> {
     let [b, c, h, w] = latent.dims();
     assert!(
         h.is_multiple_of(patch) && w.is_multiple_of(patch),
@@ -1600,13 +1572,13 @@ pub fn patchify<B: Backend>(latent: Tensor<B, 4>, patch: usize) -> Tensor<B, 3> 
 /// (`sampling.py`'s `prepare()`): text tokens all at the origin `(0, 0, 0)`,
 /// image tokens at `(0, row, col)` on the `gh × gw` patch grid. Returns
 /// `[batch, txt_len + gh·gw, 3]`.
-pub fn krea2_positions<B: Backend>(
+pub fn krea2_positions(
     txt_len: usize,
     gh: usize,
     gw: usize,
     batch: usize,
-    device: &B::Device,
-) -> Tensor<B, 3> {
+    device: &Device,
+) -> Tensor<3> {
     let len = txt_len + gh * gw;
     let mut pos = vec![0.0f32; len * 3];
     for row in 0..gh {
@@ -1616,6 +1588,6 @@ pub fn krea2_positions<B: Backend>(
             pos[token * 3 + 2] = col as f32;
         }
     }
-    let one = Tensor::<B, 2>::from_data(TensorData::new(pos, [len, 3]), device);
+    let one = Tensor::<2>::from_data(TensorData::new(pos, [len, 3]), device);
     Tensor::cat(vec![one.unsqueeze_dim::<3>(0); batch], 0)
 }

@@ -15,14 +15,12 @@
 //! reference owns *all* transpose handling (torch `Linear.weight` is `[out, in]`),
 //! so this test compares burn tensors to the golden with zero transposing.
 
-use burn::backend::{Autodiff, NdArray};
 use burn::module::Param;
 use burn::nn::{DropoutConfig, Linear};
-use burn::optim::{GradientsParams, Optimizer, SgdConfig};
+use burn::optim::{GradientsParams, SgdConfig};
 use burn::tensor::{Tensor, TensorData, Tolerance};
 use loractl_core::LoraLinear;
-
-type AB = Autodiff<NdArray>;
+use loractl_core::cpu_device;
 
 // FIXED constants (burn `[d_in, d_out]`, row-major). These MUST match
 // `reference/lora_reference.py` verbatim — the golden fixture is derived from the
@@ -51,20 +49,20 @@ struct Golden {
 fn matches_pytorch_reference() {
     let golden: Golden =
         serde_json::from_str(include_str!("golden/lora_toy.json")).expect("golden fixture parses");
-    let device = Default::default();
+    let device = cpu_device().autodiff();
 
     // Build the toy by struct literal so every weight is a fixed constant
     // (Param::from_data auto-marks require_grad; the base is then frozen).
-    let base = Linear::<AB> {
+    let base = Linear {
         weight: Param::from_data(TensorData::new(W_BASE.to_vec(), [4, 3]), &device)
             .set_require_grad(false),
         bias: None,
     };
-    let lora_a = Linear::<AB> {
+    let lora_a = Linear {
         weight: Param::from_data(TensorData::new(A_INIT.to_vec(), [4, 2]), &device),
         bias: None,
     };
-    let lora_b = Linear::<AB> {
+    let lora_b = Linear {
         weight: Param::from_data(TensorData::new(vec![0.0f32; 6], [2, 3]), &device),
         bias: None,
     };
@@ -76,14 +74,14 @@ fn matches_pytorch_reference() {
         dropout: DropoutConfig::new(0.0).init(),
     };
 
-    let x = Tensor::<AB, 2>::from_data(TensorData::new(X.to_vec(), [5, 4]), &device);
-    let t = Tensor::<AB, 2>::from_data(TensorData::new(T.to_vec(), [5, 3]), &device);
+    let x = Tensor::<2>::from_data(TensorData::new(X.to_vec(), [5, 4]), &device);
+    let t = Tensor::<2>::from_data(TensorData::new(T.to_vec(), [5, 3]), &device);
 
     // Plain SGD: all-None config => update is exactly `p - lr*grad`, byte-for-byte
     // the torch.optim.SGD(momentum=0, dampening=0, weight_decay=0) rule.
-    let mut optim = SgdConfig::new().init::<AB, LoraLinear<AB>>();
+    let mut optim = SgdConfig::new().init();
 
-    let mut losses = Vec::with_capacity(20);
+    let mut losses: Vec<f32> = Vec::with_capacity(20);
     for _ in 0..20 {
         let pred = model.forward(x.clone());
         let diff = pred - t.clone();

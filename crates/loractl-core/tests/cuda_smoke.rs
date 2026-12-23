@@ -20,8 +20,7 @@
 
 mod common;
 
-use burn::backend::Cuda;
-use common::{run_smoke, smoke_config};
+use common::{gpu_device, reload_and_sample, run_smoke, smoke_config};
 use loractl_core::config::{BackendKind, ComputeConfig};
 
 #[test]
@@ -33,20 +32,10 @@ fn cuda_training_smoke() {
         grad_checkpointing: true,
         ..ComputeConfig::default()
     };
+    let device = gpu_device(&compute, "Cuda");
     let (config, out_dir) = smoke_config(compute, "cuda", steps);
-    let adapter = run_smoke(&config, steps);
-
-    // Reload the adapter on the cuda device and forward once — the same
-    // reseed -> reconstruct -> forward lazy-Param path the wgpu smoke pins
-    // (see .claude/rules/burn-lazy-param-init.md), on the cuda backend.
-    let device = Default::default();
-    let reloaded = loractl_core::adapter::load_adapter::<Cuda>(&adapter, &device)
-        .expect("reload adapter on cuda");
-    let out = loractl_core::sample::run_sample(&reloaded, 0, &device).expect("sample on cuda");
-    assert!(
-        out.logits.iter().all(|l| l.is_finite()),
-        "reloaded cuda logits should be finite"
-    );
+    let adapter = run_smoke(&config, steps, &device);
+    reload_and_sample(&adapter, &device);
 
     let _ = std::fs::remove_dir_all(&out_dir);
 }

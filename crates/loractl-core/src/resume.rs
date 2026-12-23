@@ -37,7 +37,7 @@
 //! uninterrupted one exactly (`tests/resume.rs`).
 //!
 //! LoRA dropout masks are the exception: burn's `Dropout` draws them from the
-//! backend's RNG, which burn 0.21 cannot save or restore. [`resume_message`]
+//! backend's RNG, which burn cannot save or restore. [`resume_message`]
 //! says so when `lora.dropout` is set.
 //!
 //! Per the crate invariant this module renders nothing: it returns `Result`s
@@ -47,24 +47,22 @@
 use crate::adapters::LoraAdapters;
 use crate::atomic_file::write_atomically;
 use crate::config::{OutputConfig, ResumeConfig, ScheduleConfig, ScheduleKind, TrainConfig};
-use crate::export::{ExportFormat, OwnedF32Tensor, site_mismatch, to_owned_f32};
+use crate::export::{ExportFormat, OwnedF32Tensor, site_mismatch};
 use crate::metadata::{LoraMetadata, base_model_version, dataset_name, read_metadata};
 use crate::mmdit::MmditConfig;
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use burn::module::ParamId;
-use burn::optim::adaptor::OptimizerAdaptor;
-use burn::optim::record::AdaptorRecord;
-use burn::optim::{AdamW, AdamWState, AdaptiveMomentumState, Optimizer};
-use burn::tensor::backend::AutodiffBackend;
-use burn::tensor::{Tensor, TensorData};
+use burn::optim::{ModuleOptimizer, OptimizerRecord};
+use burn::tensor::TensorData;
+use burn_store::bridge;
+use burn_store::burn_pack::{Reader, Scalar, Tensor as PackTensor, Writer};
 use regex::Regex;
 use safetensors::tensor::Dtype;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-/// The optimizer the diffusion trainer runs, spelled once so the sidecar's
-/// signatures do not have to restate the three-parameter adaptor.
-pub type LoraOptimizer<AB> = OptimizerAdaptor<AdamW, LoraAdapters<AB>, AB>;
+/// The optimizer the diffusion trainer runs: AdamW over one parameter group.
+pub type LoraOptimizer = ModuleOptimizer;
 
 /// `__metadata__` key naming the sidecar for what it is. Written so
 /// `loractl inspect` (and a human with `strings`) can tell a 40 MB file of
@@ -656,28 +654,33 @@ pub struct OptimRestored {
     pub clean_streak: u32,
 }
 
-/// Write AdamW's per-parameter moments plus `progress` to `path`.
-///
-/// Keyed by **site path**, never by `ParamId`. `ParamId::new()` draws a random
-/// 8-byte id (`burn-std`'s `IdGenerator`), so the ids a fresh `build_adapters`
-/// mints in the next process share nothing with this one's — a `ParamId`-keyed
-/// dump (which is what a naive `Recorder` gives you) would restore *nothing*
-/// on the next run, silently. `set.targets[i]` is aligned with `set.deltas[i]`
-/// by construction, and is the same key the export already uses.
-///
-/// Tensors are written in burn's own orientation (`A: [d_in, rank]`,
-/// `B: [rank, d_out]`) with no transpose: this file is ours alone, so the
-/// export's kohya-facing transpose would be pure ceremony here.
-pub fn save_optimizer_state<AB: AutodiffBackend>(
-    optim: &LoraOptimizer<AB>,
-    set: &LoraAdapters<AB>,
-    progress: OptimProgress,
-    path: &Path,
-) -> Result<()> {
-    let records = optim.to_record();
-    let mut tensors: Vec<(String, OwnedF32Tensor)> = Vec::with_capacity(set.deltas.len() * 4);
-    let mut time: Option<usize> = None;
+/// AdamW's state for one factor of one site.
+struct Moments {
+    /// The site path and [`FACTOR_KEYS`] name, which [`moment_key`] composes.
+    target: String,
+    suffix: &'static str,
+    exp_avg: OwnedF32Tensor,
+    exp_avg_sq: OwnedF32Tensor,
+    /// The bias-correction step count.
+    time: usize,
+}
 
+/// Read AdamW's state for every factor in `set` that has stepped.
+///
+/// `OptimizerRecord`'s fields are private. Its burnpack bytes are the public way
+/// in; they name each entry `{param_id}.momentum.{field}`.
+fn read_moments(optim: &LoraOptimizer, set: &LoraAdapters) -> Result<Vec<Moments>> {
+    let record = Reader::from_bytes(optim.into_bytes().map_err(|e| anyhow!("{e}"))?)
+        .context("reading the optimizer record")?;
+    let scalars = record.scalars().clone();
+    let mut tensors: HashMap<String, PackTensor> = record
+        .into_tensors()
+        .context("reading the optimizer record's tensors")?
+        .into_iter()
+        .map(|t| (t.name.clone(), t))
+        .collect();
+
+    let mut moments = Vec::with_capacity(set.deltas.len() * FACTOR_KEYS.len());
     for (delta, target) in set.deltas.iter().zip(&set.targets) {
         for (suffix, is_down) in FACTOR_KEYS {
             let id = if is_down {
@@ -685,49 +688,88 @@ pub fn save_optimizer_state<AB: AutodiffBackend>(
             } else {
                 delta.lora_b.weight.id
             };
+            let field = |name: &str| format!("{}.momentum.{name}", id.val());
             // Absent before the first update lands (and for any parameter the
-            // gradient map skipped). Nothing to save then — an empty sidecar is
-            // written rather than a wrong one.
-            let Some(record) = records.get(&id) else {
+            // gradient map skipped).
+            let Some(moment_1) = tensors.remove(&field("moment_1")) else {
                 continue;
             };
-            let state: AdamWState<AB::InnerBackend, 2> = record.clone().into_state::<2>();
-            let momentum = state.momentum;
-            // amsgrad is off (`AdamWConfig::new()` defaults it false) so this
-            // is always `None`. Checked rather than assumed: turning it on
-            // later must fail here loudly instead of silently halving the
-            // state that round-trips.
+            let moment_2 = tensors
+                .remove(&field("moment_2"))
+                .with_context(|| format!("optimizer state at {target}.{suffix} has no moment_2"))?;
+            let time = scalars
+                .get(&field("time"))
+                .and_then(|s| usize::try_from(*s).ok())
+                .with_context(|| format!("optimizer state at {target}.{suffix} has no time"))?;
+            // amsgrad is off (`AdamWConfig::new()` defaults it false). Checked
+            // rather than assumed: turning it on later must fail here loudly
+            // instead of silently dropping part of the state.
             ensure!(
-                momentum.max_moment_2.is_none(),
+                !tensors.contains_key(&field("max_moment_2")),
                 "optimizer state at {target}.{suffix} carries an AMSGrad \
                  max_moment_2, which this sidecar does not serialize — \
                  enabling amsgrad needs the format extended first"
             );
-            // One scalar `time` for the whole file: the trainer steps every
-            // parameter together or skips them all (the dynamic-scale guard is
-            // a single reduced scalar over every adapter gradient), so a
-            // divergence here means that invariant broke and a single scalar
-            // would quietly record a wrong bias correction for most tensors.
-            match time {
-                None => time = Some(momentum.time),
-                Some(t) => ensure!(
-                    t == momentum.time,
-                    "optimizer state is inconsistent: {target}.{suffix} is at \
-                     step {} while another parameter is at step {t} — AdamW's \
-                     bias correction cannot be recorded as one scalar",
-                    momentum.time
-                ),
-            }
-            tensors.push((
-                moment_key(target, suffix, "exp_avg"),
-                to_owned_f32(momentum.moment_1),
-            ));
-            tensors.push((
-                moment_key(target, suffix, "exp_avg_sq"),
-                to_owned_f32(momentum.moment_2),
-            ));
+            let host = |tensor| -> Result<OwnedF32Tensor> {
+                OwnedF32Tensor::from_data(bridge::into_data(tensor).map_err(|e| anyhow!("{e}"))?)
+            };
+            moments.push(Moments {
+                target: target.clone(),
+                suffix,
+                exp_avg: host(moment_1)?,
+                exp_avg_sq: host(moment_2)?,
+                time,
+            });
         }
     }
+    Ok(moments)
+}
+
+/// Write AdamW's per-parameter moments plus `progress` to `path`.
+///
+/// Keyed by **site path**, never by `ParamId`. `ParamId::new()` draws a random
+/// 8-byte id (`burn-std`'s `IdGenerator`), so the ids a fresh `build_adapters`
+/// mints in the next process share nothing with this one's — a `ParamId`-keyed
+/// dump (which is what [`ModuleOptimizer::save`] writes) would restore *nothing*
+/// on the next run, silently. `set.targets[i]` is aligned with `set.deltas[i]`
+/// by construction, and is the same key the export already uses.
+///
+/// Tensors are written in burn's own orientation (`A: [d_in, rank]`,
+/// `B: [rank, d_out]`) with no transpose: this file is ours alone, so the
+/// export's kohya-facing transpose would be pure ceremony here.
+pub fn save_optimizer_state(
+    optim: &LoraOptimizer,
+    set: &LoraAdapters,
+    progress: OptimProgress,
+    path: &Path,
+) -> Result<()> {
+    let moments = read_moments(optim, set)?;
+
+    // One scalar `time` for the whole file: the trainer steps every parameter
+    // together or skips them all (the dynamic-scale guard is a single reduced
+    // scalar over every adapter gradient), so a divergence here means that
+    // invariant broke and a single scalar would quietly record a wrong bias
+    // correction for most tensors.
+    let time = moments.first().map_or(0, |m| m.time);
+    if let Some(other) = moments.iter().find(|m| m.time != time) {
+        bail!(
+            "optimizer state is inconsistent: {}.{} is at step {} while another \
+             parameter is at step {time} — AdamW's bias correction cannot be \
+             recorded as one scalar",
+            other.target,
+            other.suffix,
+            other.time
+        );
+    }
+    let tensors: Vec<(String, OwnedF32Tensor)> = moments
+        .into_iter()
+        .flat_map(|m| {
+            [
+                (moment_key(&m.target, m.suffix, "exp_avg"), m.exp_avg),
+                (moment_key(&m.target, m.suffix, "exp_avg_sq"), m.exp_avg_sq),
+            ]
+        })
+        .collect();
 
     // Nothing to record — the optimizer never stepped (a run that resumed an
     // already-complete config, or one whose every update was skipped by the
@@ -742,7 +784,7 @@ pub fn save_optimizer_state<AB: AutodiffBackend>(
 
     let mut header = HashMap::new();
     header.insert(ARTIFACT_KIND_KEY.to_string(), ARTIFACT_KIND.to_string());
-    header.insert(TIME_KEY.to_string(), time.unwrap_or(0).to_string());
+    header.insert(TIME_KEY.to_string(), time.to_string());
     header.insert(LOSS_SCALE_KEY.to_string(), progress.loss_scale.to_string());
     header.insert(
         CLEAN_STREAK_KEY.to_string(),
@@ -769,33 +811,18 @@ pub fn save_optimizer_state<AB: AutodiffBackend>(
 
 /// The first NaN or infinite value in AdamW's state for `set`, with its sidecar
 /// key. [`load_optimizer_state`] refuses a sidecar that holds one.
-pub(crate) fn non_finite_moment<AB: AutodiffBackend>(
-    optim: &LoraOptimizer<AB>,
-    set: &LoraAdapters<AB>,
-) -> Option<(String, f32)> {
-    let records = optim.to_record();
-    for (delta, target) in set.deltas.iter().zip(&set.targets) {
-        for (suffix, is_down) in FACTOR_KEYS {
-            let id = if is_down {
-                delta.lora_a.weight.id
-            } else {
-                delta.lora_b.weight.id
-            };
-            let Some(record) = records.get(&id) else {
-                continue;
-            };
-            let state: AdamWState<AB::InnerBackend, 2> = record.clone().into_state::<2>();
-            for (kind, moment) in [
-                ("exp_avg", state.momentum.moment_1),
-                ("exp_avg_sq", state.momentum.moment_2),
-            ] {
-                if let Some(bad) = to_owned_f32(moment).first_non_finite() {
-                    return Some((moment_key(target, suffix, kind), bad));
-                }
-            }
-        }
-    }
-    None
+pub(crate) fn non_finite_moment(
+    optim: &LoraOptimizer,
+    set: &LoraAdapters,
+) -> Result<Option<(String, f32)>> {
+    Ok(read_moments(optim, set)?.into_iter().find_map(|m| {
+        [("exp_avg", m.exp_avg), ("exp_avg_sq", m.exp_avg_sq)]
+            .into_iter()
+            .find_map(|(kind, moment)| {
+                let bad = moment.first_non_finite()?;
+                Some((moment_key(&m.target, m.suffix, kind), bad))
+            })
+    }))
 }
 
 /// Read a sidecar back into `optim`, rebuilding the `ParamId` map against the
@@ -806,14 +833,17 @@ pub(crate) fn non_finite_moment<AB: AutodiffBackend>(
 /// params (and so their ids) with fresh ones, and the ids the optimizer will
 /// route by are the post-import ones.
 ///
+/// burn builds the loaded state on `Device::default()` and moves it to each
+/// parameter's own device at the next step, so in a build with several GPU
+/// backends a resume also touches the default one.
+///
 /// Every target in `set` must be present with matching shapes; a missing site
 /// or a changed rank is an error naming the site, not a partial restore.
-pub fn load_optimizer_state<AB: AutodiffBackend>(
-    optim: LoraOptimizer<AB>,
-    set: &LoraAdapters<AB>,
+pub fn load_optimizer_state(
+    optim: LoraOptimizer,
+    set: &LoraAdapters,
     path: &Path,
-    device: &AB::Device,
-) -> Result<(LoraOptimizer<AB>, OptimRestored)> {
+) -> Result<(LoraOptimizer, OptimRestored)> {
     let bytes = std::fs::read(path)
         .with_context(|| format!("reading optimizer state {}", path.display()))?;
     let st = safetensors::SafeTensors::deserialize(&bytes)
@@ -844,7 +874,7 @@ pub fn load_optimizer_state<AB: AutodiffBackend>(
         .and_then(|s| s.parse().ok())
         .with_context(|| format!("{} has no readable {CLEAN_STREAK_KEY}", path.display()))?;
 
-    let read_matrix = |key: &str, expected: [usize; 2]| -> Result<Tensor<AB::InnerBackend, 2>> {
+    let read_matrix = |key: &str, expected: [usize; 2]| -> Result<TensorData> {
         let view = st
             .tensor(key)
             .with_context(|| format!("optimizer state {} is missing {key}", path.display()))?;
@@ -877,13 +907,11 @@ pub fn load_optimizer_state<AB: AutodiffBackend>(
                 vals[bad]
             );
         }
-        Ok(Tensor::from_data(TensorData::new(vals, expected), device))
+        Ok(TensorData::new(vals, expected))
     };
 
-    // Seeded from the optimizer's own (empty) record so the map is burn's
-    // `hashbrown::HashMap`, not `std`'s — naming the type directly is an E0308
-    // whose message reads as if the two were the same type.
-    let mut record = optim.to_record();
+    let mut tensors = Vec::with_capacity(set.deltas.len() * 4);
+    let mut scalars: Vec<(String, Scalar)> = Vec::new();
     let mut restored = 0usize;
     for (delta, target) in set.deltas.iter().zip(&set.targets) {
         for (suffix, is_down) in FACTOR_KEYS {
@@ -894,16 +922,23 @@ pub fn load_optimizer_state<AB: AutodiffBackend>(
             };
             let m1 = read_matrix(&moment_key(target, suffix, "exp_avg"), dims)?;
             let m2 = read_matrix(&moment_key(target, suffix, "exp_avg_sq"), dims)?;
-            record.insert(
-                id,
-                AdaptorRecord::<AdamW, AB>::from_state::<2>(AdamWState::new(
-                    AdaptiveMomentumState::new(time, m1, m2),
-                )),
-            );
+            let id = id.val();
+            for (field, data) in [("moment_1", m1), ("moment_2", m2)] {
+                let name = format!("{id}.momentum.{field}");
+                tensors.push(bridge::from_data(data, name, Some(id)));
+            }
+            scalars.push((format!("{id}.momentum.time"), Scalar::from(time)));
+            scalars.push((format!("{id}.__rank"), Scalar::from(2usize)));
             restored += 1;
         }
     }
 
+    let writer = scalars
+        .into_iter()
+        .fold(Writer::new(tensors), |w, (key, value)| {
+            w.with_scalar(&key, value)
+        });
+    let record = OptimizerRecord::from_bytes(writer.into_bytes()?).map_err(|e| anyhow!("{e}"))?;
     Ok((
         optim.load_record(record),
         OptimRestored {

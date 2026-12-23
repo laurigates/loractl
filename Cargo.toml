@@ -14,8 +14,8 @@ license = "MIT"
 authors = ["Lauri Gates"]
 repository = "https://github.com/laurigates/loractl"
 homepage = "https://github.com/laurigates/loractl"
-# Bumped from 1.85 to satisfy burn 0.21's MSRV (see loractl-core dependency).
-rust-version = "1.92"
+# burn 0.22's MSRV (see the loractl-core dependency).
+rust-version = "1.95"
 
 [workspace.dependencies]
 anyhow = "=1.0.104"

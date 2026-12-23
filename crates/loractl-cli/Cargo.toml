@@ -20,7 +20,7 @@ path = "src/main.rs"
 # (without this the flag/config is a runtime no-op that bails). cuda/tch are
 # passthrough-only and not runnable on this machine.
 wgpu = ["loractl-core/wgpu"]
-candle = ["loractl-core/candle"]
+metal = ["loractl-core/metal"]
 cuda = ["loractl-core/cuda"]
 tch = ["loractl-core/tch"]
 # Opt-in loss/LR curve PNG written next to the adapter at run end (#215). A

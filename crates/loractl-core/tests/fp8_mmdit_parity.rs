@@ -19,17 +19,14 @@
 //! stages with the same masks before comparing.
 
 mod common;
-
-use burn::backend::NdArray;
+use burn::tensor::Device;
 use burn::tensor::{Tensor, TensorData};
 use common::{assert_stage, cosine};
+use loractl_core::cpu_device;
 use loractl_core::diffusion_trainer::load_fp8_module;
 use loractl_core::mmdit::{Mmdit, MmditConfig};
 use serde::Deserialize;
 use std::path::Path;
-
-/// Plain (no-autodiff) CPU backend for the parity check.
-type B = NdArray;
 
 const GOLDEN: &str = include_str!("fixtures/fp8_mmdit_golden.json");
 const SAFETENSORS: &str = "tests/fixtures/tiny-mmdit/model_fp8.safetensors";
@@ -72,8 +69,11 @@ struct Golden {
     output_shape: Vec<usize>,
 }
 
-fn flatten<Bk: burn::tensor::backend::Backend, const D: usize>(t: Tensor<Bk, D>) -> Vec<f32> {
-    t.into_data().convert::<f32>().into_vec::<f32>().unwrap()
+fn flatten<const D: usize>(t: Tensor<D>) -> Vec<f32> {
+    t.into_data()
+        .convert::<f32>()
+        .try_into_vec::<f32>()
+        .unwrap()
 }
 
 fn argmax(v: &[f32]) -> usize {
@@ -95,31 +95,25 @@ fn zero_masked(stage: &mut [f32], mask: &[f32], d: usize) {
 
 /// The golden's inputs as tensors: (img_tokens, context, t, pos, mask).
 #[allow(clippy::type_complexity)]
-fn golden_inputs<Bk: burn::tensor::backend::Backend>(
+fn golden_inputs(
     golden: &Golden,
-    device: &Bk::Device,
-) -> (
-    Tensor<Bk, 3>,
-    Tensor<Bk, 4>,
-    Tensor<Bk, 1>,
-    Tensor<Bk, 3>,
-    Tensor<Bk, 2>,
-) {
+    device: &Device,
+) -> (Tensor<3>, Tensor<4>, Tensor<1>, Tensor<3>, Tensor<2>) {
     let s = &golden.img_tokens_shape;
-    let img = Tensor::<Bk, 1>::from_data(
+    let img = Tensor::<1>::from_data(
         TensorData::new(golden.img_tokens.clone(), [golden.img_tokens.len()]),
         device,
     )
     .reshape([s[0], s[1], s[2]]);
     let c = &golden.context_shape;
-    let context = Tensor::<Bk, 1>::from_data(
+    let context = Tensor::<1>::from_data(
         TensorData::new(golden.context.clone(), [golden.context.len()]),
         device,
     )
     .reshape([c[0], c[1], c[2], c[3]]);
-    let t = Tensor::<Bk, 1>::from_data(TensorData::new(golden.t.clone(), [golden.t.len()]), device);
+    let t = Tensor::<1>::from_data(TensorData::new(golden.t.clone(), [golden.t.len()]), device);
     let p = &golden.pos_shape;
-    let pos = Tensor::<Bk, 1>::from_data(
+    let pos = Tensor::<1>::from_data(
         TensorData::new(golden.pos.clone(), [golden.pos.len()]),
         device,
     )
@@ -128,7 +122,7 @@ fn golden_inputs<Bk: burn::tensor::backend::Backend>(
     let mut mask: Vec<f32> = golden.txtmask.iter().map(|&m| m as f32).collect();
     mask.extend(std::iter::repeat_n(1.0f32, s[1]));
     let l = mask.len();
-    let mask = Tensor::<Bk, 1>::from_data(TensorData::new(mask, [l]), device).reshape([1, l]);
+    let mask = Tensor::<1>::from_data(TensorData::new(mask, [l]), device).reshape([1, l]);
     (img, context, t, pos, mask)
 }
 
@@ -186,17 +180,18 @@ fn fp8_tiny_mmdit_forward_matches_official_golden() {
         "model_fp8.safetensors must carry weight_scale sidecars"
     );
 
-    let device = Default::default();
+    let device = cpu_device();
     // `load_fp8_module` hard-errors on `errors`/`missing`/`unused`, so a
     // clean return is the applied-cleanly assertion of the bf16/f32 twin.
     let model = load_fp8_module(
-        Mmdit::<B>::init(MmditConfig::tiny(), &device),
+        Mmdit::init(MmditConfig::tiny(), &device),
         Path::new(SAFETENSORS),
-        &Mmdit::<B>::key_remap(),
+        &Mmdit::key_remap(),
         "tiny fp8 MMDiT",
+        &device,
     )
     .expect("scaled-fp8 tiny MMDiT loads");
-    let (img, context, t, pos, mask) = golden_inputs::<B>(&golden, &device);
+    let (img, context, t, pos, mask) = golden_inputs(&golden, &device);
 
     let trace = model.forward_trace(img, context, t, pos, mask);
 

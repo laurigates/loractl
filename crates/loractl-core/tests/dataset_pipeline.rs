@@ -38,11 +38,10 @@
 
 #[path = "common/decode_serial_reference.rs"]
 mod decode_serial_reference;
-
-use burn::backend::NdArray;
 use burn::tensor::{Int, Tensor, TensorData};
 use decode_serial_reference::decode_serial_reference;
 use loractl_core::config::{BucketMode, DatasetConfig};
+use loractl_core::cpu_device;
 use loractl_core::dataset::{
     BUCKET_ALIGN, Bucket, PreparedDataset, PreparedItem, assign_bucket, bucket_set, fit_bucket,
     generate_buckets, generate_grid_buckets, plan_dataset, prepare_dataset, stale_cache_files,
@@ -64,8 +63,6 @@ fn crop_loss(buckets: &[Bucket], width: f64, height: f64) -> f64 {
     let rb = chosen.width as f64 / chosen.height as f64;
     1.0 - r.min(rb) / r.max(rb)
 }
-
-type B = NdArray;
 
 const RESOLUTION: u32 = 64;
 
@@ -158,14 +155,10 @@ fn write_png(dir: &std::path::Path, name: &str, w: u32, h: u32) {
 /// The mock image encoder: 8× average pooling (a deterministic stand-in for
 /// the f8 VAE — latent channels = 3 here, which the pipeline must not care
 /// about).
-fn mock_encode_image(x: Tensor<B, 4>) -> anyhow::Result<Tensor<B, 4>> {
+fn mock_encode_image(x: Tensor<4>) -> anyhow::Result<Tensor<4>> {
     Ok(burn::tensor::module::avg_pool2d(
         x,
-        [8, 8],
-        [8, 8],
-        [0, 0],
-        true,
-        false,
+        burn::tensor::ops::AvgPoolOptions::new([8, 8]).with_stride([8, 8]),
     ))
 }
 
@@ -174,8 +167,8 @@ fn mock_encode_image(x: Tensor<B, 4>) -> anyhow::Result<Tensor<B, 4>> {
 /// mask (last position 0) — the mask round-trips the cache through an
 /// f32-store → `.int()`-reload conversion, and an all-ones mask couldn't tell
 /// a corrupted round-trip from a correct one.
-fn mock_encode_caption(caption: &str) -> anyhow::Result<(Tensor<B, 4>, Tensor<B, 2, Int>)> {
-    let device = Default::default();
+fn mock_encode_caption(caption: &str) -> anyhow::Result<(Tensor<4>, Tensor<2, Int>)> {
+    let device = cpu_device();
     let fill = caption.len() as f32;
     let cond = Tensor::from_data(
         TensorData::new(vec![fill; 4 * 2 * 8], [1, 4, 2, 8]),
@@ -185,19 +178,19 @@ fn mock_encode_caption(caption: &str) -> anyhow::Result<(Tensor<B, 4>, Tensor<B,
     Ok((cond, mask))
 }
 
-fn flat_mask(t: &Tensor<B, 2, Int>) -> Vec<i64> {
+fn flat_mask(t: &Tensor<2, Int>) -> Vec<i64> {
     t.clone()
         .into_data()
         .convert::<i64>()
-        .into_vec::<i64>()
+        .try_into_vec::<i64>()
         .unwrap()
 }
 
-fn flat(t: &Tensor<B, 4>) -> Vec<f32> {
+fn flat(t: &Tensor<4>) -> Vec<f32> {
     t.clone()
         .into_data()
         .convert::<f32>()
-        .into_vec::<f32>()
+        .try_into_vec::<f32>()
         .unwrap()
 }
 
@@ -206,10 +199,8 @@ fn flat(t: &Tensor<B, 4>) -> Vec<f32> {
 /// `PreparedDataset` holds paths and shapes, not tensors, so every value
 /// assertion below goes through the real read path — which also exercises the
 /// planned-vs-found shape check on the way.
-fn item(prepared: &PreparedDataset, index: usize) -> PreparedItem<B> {
-    prepared
-        .load_item::<B>(index, &Default::default())
-        .expect("load item")
+fn item(prepared: &PreparedDataset, index: usize) -> PreparedItem {
+    prepared.load_item(index, &cpu_device()).expect("load item")
 }
 
 /// `expect_err` for results whose `Ok` type is not `Debug` — loaded tensors
@@ -249,7 +240,7 @@ fn prepare_encodes_once_reuses_cache_and_batches_per_bucket() {
         caption_dropout_rate: 0.0,
         ..Default::default()
     };
-    let device = Default::default();
+    let device = cpu_device();
 
     // --- Cold pass: every encoder runs exactly once per example. ---
     let img_calls = Cell::new(0usize);
@@ -257,7 +248,7 @@ fn prepare_encodes_once_reuses_cache_and_batches_per_bucket() {
     let captions_seen = std::cell::RefCell::new(Vec::<String>::new());
     type Report = (usize, usize, String, bool);
     let progress = std::cell::RefCell::new(Vec::<Report>::new());
-    let prepared = prepare_dataset::<B>(
+    let prepared = prepare_dataset(
         &config,
         "mock-v1",
         &device,
@@ -337,7 +328,7 @@ fn prepare_encodes_once_reuses_cache_and_batches_per_bucket() {
         for &i in &plan.items {
             assert_eq!(prepared.items[i].bucket, plan.bucket, "batch mixed buckets");
         }
-        let batch = prepared.load_batch::<B>(plan, &device).expect("load batch");
+        let batch = prepared.load_batch(plan, &device).expect("load batch");
         let b = batch.latents.dims()[0];
         assert_eq!(b, plan.items.len());
         assert_eq!(batch.conditioning.dims()[0], b);
@@ -352,7 +343,7 @@ fn prepare_encodes_once_reuses_cache_and_batches_per_bucket() {
         .expect("a 2-batch exists");
     assert_eq!(two_plan.items, vec![0, 1]);
     let two = prepared
-        .load_batch::<B>(two_plan, &device)
+        .load_batch(two_plan, &device)
         .expect("load 2-batch");
     assert_eq!(
         flat(&two.latents.clone().narrow(0, 0, 1)),
@@ -371,7 +362,7 @@ fn prepare_encodes_once_reuses_cache_and_batches_per_bucket() {
     );
     assert!(cond_row1.iter().all(|&v| v == 0.0), "row 1 pairs with ''");
 
-    let loaded: Vec<PreparedItem<B>> = (0..4).map(|i| item(&prepared, i)).collect();
+    let loaded: Vec<PreparedItem> = (0..4).map(|i| item(&prepared, i)).collect();
     let cold_latents: Vec<Vec<f32>> = loaded.iter().map(|i| flat(&i.latent)).collect();
     let cold_conds: Vec<Vec<f32>> = loaded.iter().map(|i| flat(&i.conditioning)).collect();
     let cold_masks: Vec<Vec<i64>> = loaded.iter().map(|i| flat_mask(&i.mask)).collect();
@@ -381,7 +372,7 @@ fn prepare_encodes_once_reuses_cache_and_batches_per_bucket() {
 
     // --- Warm pass: the cache serves everything; encoders must NOT run. ---
     let warm_progress = std::cell::RefCell::new(Vec::<Report>::new());
-    let warm = prepare_dataset::<B>(
+    let warm = prepare_dataset(
         &config,
         "mock-v1",
         &device,
@@ -421,7 +412,7 @@ fn prepare_encodes_once_reuses_cache_and_batches_per_bucket() {
 
     // --- A different fingerprint must miss (no stale cross-encoder reuse). ---
     let img_calls2 = Cell::new(0usize);
-    prepare_dataset::<B>(
+    prepare_dataset(
         &config,
         "mock-v2",
         &device,
@@ -436,7 +427,7 @@ fn prepare_encodes_once_reuses_cache_and_batches_per_bucket() {
     assert_eq!(img_calls2.get(), 4, "a new fingerprint re-encodes");
 
     // --- And the two fingerprints coexist: v1's cache survived v2's pass. ---
-    prepare_dataset::<B>(
+    prepare_dataset(
         &config,
         "mock-v1",
         &device,
@@ -454,7 +445,7 @@ fn image_loading_is_exact() {
     use loractl_core::dataset::load_image_for_bucket;
 
     let dir = temp_dataset_dir("dataset-pixels");
-    let device: burn::tensor::Device<B> = Default::default();
+    let device = cpu_device();
     let bucket = Bucket {
         width: 64,
         height: 64,
@@ -464,7 +455,7 @@ fn image_loading_is_exact() {
     // value must be pixel / 127.5 - 1 at exactly the CHW position the
     // gradient predicts (pins normalization AND the HWC→CHW indexing).
     write_png(&dir, "exact.png", 64, 64);
-    let t = load_image_for_bucket::<B>(&dir.join("exact.png"), bucket, &device).unwrap();
+    let t = load_image_for_bucket(&dir.join("exact.png"), bucket, &device).unwrap();
     assert_eq!(t.dims(), [1, 3, 64, 64]);
     let values = flat(&t);
     for y in 0..64usize {
@@ -492,7 +483,7 @@ fn image_loading_is_exact() {
     image::RgbImage::from_pixel(128, 128, image::Rgb(color))
         .save(dir.join("flat.png"))
         .unwrap();
-    let t = load_image_for_bucket::<B>(&dir.join("flat.png"), bucket, &device).unwrap();
+    let t = load_image_for_bucket(&dir.join("flat.png"), bucket, &device).unwrap();
     let values = flat(&t);
     for c in 0..3usize {
         let want = color[c] as f32 / 127.5 - 1.0;
@@ -521,9 +512,9 @@ fn corrupted_cache_file_is_an_error_not_a_panic() {
         caption_dropout_rate: 0.0,
         ..Default::default()
     };
-    let device = Default::default();
+    let device = cpu_device();
 
-    prepare_dataset::<B>(
+    prepare_dataset(
         &config,
         "mock-v1",
         &device,
@@ -543,7 +534,7 @@ fn corrupted_cache_file_is_an_error_not_a_panic() {
     for path in &cache_files {
         std::fs::write(path, b"not a safetensors file").unwrap();
     }
-    let result = prepare_dataset::<B>(
+    let result = prepare_dataset(
         &config,
         "mock-v1",
         &device,
@@ -571,7 +562,7 @@ fn corrupted_cache_file_is_an_error_not_a_panic() {
     // read could plausibly wave through. safetensors' `read_metadata`
     // validates `header + data == file length`, so it does not.
     std::fs::remove_dir_all(&cache_dir).unwrap();
-    prepare_dataset::<B>(
+    prepare_dataset(
         &config,
         "mock-v1",
         &device,
@@ -609,10 +600,10 @@ fn warm_planning_never_needs_an_encoder() {
     write_four_image_fixture(&dir);
     let config = config_for(&dir);
 
-    prepare_dataset::<B>(
+    prepare_dataset(
         &config,
         "mock-v1",
-        &Default::default(),
+        &cpu_device(),
         mock_encode_image,
         mock_encode_caption,
         |_| {},
@@ -671,10 +662,10 @@ fn a_cache_file_deleted_after_planning_is_a_loud_error() {
     write_four_image_fixture(&dir);
     let config = config_for(&dir);
 
-    prepare_dataset::<B>(
+    prepare_dataset(
         &config,
         "mock-v1",
-        &Default::default(),
+        &cpu_device(),
         mock_encode_image,
         mock_encode_caption,
         |_| {},
@@ -690,7 +681,7 @@ fn a_cache_file_deleted_after_planning_is_a_loud_error() {
         .find(|p| p.items.contains(&0))
         .expect("item 0 is in some batch");
     let err = err_of(
-        prepared.load_batch::<B>(plan, &Default::default()),
+        prepared.load_batch(plan, &cpu_device()),
         "a vanished cache file must error",
     );
     assert!(
@@ -720,14 +711,13 @@ fn a_cache_file_deleted_after_planning_is_a_loud_error() {
 #[test]
 fn loading_a_batch_draws_no_rng() {
     use burn::tensor::Distribution;
-    use burn::tensor::backend::Backend;
 
     let dir = temp_dataset_dir("dataset-rng");
     write_four_image_fixture(&dir);
     let config = config_for(&dir);
-    let device: burn::tensor::Device<B> = Default::default();
+    let device = cpu_device();
 
-    prepare_dataset::<B>(
+    prepare_dataset(
         &config,
         "mock-v1",
         &device,
@@ -740,20 +730,20 @@ fn loading_a_batch_draws_no_rng() {
     let plans = prepared.batches(2);
     assert!(plans.len() > 1, "several batches, so several loads");
 
-    let draw = |device: &burn::tensor::Device<B>| -> Vec<f32> {
-        flat(&Tensor::<B, 4>::random(
+    let draw = |device: &burn::tensor::Device| -> Vec<f32> {
+        flat(&Tensor::<4>::random(
             [1, 2, 4, 4],
             Distribution::Default,
             device,
         ))
     };
 
-    B::seed(&device, 20260806);
+    device.seed(20260806);
     let reference = draw(&device);
 
-    B::seed(&device, 20260806);
+    device.seed(20260806);
     for plan in &plans {
-        let batch = prepared.load_batch::<B>(plan, &device).expect("load batch");
+        let batch = prepared.load_batch(plan, &device).expect("load batch");
         std::hint::black_box(&batch);
     }
     let after_loading = draw(&device);
@@ -778,10 +768,10 @@ fn a_cache_file_reshaped_after_planning_is_a_loud_error() {
     write_four_image_fixture(&dir);
     let config = config_for(&dir);
 
-    prepare_dataset::<B>(
+    prepare_dataset(
         &config,
         "mock-v1",
-        &Default::default(),
+        &cpu_device(),
         mock_encode_image,
         mock_encode_caption,
         |_| {},
@@ -794,7 +784,7 @@ fn a_cache_file_reshaped_after_planning_is_a_loud_error() {
     // what a re-captioned example under a longer `max_length` would produce.
     // Written with the raw safetensors writer so the file is genuinely valid;
     // only its SHAPE disagrees with the plan.
-    let device: burn::tensor::Device<B> = Default::default();
+    let device = cpu_device();
     let f32_bytes = |n: usize| -> Vec<u8> {
         std::iter::repeat_n(1.0f32, n)
             .flat_map(f32::to_le_bytes)
@@ -829,7 +819,7 @@ fn a_cache_file_reshaped_after_planning_is_a_loud_error() {
     .unwrap();
 
     let err = err_of(
-        prepared.load_item::<B>(0, &device),
+        prepared.load_item(0, &device),
         "a reshaped cache file must error",
     );
     assert!(
@@ -855,15 +845,15 @@ fn empty_dataset_folder_fails_fast() {
         caption_dropout_rate: 0.0,
         ..Default::default()
     };
-    let device = Default::default();
-    let result = prepare_dataset::<B>(&config, "mock-v1", &device, Ok, mock_encode_caption, |_| {});
+    let device = cpu_device();
+    let result = prepare_dataset(&config, "mock-v1", &device, Ok, mock_encode_caption, |_| {});
     let empty = err_of(result, "an imageless dataset dir must error");
     assert!(!empty.contains("skipped"), "{empty}");
 
     // A folder holding only formats the scan skips says so.
     std::fs::write(dir.join("a.WebP"), "").unwrap();
     std::fs::write(dir.join("b.webp"), "").unwrap();
-    let result = prepare_dataset::<B>(&config, "mock-v1", &device, Ok, mock_encode_caption, |_| {});
+    let result = prepare_dataset(&config, "mock-v1", &device, Ok, mock_encode_caption, |_| {});
     let skipped = err_of(result, "no trainable image");
     assert!(
         skipped.ends_with("; skipped 2 image(s) in other formats (a.WebP, b.webp)"),
@@ -984,10 +974,10 @@ fn default_cache_filenames_are_frozen() {
     let dir = temp_dataset_dir("dataset-names");
     write_four_image_fixture(&dir);
 
-    prepare_dataset::<B>(
+    prepare_dataset(
         &config_for(&dir),
         "mock-v1",
-        &Default::default(),
+        &cpu_device(),
         mock_encode_image,
         mock_encode_caption,
         |_| {},
@@ -1039,10 +1029,10 @@ fn no_upscale_shrinks_the_bucket_instead_of_upscaling() {
         ..config_for(&dir)
     };
 
-    let prepared = prepare_dataset::<B>(
+    let prepared = prepare_dataset(
         &config,
         "mock-v1",
-        &Default::default(),
+        &cpu_device(),
         mock_encode_image,
         mock_encode_caption,
         |_| {},
@@ -1112,10 +1102,10 @@ fn no_upscale_never_upscales_any_entry_and_floors_at_bucket_align() {
         ..config_for(&dir)
     };
 
-    let prepared = prepare_dataset::<B>(
+    let prepared = prepare_dataset(
         &config,
         "mock-v1",
-        &Default::default(),
+        &cpu_device(),
         mock_encode_image,
         mock_encode_caption,
         |_| {},
@@ -1187,10 +1177,10 @@ fn no_upscale_reuses_the_unaffected_latents_and_leaves_conditioning_alone() {
     let dir = temp_dataset_dir("dataset-noup-cache");
     write_four_image_fixture(&dir);
 
-    prepare_dataset::<B>(
+    prepare_dataset(
         &config_for(&dir),
         "mock-v1",
-        &Default::default(),
+        &cpu_device(),
         mock_encode_image,
         mock_encode_caption,
         |_| {},
@@ -1216,13 +1206,13 @@ fn no_upscale_reuses_the_unaffected_latents_and_leaves_conditioning_alone() {
     // `b.png`, whose box changed from 64×64 to 32×32 — and the caption encoder
     // must not run at all.
     let img_calls = Cell::new(0usize);
-    prepare_dataset::<B>(
+    prepare_dataset(
         &DatasetConfig {
             no_upscale: true,
             ..config_for(&dir)
         },
         "mock-v1",
-        &Default::default(),
+        &cpu_device(),
         |x| {
             img_calls.set(img_calls.get() + 1);
             mock_encode_image(x)
@@ -1315,13 +1305,13 @@ fn bucket_indices_are_stable_regardless_of_directory_order() {
         );
     }
 
-    let prepared = prepare_dataset::<B>(
+    let prepared = prepare_dataset(
         &DatasetConfig {
             no_upscale: true,
             ..config_for(&dir)
         },
         "mock-v1",
-        &Default::default(),
+        &cpu_device(),
         mock_encode_image,
         mock_encode_caption,
         |_| {},
@@ -1582,10 +1572,10 @@ fn no_upscale_composes_with_grid() {
         ..config_for(&dir)
     };
 
-    let prepared = prepare_dataset::<B>(
+    let prepared = prepare_dataset(
         &config,
         "mock-v1",
-        &Default::default(),
+        &cpu_device(),
         mock_encode_image,
         mock_encode_caption,
         |_| {},
@@ -1669,9 +1659,9 @@ fn the_tensor_loader_still_matches_the_serial_reference() {
     let dir = temp_dataset_dir("dataset-bitident-tensor");
     write_png(&dir, "wide.png", 200, 71);
     let bucket = b(80, 48);
-    let device: burn::tensor::Device<B> = Default::default();
+    let device = cpu_device();
 
-    let t = load_image_for_bucket::<B>(&dir.join("wide.png"), bucket, &device).unwrap();
+    let t = load_image_for_bucket(&dir.join("wide.png"), bucket, &device).unwrap();
     assert_eq!(t.dims(), [1, 3, 48, 80]);
     assert_bit_identical(
         &flat(&t),
@@ -1701,11 +1691,11 @@ fn parallel_decode_feeds_the_encoder_in_scan_order() {
     }
 
     let config = config_for(&dir);
-    let device = Default::default();
+    let device = cpu_device();
     let seen = std::cell::RefCell::new(Vec::new());
     let names = std::cell::RefCell::new(Vec::new());
 
-    prepare_dataset::<B>(
+    prepare_dataset(
         &config,
         "order-v1",
         &device,
@@ -1778,9 +1768,9 @@ fn a_warm_cache_never_decodes_the_image() {
     write_png(&dir, "a.png", 64, 64);
     write_png(&dir, "b.png", 100, 75);
     let config = config_for(&dir);
-    let device = Default::default();
+    let device = cpu_device();
 
-    prepare_dataset::<B>(
+    prepare_dataset(
         &config,
         "nodecode-v1",
         &device,
@@ -1809,7 +1799,7 @@ fn a_warm_cache_never_decodes_the_image() {
         .unwrap();
     }
 
-    prepare_dataset::<B>(
+    prepare_dataset(
         &config,
         "nodecode-v1",
         &device,
@@ -1857,10 +1847,10 @@ fn the_decode_window_size_changes_nothing_observable() {
             .build()
             .unwrap();
         pool.install(|| {
-            prepare_dataset::<B>(
+            prepare_dataset(
                 &config,
                 "window-v1",
-                &Default::default(),
+                &cpu_device(),
                 |x| {
                     let first = flat(&x)[0];
                     seen.lock()
@@ -1922,10 +1912,10 @@ fn content_hash(bytes: &[u8]) -> String {
 fn count_encodes(config: &DatasetConfig) -> (usize, Vec<String>) {
     let mut images = 0;
     let mut captions = Vec::new();
-    prepare_dataset::<B>(
+    prepare_dataset(
         config,
         "mock-v1",
-        &Default::default(),
+        &cpu_device(),
         |x| {
             images += 1;
             mock_encode_image(x)
@@ -2004,10 +1994,10 @@ fn an_image_edited_during_the_encode_phase_is_an_error() {
     }
     let last = dir.join("16.png");
     let err = err_of(
-        prepare_dataset::<B>(
+        prepare_dataset(
             &config_for(&dir),
             "mock-v1",
-            &Default::default(),
+            &cpu_device(),
             |x| {
                 image::RgbImage::from_pixel(64, 64, image::Rgb([255, 255, 255]))
                     .save(&last)

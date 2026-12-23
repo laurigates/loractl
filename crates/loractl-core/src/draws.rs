@@ -10,7 +10,7 @@
 use crate::config::FlowConfig;
 use crate::dataset::splitmix64;
 use crate::flow::logit_to_t;
-use burn::tensor::backend::Backend;
+use burn::tensor::Device;
 use burn::tensor::{Tensor, TensorData};
 
 /// Domain separators: the two streams are unrelated to each other and to
@@ -41,13 +41,13 @@ fn normals(domain: u64, seed: u64, step: u64, row: usize, len: usize) -> Vec<f32
 
 /// The timesteps `t`, `[b]`, and the noise `ε`, `[b, z, h, w]`, of one training
 /// step on a batch of latents. `flow` carries the shift resolved for the batch.
-pub(crate) fn step_draws<B: Backend>(
+pub(crate) fn step_draws(
     seed: u64,
     step: u64,
     latents: [usize; 4],
     flow: FlowConfig,
-    device: &B::Device,
-) -> (Tensor<B, 1>, Tensor<B, 4>) {
+    device: &Device,
+) -> (Tensor<1>, Tensor<4>) {
     let u = timestep_normals(seed, step, latents[0], device);
     (
         logit_to_t(u, flow),
@@ -56,12 +56,7 @@ pub(crate) fn step_draws<B: Backend>(
 }
 
 /// The standard-normal draws behind a batch's timesteps, `[batch]`.
-fn timestep_normals<B: Backend>(
-    seed: u64,
-    step: u64,
-    batch: usize,
-    device: &B::Device,
-) -> Tensor<B, 1> {
+fn timestep_normals(seed: u64, step: u64, batch: usize, device: &Device) -> Tensor<1> {
     let values = (0..batch)
         .flat_map(|row| normals(TIMESTEP_DOMAIN, seed, step, row, 1))
         .collect::<Vec<f32>>();
@@ -69,12 +64,7 @@ fn timestep_normals<B: Backend>(
 }
 
 /// The standard-normal noise `ε` for a batch of latents, `[b, z, h, w]`.
-fn latent_noise<B: Backend>(
-    seed: u64,
-    step: u64,
-    shape: [usize; 4],
-    device: &B::Device,
-) -> Tensor<B, 4> {
+fn latent_noise(seed: u64, step: u64, shape: [usize; 4], device: &Device) -> Tensor<4> {
     let [batch, z, h, w] = shape;
     let values = (0..batch)
         .flat_map(|row| normals(NOISE_DOMAIN, seed, step, row, z * h * w))
@@ -85,7 +75,7 @@ fn latent_noise<B: Backend>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use burn::backend::NdArray;
+    use crate::cpu_device;
 
     #[test]
     fn the_values_are_standard_normal() {
@@ -128,14 +118,8 @@ mod tests {
     #[test]
     fn a_step_gets_its_own_timesteps_and_its_own_noise() {
         let draws = |step| {
-            let (t, eps) = step_draws::<NdArray>(
-                42,
-                step,
-                [2, 3, 2, 2],
-                FlowConfig::default(),
-                &Default::default(),
-            );
-            let host = |data: TensorData| data.to_vec::<f32>().unwrap();
+            let (t, eps) = step_draws(42, step, [2, 3, 2, 2], FlowConfig::default(), &cpu_device());
+            let host = |data: TensorData| data.try_to_vec::<f32>().unwrap();
             (host(t.into_data()), host(eps.into_data()))
         };
         let (t, eps) = draws(7);
@@ -149,16 +133,16 @@ mod tests {
     /// Row `i` of the batch is row `i`'s own stream, whatever the batch size.
     #[test]
     fn the_tensors_are_laid_out_one_row_per_example() {
-        let device = Default::default();
-        let eps = latent_noise::<NdArray>(42, 7, [2, 3, 2, 2], &device);
+        let device = cpu_device();
+        let eps = latent_noise(42, 7, [2, 3, 2, 2], &device);
         assert_eq!(eps.dims(), [2, 3, 2, 2]);
-        let eps = eps.into_data().to_vec::<f32>().unwrap();
+        let eps = eps.into_data().try_to_vec::<f32>().unwrap();
         assert_eq!(eps[..12], normals(NOISE_DOMAIN, 42, 7, 0, 12));
         assert_eq!(eps[12..], normals(NOISE_DOMAIN, 42, 7, 1, 12));
 
-        let u = timestep_normals::<NdArray>(42, 7, 2, &device);
+        let u = timestep_normals(42, 7, 2, &device);
         assert_eq!(
-            u.into_data().to_vec::<f32>().unwrap(),
+            u.into_data().try_to_vec::<f32>().unwrap(),
             [
                 normals(TIMESTEP_DOMAIN, 42, 7, 0, 1),
                 normals(TIMESTEP_DOMAIN, 42, 7, 1, 1)

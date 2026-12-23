@@ -20,19 +20,14 @@
 //! training step routes gradients to the adapters only.
 
 mod common;
-
-use burn::backend::{Autodiff, NdArray};
+use burn::tensor::Device;
 use burn::tensor::{Tensor, TensorData};
 use common::{assert_stage, cosine};
 use loractl_core::adapters::LoraAdapters;
+use loractl_core::cpu_device;
 use loractl_core::lora::LoraDelta;
 use loractl_core::mmdit::{Mmdit, MmditConfig};
 use serde::Deserialize;
-
-/// Plain (no-autodiff) CPU backend for the parity check.
-type B = NdArray;
-/// Autodiff-wrapped backend for the training-step check.
-type AB = Autodiff<NdArray>;
 
 const GOLDEN: &str = include_str!("fixtures/mmdit_tiny_golden.json");
 const SAFETENSORS: &str = "tests/fixtures/tiny-mmdit/model.safetensors";
@@ -75,8 +70,11 @@ struct Golden {
     output_shape: Vec<usize>,
 }
 
-fn flatten<Bk: burn::tensor::backend::Backend, const D: usize>(t: Tensor<Bk, D>) -> Vec<f32> {
-    t.into_data().convert::<f32>().into_vec::<f32>().unwrap()
+fn flatten<const D: usize>(t: Tensor<D>) -> Vec<f32> {
+    t.into_data()
+        .convert::<f32>()
+        .try_into_vec::<f32>()
+        .unwrap()
 }
 
 fn argmax(v: &[f32]) -> usize {
@@ -97,15 +95,15 @@ fn zero_masked(stage: &mut [f32], mask: &[f32], d: usize) {
 }
 
 /// Load the tiny MMDiT fixture, asserting a clean mapping.
-fn load_tiny<Bk: burn::tensor::backend::Backend>(expected_tensors: usize) -> Mmdit<Bk> {
+fn load_tiny(expected_tensors: usize) -> Mmdit {
     use burn_store::{KeyRemapper, ModuleSnapshot, PyTorchToBurnAdapter, SafetensorsStore};
 
-    let device = Default::default();
-    let mut model = Mmdit::<Bk>::init(MmditConfig::tiny(), &device);
+    let device = cpu_device();
+    let mut model = Mmdit::init(MmditConfig::tiny(), &device);
 
     // Sequential-index + `mod`-keyword renames, then the nn.Linear transpose.
-    let remapper = KeyRemapper::from_patterns(Mmdit::<Bk>::key_remap().to_vec())
-        .expect("valid remap patterns");
+    let remapper =
+        KeyRemapper::from_patterns(Mmdit::key_remap().to_vec()).expect("valid remap patterns");
     // `BaseLinear` is an enum in the module tree; skip its variant name in
     // key paths so `blocks.0.attn.wq.weight` matches (not `…wq.Plain.weight`).
     let mut store = SafetensorsStore::from_file(SAFETENSORS)
@@ -132,31 +130,25 @@ fn load_tiny<Bk: burn::tensor::backend::Backend>(expected_tensors: usize) -> Mmd
 
 /// The golden's inputs as tensors: (img_tokens, context, t, pos, mask).
 #[allow(clippy::type_complexity)]
-fn golden_inputs<Bk: burn::tensor::backend::Backend>(
+fn golden_inputs(
     golden: &Golden,
-    device: &Bk::Device,
-) -> (
-    Tensor<Bk, 3>,
-    Tensor<Bk, 4>,
-    Tensor<Bk, 1>,
-    Tensor<Bk, 3>,
-    Tensor<Bk, 2>,
-) {
+    device: &Device,
+) -> (Tensor<3>, Tensor<4>, Tensor<1>, Tensor<3>, Tensor<2>) {
     let s = &golden.img_tokens_shape;
-    let img = Tensor::<Bk, 1>::from_data(
+    let img = Tensor::<1>::from_data(
         TensorData::new(golden.img_tokens.clone(), [golden.img_tokens.len()]),
         device,
     )
     .reshape([s[0], s[1], s[2]]);
     let c = &golden.context_shape;
-    let context = Tensor::<Bk, 1>::from_data(
+    let context = Tensor::<1>::from_data(
         TensorData::new(golden.context.clone(), [golden.context.len()]),
         device,
     )
     .reshape([c[0], c[1], c[2], c[3]]);
-    let t = Tensor::<Bk, 1>::from_data(TensorData::new(golden.t.clone(), [golden.t.len()]), device);
+    let t = Tensor::<1>::from_data(TensorData::new(golden.t.clone(), [golden.t.len()]), device);
     let p = &golden.pos_shape;
-    let pos = Tensor::<Bk, 1>::from_data(
+    let pos = Tensor::<1>::from_data(
         TensorData::new(golden.pos.clone(), [golden.pos.len()]),
         device,
     )
@@ -165,7 +157,7 @@ fn golden_inputs<Bk: burn::tensor::backend::Backend>(
     let mut mask: Vec<f32> = golden.txtmask.iter().map(|&m| m as f32).collect();
     mask.extend(std::iter::repeat_n(1.0f32, s[1]));
     let l = mask.len();
-    let mask = Tensor::<Bk, 1>::from_data(TensorData::new(mask, [l]), device).reshape([1, l]);
+    let mask = Tensor::<1>::from_data(TensorData::new(mask, [l]), device).reshape([1, l]);
     (img, context, t, pos, mask)
 }
 
@@ -214,9 +206,9 @@ fn tiny_mmdit_forward_matches_krea2_golden() {
         )
     );
 
-    let device = Default::default();
-    let model = load_tiny::<B>(golden.safetensors_keys.len());
-    let (img, context, t, pos, mask) = golden_inputs::<B>(&golden, &device);
+    let device = cpu_device();
+    let model = load_tiny(golden.safetensors_keys.len());
+    let (img, context, t, pos, mask) = golden_inputs(&golden, &device);
 
     let trace = model.forward_trace(img, context, t, pos, mask);
 
@@ -279,20 +271,20 @@ fn tiny_mmdit_forward_matches_krea2_golden() {
 fn lora_attach_one_step_on_loaded_mmdit() {
     use burn::module::Module;
     use burn::nn::loss::{MseLoss, Reduction};
-    use burn::optim::{AdamConfig, GradientsParams, Optimizer};
+    use burn::optim::{AdamConfig, GradientsParams};
 
     let golden: Golden = serde_json::from_str(GOLDEN).expect("parse golden json");
-    let device = Default::default();
+    let device = cpu_device().autodiff();
     // Freeze the base: adapters ride on an unmodified model (standard LoRA).
-    let model = load_tiny::<AB>(golden.safetensors_keys.len()).no_grad();
-    let (img, context, t, pos, mask) = golden_inputs::<AB>(&golden, &device);
+    let model = load_tiny(golden.safetensors_keys.len()).no_grad();
+    let (img, context, t, pos, mask) = golden_inputs(&golden, &device);
 
     // The advertised sites cover every trunk projection; delta EVERY one of
     // them (all 7 site kinds × all blocks), so a wiring bug at any single
     // site — not just wq — breaks the zero-init no-op or the grad routing.
     let sites = model.injectable_sites();
     assert_eq!(sites.len(), golden.config.layers * 7);
-    let mut set = LoraAdapters::<AB> {
+    let mut set = LoraAdapters {
         deltas: sites
             .iter()
             .map(|s| LoraDelta::new(s.d_in, s.d_out, 4, 8.0, 0.0, &device))
@@ -349,7 +341,7 @@ fn lora_attach_one_step_on_loaded_mmdit() {
             .is_none()
     );
 
-    let mut optim = AdamConfig::new().init::<AB, LoraAdapters<AB>>();
+    let mut optim = AdamConfig::new().init();
     let grad_params = GradientsParams::from_grads(grads, &set);
     set = optim.step(1e-3, set, grad_params);
     for (delta, target) in set.deltas.iter().zip(&set.targets) {

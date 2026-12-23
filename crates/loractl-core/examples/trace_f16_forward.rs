@@ -1,4 +1,4 @@
-//! Diagnostic (wgpu feature): load the real Krea-2-Raw MMDiT on `Wgpu<f16>`,
+//! Diagnostic (wgpu feature): load the real Krea-2-Raw MMDiT on wgpu at f16,
 //! run one traced forward over a real cached batch, and report the first
 //! non-finite stage — localizes f16 numeric overflow that the offline f32
 //! suite structurally cannot see. Not a test: run on demand while chasing
@@ -18,23 +18,25 @@ fn main() -> anyhow::Result<()> {
 #[cfg(feature = "wgpu")]
 mod wgpu_main {
     use anyhow::{Context, Result, bail};
-    use burn::backend::Wgpu;
     use burn::module::Module;
-    use burn::tensor::{DType, Tensor, TensorData};
+    use burn::tensor::{DType, Device, DeviceKind, FloatDType, Tensor, TensorData};
     use burn_store::{
-        KeyRemapper, ModuleAdapter, ModuleSnapshot, PyTorchToBurnAdapter, SafetensorsStore,
+        FloatCastAdapter, KeyRemapper, ModuleAdapter, ModuleSnapshot, PyTorchToBurnAdapter,
+        SafetensorsStore,
     };
-    use loractl_core::CastFloatsAdapter;
     use loractl_core::config::{BucketMode, DatasetConfig, ModelVariant};
     use loractl_core::dataset::plan_dataset;
     use loractl_core::diffusion_trainer::encoder_fingerprint;
     use loractl_core::mmdit::{Mmdit, MmditConfig, krea2_positions, patchify};
     use std::path::PathBuf;
 
-    type B = Wgpu<burn::tensor::f16>;
-
-    fn stats<const D: usize>(name: &str, t: &Tensor<B, D>) -> bool {
-        let vals: Vec<f32> = t.clone().into_data().convert::<f32>().into_vec().unwrap();
+    fn stats<const D: usize>(name: &str, t: &Tensor<D>) -> bool {
+        let vals: Vec<f32> = t
+            .clone()
+            .into_data()
+            .convert::<f32>()
+            .try_into_vec()
+            .unwrap();
         let bad = vals.iter().filter(|x| !x.is_finite()).count();
         let mx = vals
             .iter()
@@ -51,7 +53,8 @@ mod wgpu_main {
         let args: Vec<String> = std::env::args().collect();
         let base = PathBuf::from(args.get(1).context("arg 1: snapshot dir")?);
         let dataset = PathBuf::from(args.get(2).context("arg 2: dataset dir")?);
-        let device = Default::default();
+        let mut device = Device::wgpu(DeviceKind::DefaultDevice);
+        device.configure(FloatDType::F16)?;
 
         // Real cached batch. A warm cache is a precondition, and now one the
         // API states: `plan_dataset` takes no encoders, so a cold cache is its
@@ -75,24 +78,22 @@ mod wgpu_main {
             |_| {},
         )?;
         let plans = prepared.batches(1);
-        let batch = prepared.load_batch::<B>(&plans[0], &device)?;
+        let batch = prepared.load_batch(&plans[0], &device)?;
         stats("latents", &batch.latents);
         stats("conditioning", &batch.conditioning);
 
         let cfg = MmditConfig::krea2();
         let patch = cfg.patch;
         println!("loading real MMDiT (f16)...");
-        let mut mmdit = Mmdit::<B>::init(cfg, &device);
-        let remapper = KeyRemapper::from_patterns(Mmdit::<B>::key_remap().to_vec()).unwrap();
+        let mut mmdit = Mmdit::init(cfg, &device);
+        let remapper = KeyRemapper::from_patterns(Mmdit::key_remap().to_vec()).unwrap();
         let mut store = SafetensorsStore::from_file(base.join("raw.safetensors"))
             .remap(remapper)
             // Bridge BaseLinear's `Plain`/`Quant` enum-variant path segment
             // (`blocks.0.attn.wq.Plain.weight`) so the checkpoint's
             // `blocks.0.attn.wq.weight` matches — as `load_module` does.
             .skip_enum_variants(true)
-            .with_from_adapter(
-                PyTorchToBurnAdapter.chain(CastFloatsAdapter { target: DType::F16 }),
-            );
+            .with_from_adapter(PyTorchToBurnAdapter.chain(FloatCastAdapter::to(DType::F16)));
         let result = mmdit.load_from(&mut store)?;
         if !result.errors.is_empty() {
             bail!("load errors: {:?}", result.errors);
@@ -111,7 +112,7 @@ mod wgpu_main {
         let img = patchify(batch.latents.clone(), patch);
         let (gh, gw) = (h / patch, w / patch);
         let txt_len = batch.conditioning.dims()[1];
-        let pos = krea2_positions::<B>(txt_len, gh, gw, b, &device);
+        let pos = krea2_positions(txt_len, gh, gw, b, &device);
         let mask = Tensor::cat(
             vec![
                 batch.mask.clone().float(),
@@ -119,7 +120,7 @@ mod wgpu_main {
             ],
             1,
         );
-        let t = Tensor::<B, 1>::from_data(TensorData::new(vec![0.5f32; b], [b]), &device);
+        let t = Tensor::<1>::from_data(TensorData::new(vec![0.5f32; b], [b]), &device);
         let _ = z;
 
         println!("tracing forward...");

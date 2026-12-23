@@ -46,10 +46,10 @@ jobs:
   # Compile-only clippy over the opt-in feature paths kept out of the default
   # `just lint` (they pull heavy/networked deps). One job with sequential steps
   # so the shared burn tree compiles once under a single rust-cache — a matrix
-  # would rebuild burn once per feature. No GPU or network is needed to lint. Commands mirror
+  # would rebuild burn once per feature. No GPU is needed to lint. Commands mirror
   # the justfile recipes `lint-mnist`, `lint-gpt2-real`, `lint-vae-real`,
-  # `lint-qwen3vl-real`, `lint-mmdit-real`, `lint-wgpu`, `lint-cuda`, `lint-flex`,
-  # `lint-plot` (CI parity).
+  # `lint-qwen3vl-real`, `lint-mmdit-real`, `lint-wgpu`, `lint-metal`, `lint-cuda`,
+  # `lint-flex`, `lint-plot` (CI parity).
   feature-lints:
     name: clippy (opt-in feature paths)
     runs-on: ubuntu-latest
@@ -71,15 +71,18 @@ jobs:
         run: cargo clippy -p loractl-core --all-targets --features mmdit-real -- -D warnings
       - name: clippy (wgpu)
         run: cargo clippy -p loractl-core --all-targets --features wgpu -- -D warnings
-      # Compiles without nvcc or a GPU; the CUDA libraries load at run time.
+      # Compiles on Linux; only running it needs macOS.
+      - name: clippy (metal)
+        run: cargo clippy -p loractl-core --all-targets --features metal -- -D warnings
+      # Compiles without nvcc or a GPU; the CUDA libraries load at run time. The
+      # build downloads a prebuilt LLVM from tracel-ai's GitHub releases. This
+      # lane also guards the llvm-sys pin in crates/loractl-core/Cargo.toml.
       - name: clippy (cuda)
         run: cargo clippy -p loractl-core --all-targets --features cuda -- -D warnings
       - name: clippy (flex)
-        run: cargo clippy -p loractl-core --all-targets --features flex-rayon,flex-simd -- -D warnings
+        run: cargo clippy -p loractl-core --all-targets --features flex-simd -- -D warnings
       - name: clippy (plot)
         run: cargo clippy -p loractl-cli --all-targets --features plot -- -D warnings
-      # NOTE: the `candle` feature is NOT linted here — candle-metal pulls
-      # objc2, which only compiles on Apple platforms. Lint locally with `just lint-candle` on macOS.
 
   # Supply-chain gate: allowed licenses + banned/duplicate crates + crate
   # sources, configured by deny.toml. Advisories are intentionally NOT here —

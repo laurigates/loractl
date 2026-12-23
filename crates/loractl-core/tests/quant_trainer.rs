@@ -19,6 +19,9 @@
 //!    loaded with `quant: int8` trains e2e, exercising `load_quant_module`'s
 //!    fp8-snapshot branch (fp8 → f32 → int8).
 
+#[cfg(feature = "cuda")]
+mod common;
+
 use loractl_core::config::{
     BucketMode, ComputeConfig, DatasetConfig, LoraConfig, ModelConfig, ModelVariant, OptimConfig,
     OutputConfig, TargetSpec, TaskKind,
@@ -173,11 +176,11 @@ fn quant_int8_on_wgpu_is_rejected_as_untested() {
 }
 
 #[test]
-fn quant_int8_on_candle_is_rejected() {
-    let message = quant_bail(BackendKind::Candle, Precision::F32, Quant::Int8);
+fn quant_int8_on_metal_is_rejected_as_untested() {
+    let message = quant_bail(BackendKind::Metal, Precision::F32, Quant::Int8);
     assert!(
-        message.contains("not supported on the Candle") && message.contains("int8"),
-        "candle+int8 must name the unsupported backend, got: {message}"
+        message.contains("metal is untested") && message.contains("bf16"),
+        "metal+int8 must point at bf16 for metal memory savings, got: {message}"
     );
 }
 
@@ -213,11 +216,11 @@ fn quant_int4_on_wgpu_is_rejected_as_untested() {
 }
 
 #[test]
-fn quant_int4_on_candle_is_rejected() {
-    let message = quant_bail(BackendKind::Candle, Precision::F32, Quant::Int4);
+fn quant_int4_on_metal_is_rejected_as_untested() {
+    let message = quant_bail(BackendKind::Metal, Precision::F32, Quant::Int4);
     assert!(
-        message.contains("not supported on the Candle") && message.contains("int4"),
-        "candle+int4 must name the unsupported backend, got: {message}"
+        message.contains("metal is untested") && message.contains("bf16"),
+        "metal+int4 must point at bf16 for metal memory savings, got: {message}"
     );
 }
 
@@ -639,12 +642,16 @@ fn tiny_krea2_cuda_int8_trains_e2e() {
     cfg.compute.backend = BackendKind::Cuda; // cuda + f32 (default precision) + int8
     cfg.compute.quant = Quant::Int8;
 
+    let device = common::gpu_device(&cfg.compute, "Cuda");
     let mut losses = Vec::new();
     let mut finished = None;
     let mut quant_accounting = None;
     let adapter = DiffusionTrainer
         .train(&cfg, &mut |event| match event {
-            TrainEvent::Step { loss, .. } => losses.push(loss),
+            TrainEvent::Step { loss, .. } => {
+                common::assert_in_use(&device);
+                losses.push(loss);
+            }
             TrainEvent::Finished { adapter_path } => finished = Some(adapter_path),
             TrainEvent::Warning { message } if message.contains("int8-quantized") => {
                 quant_accounting = Some(message)
@@ -687,12 +694,16 @@ fn tiny_krea2_cuda_int4_trains_e2e() {
     cfg.compute.backend = BackendKind::Cuda; // cuda + f32 (default precision) + int4
     cfg.compute.quant = Quant::Int4;
 
+    let device = common::gpu_device(&cfg.compute, "Cuda");
     let mut losses = Vec::new();
     let mut finished = None;
     let mut quant_accounting = None;
     let adapter = DiffusionTrainer
         .train(&cfg, &mut |event| match event {
-            TrainEvent::Step { loss, .. } => losses.push(loss),
+            TrainEvent::Step { loss, .. } => {
+                common::assert_in_use(&device);
+                losses.push(loss);
+            }
             TrainEvent::Finished { adapter_path } => finished = Some(adapter_path),
             TrainEvent::Warning { message } if message.contains("int4-quantized") => {
                 quant_accounting = Some(message)

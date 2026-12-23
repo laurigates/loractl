@@ -13,19 +13,17 @@ use loractl_core::config::{
     DatasetConfig, LoraConfig, ModelConfig, ModelVariant, OptimConfig, OutputConfig, TargetSpec,
     TaskKind,
 };
+use loractl_core::cpu_device;
 use loractl_core::dataset::{
     ConditioningChoice, ConditioningPolicy, PreparedDataset, plan_dataset, plan_for_step,
     prepare_dataset, reachable_tag_variants, tag_dropout_cost,
 };
 use loractl_core::tag_dropout::{CaptionPolicy, tag_variant};
 use loractl_core::{
-    BurnTrainer, DiffusionTrainer, NdArray, PhaseName, TrainConfig, TrainEvent, Trainer,
-    read_metadata,
+    BurnTrainer, DiffusionTrainer, PhaseName, TrainConfig, TrainEvent, Trainer, read_metadata,
 };
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
-
-type B = NdArray;
 
 const FINGERPRINT: &str = "mock-v1";
 
@@ -226,14 +224,10 @@ fn config(dir: &Path, rate: f32, variants: u32) -> DatasetConfig {
     }
 }
 
-fn encode_image(x: Tensor<B, 4>) -> anyhow::Result<Tensor<B, 4>> {
+fn encode_image(x: Tensor<4>) -> anyhow::Result<Tensor<4>> {
     Ok(burn::tensor::module::avg_pool2d(
         x,
-        [8, 8],
-        [8, 8],
-        [0, 0],
-        true,
-        false,
+        burn::tensor::ops::AvgPoolOptions::new([8, 8]).with_stride([8, 8]),
     ))
 }
 
@@ -248,8 +242,8 @@ fn live(text: &str) -> usize {
     1 + text.len() % 4
 }
 
-fn encode_caption(text: &str) -> anyhow::Result<(Tensor<B, 4>, Tensor<B, 2, Int>)> {
-    let device = Default::default();
+fn encode_caption(text: &str) -> anyhow::Result<(Tensor<4>, Tensor<2, Int>)> {
+    let device = cpu_device();
     let mask: Vec<i64> = (0..4).map(|i| i64::from(i < live(text))).collect();
     Ok((
         Tensor::from_data(
@@ -263,10 +257,10 @@ fn encode_caption(text: &str) -> anyhow::Result<(Tensor<B, 4>, Tensor<B, 2, Int>
 /// The prepared dataset and every text the caption encoder was given.
 fn prepare(config: &DatasetConfig) -> (PreparedDataset, Vec<String>) {
     let seen = RefCell::new(Vec::new());
-    let prepared = prepare_dataset::<B>(
+    let prepared = prepare_dataset(
         config,
         FINGERPRINT,
-        &Default::default(),
+        &cpu_device(),
         encode_image,
         |text| {
             seen.borrow_mut().push(text.to_string());
@@ -297,19 +291,18 @@ fn rows(
     let plans = prepared.batches(2);
     assert_eq!(plans.len(), batches);
     let batch = prepared
-        .load_batch_with::<B>(
-            plan_for_step(&plans, step),
-            step,
-            policy,
-            &Default::default(),
-        )
+        .load_batch_with(plan_for_step(&plans, step), step, policy, &cpu_device())
         .expect("load");
-    let cond = batch.conditioning.into_data().into_vec::<f32>().unwrap();
+    let cond = batch
+        .conditioning
+        .into_data()
+        .try_into_vec::<f32>()
+        .unwrap();
     let mask = batch
         .mask
         .into_data()
         .convert::<i64>()
-        .into_vec::<i64>()
+        .try_into_vec::<i64>()
         .unwrap();
     cond.chunks(4 * 2 * 8)
         .zip(mask.chunks(4))
@@ -453,10 +446,10 @@ fn a_dataset_with_nothing_to_drop_is_refused_by_name() {
     write_png(&dir.0, "a.png", 1);
     std::fs::write(dir.0.join("a.txt"), "one long sentence").unwrap();
     let config = config(&dir.0, 0.5, 4);
-    let err = prepare_dataset::<B>(
+    let err = prepare_dataset(
         &config,
         FINGERPRINT,
-        &Default::default(),
+        &cpu_device(),
         |_| panic!("refused before any encode"),
         |_| panic!("refused before any encode"),
         |_| {},
@@ -482,13 +475,13 @@ fn planning_without_the_variants_or_over_a_misshapen_one_is_an_error() {
         "{err}"
     );
 
-    let err = prepare_dataset::<B>(
+    let err = prepare_dataset(
         &config(&dir.0, 0.5, 4),
         FINGERPRINT,
-        &Default::default(),
+        &cpu_device(),
         encode_image,
         |_| {
-            let device = Default::default();
+            let device = cpu_device();
             Ok((
                 Tensor::zeros([1, 2, 2, 8], &device),
                 Tensor::zeros([1, 2], &device),

@@ -5,8 +5,10 @@
 //! - **Numeric comparison** ([`max_abs_diff`], [`cosine`], [`assert_stage`]) —
 //!   used by the staged-parity suite (`*_parity.rs`, `*_real.rs`), which is
 //!   partly always-compiled and partly behind the opt-in real-weights features.
-//! - **GPU smoke** ([`smoke_config`], [`run_smoke`]) — used by `wgpu_smoke.rs`
-//!   and `cuda_smoke.rs`, each fully feature-gated at file level.
+//! - **GPU smoke** ([`smoke_config`], [`run_smoke`], [`gpu_device`],
+//!   [`assert_in_use`]) — used by `wgpu_smoke.rs`, `wgpu_f16_smoke.rs`,
+//!   `cuda_smoke.rs` and the cuda tests of the diffusion suites, all
+//!   feature-gated.
 //!
 //! Every integration test is its own crate, so Cargo compiles this module
 //! separately into each consumer, and each consumer uses only a subset of it.
@@ -14,6 +16,8 @@
 //! blanket allow, which is what keeps `just lint`'s `-D warnings` green.
 #![allow(dead_code)]
 
+use loractl_core::Device;
+use loractl_core::compute::resolve_device;
 use loractl_core::config::{
     ComputeConfig, DatasetConfig, LoraConfig, OptimConfig, OutputConfig, TaskKind,
 };
@@ -68,6 +72,28 @@ pub fn assert_stage(name: &str, got: &[f32], want: &[f32], tol: f32) {
     eprintln!("{name}: max|Δ| = {diff:e} (tol {tol:e})");
 }
 
+/// The device `compute` selects, checked to belong to the GPU `runtime` ("Cuda"
+/// or "Wgpu").
+///
+/// Backends share one tensor type, so a smoke that lands on the CPU compiles and
+/// passes. Every GPU smoke takes its device from here.
+pub fn gpu_device(compute: &ComputeConfig, runtime: &str) -> Device {
+    let device = resolve_device(compute).expect("the smoke's backend is in this build");
+    let name = format!("{device:?}");
+    assert!(name.contains(runtime), "expected {runtime}, got {name}");
+    device
+}
+
+/// Assert that `device` holds live tensors, which is what a run using it looks
+/// like from outside. The CPU backend reports no pool at all.
+pub fn assert_in_use(device: &Device) {
+    let usage = device.memory_pool_usage();
+    assert!(
+        usage.as_ref().is_some_and(|u| u.bytes_in_use > 0),
+        "nothing is allocated on {device:?}, so the run is on another device: {usage:?}"
+    );
+}
+
 /// Build the smoke's TrainConfig for the given compute selection.
 pub fn smoke_config(compute: ComputeConfig, tag: &str, steps: u64) -> (TrainConfig, PathBuf) {
     let nanos = std::time::SystemTime::now()
@@ -107,9 +133,9 @@ pub fn smoke_config(compute: ComputeConfig, tag: &str, steps: u64) -> (TrainConf
     (config, out_dir)
 }
 
-/// Drive one training run and apply the portability assertions (finite,
-/// decreasing loss; one Step per step; adapter written).
-pub fn run_smoke(config: &TrainConfig, steps: u64) -> PathBuf {
+/// Drive one training run and apply the portability assertions (on `device`;
+/// finite, decreasing loss; one Step per step; adapter written).
+pub fn run_smoke(config: &TrainConfig, steps: u64, device: &Device) -> PathBuf {
     let mut losses = Vec::new();
     let mut started_total = None;
     let mut step_count = 0u64;
@@ -120,6 +146,9 @@ pub fn run_smoke(config: &TrainConfig, steps: u64) -> PathBuf {
         .train(config, &mut |event| match event {
             TrainEvent::Started { total_steps } => started_total = Some(total_steps),
             TrainEvent::Step { loss, .. } => {
+                if step_count == 0 {
+                    assert_in_use(device);
+                }
                 step_count += 1;
                 losses.push(loss);
             }
@@ -154,4 +183,18 @@ pub fn run_smoke(config: &TrainConfig, steps: u64) -> PathBuf {
         adapter.display()
     );
     adapter
+}
+
+/// Reload a smoke's adapter on the GPU it was trained on and forward once.
+///
+/// This is the reseed, reconstruct, forward path of
+/// `.claude/rules/burn-lazy-param-init.md`, off the CPU backend.
+pub fn reload_and_sample(adapter: &std::path::Path, device: &Device) {
+    let model = loractl_core::adapter::load_adapter(adapter, device).expect("reload the adapter");
+    assert_eq!(&model.fc1.weight.val().device(), device);
+    let out = loractl_core::sample::run_sample(&model, 0, device).expect("sample on the GPU");
+    assert!(
+        out.logits.iter().all(|l| l.is_finite()),
+        "reloaded logits should be finite"
+    );
 }
