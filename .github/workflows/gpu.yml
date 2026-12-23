@@ -144,8 +144,8 @@ jobs:
   # wgpu on this Linux box resolves to the Vulkan path, which burn#5162
   # corrupted under burn 0.21 (params-only pruned backward — see the
   # cross-platform truth table in .claude/rules/burn-wgpu-metal-numerics.md).
-  # Not re-measured on a GPU under 0.22, so this job may still come back RED; it
-  # is kept as the CAEF-mirror portability proof.
+  # Under 0.22 the f32 smoke passes and the f16 smoke still ends in NaN, so this
+  # job comes back RED; it is kept as the CAEF-mirror portability proof.
   wgpu-smokes:
     name: wgpu smokes (self-hosted GPU)
     if: inputs.suite == 'wgpu' || inputs.suite == 'all'

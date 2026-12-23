@@ -6,8 +6,16 @@ paths:
 
 **The workspace is on burn 0.22.1 and the tables below are from 0.21.** They have not
 been repeated on a real GPU or a Mac, so treat #5162 as open until the ladder at the
-end says otherwise. The one 0.22 data point is `grad_compare` on Mesa's software
-Vulkan driver (lavapipe, 2026-12-23), loaded weights, params-only:
+end says otherwise. The synthetic smokes of `just test-wgpu` did run on both versions,
+on popos (RTX 4090, Vulkan, 2026-12-23):
+
+| smoke | burn 0.21 (`b43ace6`) | burn 0.22 (`c89ffdf`) |
+|---|---|---|
+| `wgpu_training_smoke` (f32) | NaN adapter, save refused | pass |
+| `wgpu_f16_checkpointing_smoke` | NaN adapter, save refused | **NaN adapter, save refused** |
+
+`just test-cuda` passes on 0.22 on the same card. `grad_compare` on 0.22 has run only on
+Mesa's software Vulkan driver (lavapipe, 2026-12-23), loaded weights, params-only:
 
 | arm | loss | LoRA B-grads |
 |---|---|---|
