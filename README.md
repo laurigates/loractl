@@ -163,7 +163,14 @@ separate, CPU-only binary: `cargo install --path crates/loractl-api`.
   default; see `config/examples/lora.yaml`. Before the first step the run
   reports how many rows it will train unconditioned (`caption dropout: 37 of
   400 rows over steps 1..=200 (9.3%)`, #251), exact rather than estimated
-  because the generator is pure. Per-tag dropout is #220.
+  because the generator is pure.
+- **Per-tag caption dropout** (#220). `dataset.caption_tag_dropout_rate`
+  (default `0.0`) drops each comma-separated tag with that probability,
+  independently (kohya's `--caption_tag_dropout_rate`), so tags that are on
+  every caption still work in a prompt that has only some of them. It does not
+  detach a look that every image shares from its token; that needs images
+  without it. See [Per-tag caption dropout](#per-tag-caption-dropout) for the
+  cost.
 - **Numerics proof.** `just test` runs an always-on, offline test that pins the
   LoRA toy's trained factors and per-step losses against a checked-in PyTorch
   golden (`1e-5` tolerance; frozen base bit-exact), plus a black-box
@@ -383,6 +390,9 @@ dataset:
   # min_bucket_resolution:   # grid only; defaults to resolution / 2
   # caption_dropout_rate: 0.05  # (#219) chance per example per step that the
   #                          # caption is replaced by "" — default 0 (off)
+  # caption_tag_dropout_rate: 0.2   # (#220) chance per tag — default 0 (off)
+  # caption_tag_dropout_variants: 4 # cached tag subsets per caption
+  # caption_keep_tags: 1            # leading tags that never drop
 ```
 
 - **Any size and aspect ratio is accepted — no pre-processing needed.** Each
@@ -433,6 +443,37 @@ captioner for any OpenAI-compatible vision server, such as a local Ollama:
 ```sh
 CAPTION_MODEL=<vision-model> loractl captions draft path/to/my-images --with scripts/caption-openai.py --trigger-word "sks woman"
 ```
+
+#### Per-tag caption dropout
+
+Each tag subset is a separate text encoding (60 MiB on Krea 2), so subsets are
+not drawn freely at every step. Each caption gets
+`caption_tag_dropout_variants` of them, encoded up front, and training cycles
+through them, one per epoch.
+
+- **Cost.** At the default 4 variants, 50 images need up to 200 extra encodes
+  and 11.7 GiB of cache on top of the 2.9 GiB for the captions. Equal subsets
+  of a caption are stored once, so the real figure is lower. The run warns with
+  the number of encodes and their size before the first one, and skips variants
+  it is too short to reach (one is used per epoch).
+- **Reuse.** The subsets depend on the caption, the file name, the rate and
+  `caption_keep_tags`, not on `seed`, so a seed or learning-rate sweep shares them. Raising the variant
+  count encodes only the new ones.
+- **`caption_keep_tags: 1`** keeps the first tag, normally the trigger word, so
+  no image is ever trained with another tag but without the trigger. Set it to
+  `0` to let the trigger drop as well.
+- **Choosing the count.** For two tags that can both drop, the share of images
+  that never show one without the other is about 21% at rate 0.2 with 4
+  variants, and 5% with 8. At rate 0.1 it is 45% and 20%. Use 8 or more at low
+  rates or for sets of about 10 images. These are computed, not measured on a
+  trained adapter.
+- **Tag captions only.** A sentence is split at its commas too. A run whose
+  captions have nothing to drop is refused.
+- **Cleaning up.** `loractl cache prune` removes the variants of edited or
+  deleted captions. It keeps those of a rate you no longer use; delete them with
+  `rm <dataset>/.loractl-cache/*.tagdrop.safetensors`.
+
+With `caption_dropout_rate` also set, the whole caption is decided first.
 
 #### Bucketing knobs
 

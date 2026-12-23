@@ -252,7 +252,9 @@ guarantee relative to `phase`/`step` — a **resume announcement** (#180).
 Two warnings have an ordering guarantee: on the diffusion path the fit-envelope
 advisory and the skipped-images warning both precede the run's first `encode`
 phase event, and so the text encoder and VAE load, every image decode, and the
-MMDiT.
+MMDiT. The tag-dropout warning (#220) comes right after that first event, still
+before anything is encoded or loaded: it says how many caption variants the run
+will encode, or that none of them dropped a tag.
 
 The **fit-envelope advisory** (#179) fires when a config leaves the one
 configuration this repo has measured (512px, int4, block-level gradient

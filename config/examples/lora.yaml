@@ -42,6 +42,12 @@ dataset:
   #                            # tool; a subject adapter often wants 0. Env:
   #                            # LORACTL_DATASET__CAPTION_DROPOUT_RATE. One
   #                            # extra cached conditioning per run.
+  # Per-tag caption dropout (#220; kohya's --caption_tag_dropout_rate), for
+  # comma-separated tag captions. Default 0 (off):
+  # caption_tag_dropout_rate: 0.2   # probability that each tag is missing
+  # caption_tag_dropout_variants: 4 # tag subsets encoded and cached per caption
+  #                                 # (at least 2); cycled once per epoch
+  # caption_keep_tags: 1            # leading tags that never drop (the trigger)
 
 optim:
   lr: 1.0e-4            # the PEAK rate (what --lr sets)

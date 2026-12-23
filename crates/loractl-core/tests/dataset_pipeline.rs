@@ -247,6 +247,7 @@ fn prepare_encodes_once_reuses_cache_and_batches_per_bucket() {
         bucketing: BucketMode::Aspects,
         min_bucket_resolution: None,
         caption_dropout_rate: 0.0,
+        ..Default::default()
     };
     let device = Default::default();
 
@@ -518,6 +519,7 @@ fn corrupted_cache_file_is_an_error_not_a_panic() {
         bucketing: BucketMode::Aspects,
         min_bucket_resolution: None,
         caption_dropout_rate: 0.0,
+        ..Default::default()
     };
     let device = Default::default();
 
@@ -851,6 +853,7 @@ fn empty_dataset_folder_fails_fast() {
         bucketing: BucketMode::Aspects,
         min_bucket_resolution: None,
         caption_dropout_rate: 0.0,
+        ..Default::default()
     };
     let device = Default::default();
     let result = prepare_dataset::<B>(&config, "mock-v1", &device, Ok, mock_encode_caption, |_| {});
@@ -2021,6 +2024,42 @@ fn an_image_edited_during_the_encode_phase_is_an_error() {
         "{err}"
     );
     assert!(!cache_names(&dir).iter().any(|n| n.starts_with("16.png.")));
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Tag-dropout variants (#220) live and die with their caption, not with their
+/// own text: no current caption has that text.
+#[test]
+fn stale_cache_files_keeps_the_variants_of_a_current_caption() {
+    let dir = temp_dataset_dir("dataset-stale-variants");
+    for stem in ["a", "b.v2", "c"] {
+        write_png(&dir, &format!("{stem}.png"), 64, 64);
+        std::fs::write(dir.join(format!("{stem}.txt")), "sks, x, y, z").unwrap();
+    }
+    count_encodes(&DatasetConfig {
+        caption_tag_dropout_rate: 0.9,
+        ..config_for(&dir)
+    });
+    let variants = |stem: &str| -> Vec<PathBuf> {
+        cache_names(&dir)
+            .iter()
+            .filter(|n| n.starts_with(&format!("{stem}.")) && n.contains(".tagdrop."))
+            .map(|n| dir.join(".loractl-cache").join(n))
+            .collect()
+    };
+    let (edited, removed) = (variants("b.v2"), variants("c"));
+    assert!(!variants("a").is_empty() && !edited.is_empty() && !removed.is_empty());
+    assert_eq!(stale_cache_files(&dir).unwrap(), Vec::<PathBuf>::new());
+
+    std::fs::write(dir.join("b.v2.txt"), "sks, x, y").unwrap();
+    std::fs::remove_file(dir.join("c.png")).unwrap();
+    let stale: Vec<PathBuf> = stale_cache_files(&dir)
+        .unwrap()
+        .into_iter()
+        .filter(|p| p.to_string_lossy().contains(".tagdrop."))
+        .collect();
+    assert_eq!(stale, [edited, removed].concat());
 
     std::fs::remove_dir_all(&dir).ok();
 }

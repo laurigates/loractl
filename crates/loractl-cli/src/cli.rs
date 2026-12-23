@@ -22,7 +22,11 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tracing_subscriber::prelude::*;
-use tracing_subscriber::{EnvFilter, filter::LevelFilter, fmt};
+use tracing_subscriber::{
+    EnvFilter,
+    filter::{FilterExt, LevelFilter, filter_fn},
+    fmt,
+};
 
 #[derive(Parser)]
 #[command(
@@ -443,6 +447,12 @@ struct SampleCmd {
     prompt: Option<String>,
 }
 
+/// Target for asking whether the *console* shows a level. `tracing::enabled!`
+/// is true when any layer wants the event, and the Sentry layer wants every INFO
+/// one, so [`init_telemetry`] excludes this target there. The console filter's
+/// `loractl` directives match it by prefix.
+const CONSOLE_PROBE: &str = "loractl::console_probe";
+
 /// Initialize GlitchTip telemetry (via the Sentry-compatible SDK) and tracing.
 ///
 /// Returns a guard that must be held for the lifetime of the process —
@@ -477,7 +487,11 @@ pub fn init_telemetry(verbosity: Verbosity) -> sentry::ClientInitGuard {
 
     tracing_subscriber::registry()
         .with(fmt::layer().with_target(false).with_filter(filter))
-        .with(sentry::integrations::tracing::layer().with_filter(LevelFilter::INFO))
+        .with(
+            sentry::integrations::tracing::layer().with_filter(
+                LevelFilter::INFO.and(filter_fn(|meta| meta.target() != CONSOLE_PROBE)),
+            ),
+        )
         .init();
 
     if guard.is_enabled() {
@@ -846,7 +860,7 @@ impl PhaseLog {
     ) -> bool {
         // Everything is worth a line at DEBUG and above; the throttle exists
         // only to keep the default `-v` (INFO) ladder readable.
-        let verbose = tracing::enabled!(tracing::Level::DEBUG);
+        let verbose = tracing::enabled!(target: CONSOLE_PROBE, tracing::Level::DEBUG);
         let decile = match (done, total) {
             (Some(done), Some(total)) if total > 0 => {
                 Some((done.saturating_mul(10) / total).min(10))
@@ -957,8 +971,8 @@ fn render_event(bar: &ProgressBar, phase_log: &mut PhaseLog, event: TrainEvent) 
             if phase_log.should_log(name.as_str(), &detail, done, total) {
                 match phase_sink(
                     bar.is_hidden(),
-                    tracing::enabled!(tracing::Level::INFO),
-                    tracing::enabled!(tracing::Level::WARN),
+                    tracing::enabled!(target: CONSOLE_PROBE, tracing::Level::INFO),
+                    tracing::enabled!(target: CONSOLE_PROBE, tracing::Level::WARN),
                 ) {
                     PhaseSink::Log => bar.suspend(|| tracing::info!("{message}")),
                     // stderr, NOT stdout: the bar and the tracing fmt layer both
@@ -1947,6 +1961,36 @@ mod tests {
                 format!("{err:#}").contains("caption_dropout_rate"),
                 "{err:#}"
             );
+            Ok(())
+        });
+    }
+
+    /// #220: the tag-dropout keys have no CLI flags either.
+    #[test]
+    fn env_layer_reaches_the_tag_dropout_keys() {
+        Jail::expect_with(|jail| {
+            jail.create_file(
+                "tags.yaml",
+                "steps: 10\n\
+                 model:\n  base: synthetic\n\
+                 dataset:\n  path: unused\n  caption_tag_dropout_rate: 0.1\n\
+                 lora: {}\n",
+            )?;
+            let keys = || {
+                let d = resolve_config(&cmd_for("tags.yaml"))
+                    .expect("resolve")
+                    .dataset;
+                (
+                    d.caption_tag_dropout_rate,
+                    d.caption_tag_dropout_variants,
+                    d.caption_keep_tags,
+                )
+            };
+            assert_eq!(keys(), (0.1, 4, 1));
+            jail.set_env("LORACTL_DATASET__CAPTION_TAG_DROPOUT_RATE", "0.4");
+            jail.set_env("LORACTL_DATASET__CAPTION_TAG_DROPOUT_VARIANTS", "8");
+            jail.set_env("LORACTL_DATASET__CAPTION_KEEP_TAGS", "0");
+            assert_eq!(keys(), (0.4, 8, 0));
             Ok(())
         });
     }

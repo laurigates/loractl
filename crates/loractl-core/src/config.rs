@@ -532,6 +532,10 @@ impl<'de> Deserialize<'de> for BucketMode {
     }
 }
 
+/// Upper bound of [`DatasetConfig::caption_tag_dropout_variants`]. Far above any
+/// affordable cache; it keeps a typo from exhausting memory.
+const MAX_TAG_DROPOUT_VARIANTS: u32 = 1024;
+
 /// Where and how to read training data.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -617,15 +621,60 @@ pub struct DatasetConfig {
     /// Rejected unless finite and in `[0, 1]`
     /// ([`validate`](Self::validate)); rejected by the synthetic/MNIST
     /// trainers, which have no captions to drop. Whole-caption dropout does
-    /// **not** decorrelate co-occurring tags — that is per-tag dropout (#220).
+    /// **not** decorrelate co-occurring tags; see
+    /// [`caption_tag_dropout_rate`](Self::caption_tag_dropout_rate).
     ///
     /// Env override: `LORACTL_DATASET__CAPTION_DROPOUT_RATE` (no CLI flag).
     #[serde(default)]
     pub caption_dropout_rate: f32,
+
+    /// Per-tag probability, in `[0, 1]`, that a comma-separated tag is missing
+    /// from a caption for one step (#220; kohya's
+    /// `--caption_tag_dropout_rate`). Default `0.0` = off: nothing extra is
+    /// encoded and trajectories are unchanged.
+    ///
+    /// Tags that appear on every caption cannot be told apart, so what they
+    /// describe attaches to the group. Dropping them independently lets each
+    /// one work in a prompt that has only some of them. It does **not** detach
+    /// a property that every image has from its token; that needs images
+    /// without the property.
+    ///
+    /// Each distinct subset is a separate cached conditioning tensor (60 MiB on
+    /// Krea 2), so a caption gets
+    /// [`caption_tag_dropout_variants`](Self::caption_tag_dropout_variants)
+    /// fixed subsets and training cycles through them, one per epoch. A prose
+    /// caption is split at its commas too, so this is for tag captions.
+    ///
+    /// Rejected by the synthetic/MNIST trainers, and when no caption has a
+    /// droppable tag.
+    ///
+    /// Env override: `LORACTL_DATASET__CAPTION_TAG_DROPOUT_RATE` (no CLI flag).
+    #[serde(default)]
+    pub caption_tag_dropout_rate: f32,
+
+    /// Tag subsets cached per caption when
+    /// [`caption_tag_dropout_rate`](Self::caption_tag_dropout_rate) is above
+    /// `0`; at least 2. Default `4`. More variants approximate independent
+    /// dropout better and cost encode time and disk in proportion. A run shorter
+    /// than this many epochs encodes only the ones it reaches.
+    ///
+    /// Env override: `LORACTL_DATASET__CAPTION_TAG_DROPOUT_VARIANTS` (no CLI
+    /// flag).
+    #[serde(default = "defaults::caption_tag_dropout_variants")]
+    pub caption_tag_dropout_variants: u32,
+
+    /// How many leading tags are never dropped (kohya's `keep_tokens`). Default
+    /// `1`, which protects a trigger word written first. Set `0` to let the
+    /// first tag drop as well.
+    ///
+    /// Env override: `LORACTL_DATASET__CAPTION_KEEP_TAGS` (no CLI flag).
+    #[serde(default = "defaults::caption_keep_tags")]
+    pub caption_keep_tags: u32,
 }
 
 impl DatasetConfig {
-    /// Reject a zero `batch_size` and a `caption_dropout_rate` outside `[0, 1]`
+    /// Reject a zero `batch_size`, an out-of-range tag-dropout variant count when
+    /// tag dropout is on, and either caption dropout rate outside `[0, 1]`
     /// (NaN included — `!(0.0..=1.0).contains(&NaN)` is true, so a NaN cannot
     /// slip through a plain `<`/`>` pair). Called by every trainer before any
     /// backend work and again by the dataset entry points, which are `pub`.
@@ -638,6 +687,22 @@ impl DatasetConfig {
                 "dataset.caption_dropout_rate = {} must be a probability in [0, 1] \
                  (0 disables caption dropout)",
                 self.caption_dropout_rate
+            );
+        }
+        if !(0.0..=1.0).contains(&self.caption_tag_dropout_rate) {
+            anyhow::bail!(
+                "dataset.caption_tag_dropout_rate = {} must be a probability in [0, 1] \
+                 (0 disables tag dropout)",
+                self.caption_tag_dropout_rate
+            );
+        }
+        if self.caption_tag_dropout_rate > 0.0
+            && !(2..=MAX_TAG_DROPOUT_VARIANTS).contains(&self.caption_tag_dropout_variants)
+        {
+            anyhow::bail!(
+                "dataset.caption_tag_dropout_variants = {} must be between 2 (a single variant \
+                 would drop the same tags for the whole run) and {MAX_TAG_DROPOUT_VARIANTS}",
+                self.caption_tag_dropout_variants
             );
         }
         Ok(())
@@ -658,6 +723,9 @@ impl Default for DatasetConfig {
             bucketing: BucketMode::default(),
             min_bucket_resolution: None,
             caption_dropout_rate: 0.0,
+            caption_tag_dropout_rate: 0.0,
+            caption_tag_dropout_variants: defaults::caption_tag_dropout_variants(),
+            caption_keep_tags: defaults::caption_keep_tags(),
         }
     }
 }
@@ -1270,6 +1338,12 @@ mod defaults {
     }
     pub fn resolution() -> u32 {
         512
+    }
+    pub fn caption_tag_dropout_variants() -> u32 {
+        4
+    }
+    pub fn caption_keep_tags() -> u32 {
+        1
     }
 }
 
