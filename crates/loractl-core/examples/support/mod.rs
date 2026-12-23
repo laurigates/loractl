@@ -36,12 +36,9 @@ pub const GPU_ARMS: [&str; 6] = [
     "cuda-f16",
 ];
 
-/// The device behind an arm's name, with its precision set. `None` when the
-/// build lacks the arm's backend.
-///
-/// Not `compute::resolve_device`: that refuses the precisions the trainer does
-/// not support, and those are the arms these diagnostics exist for.
-pub fn arm_device(arm: &str) -> Result<Option<Device>> {
+/// The device and the precision an arm's name stands for. `None` when the build
+/// lacks the arm's backend.
+fn parse_arm(arm: &str) -> Result<Option<(Device, FloatDType)>> {
     let (backend, precision) = arm
         .split_once('-')
         .with_context(|| format!("arm {arm:?} is not <backend>-<precision>"))?;
@@ -67,8 +64,17 @@ pub fn arm_device(arm: &str) -> Result<Option<Device>> {
         "bf16" => FloatDType::BF16,
         other => bail!("unknown precision {other:?} in arm {arm:?}"),
     };
-    device
-        .map(|mut device| {
+    Ok(device.map(|device| (device, dtype)))
+}
+
+/// The device behind an arm's name, with its precision set. `None` when the
+/// build lacks the arm's backend.
+///
+/// Not `compute::resolve_device`: that refuses the precisions the trainer does
+/// not support, and those are the arms these diagnostics exist for.
+pub fn arm_device(arm: &str) -> Result<Option<Device>> {
+    parse_arm(arm)?
+        .map(|(mut device, dtype)| {
             if device.settings().float_dtype != dtype {
                 device.configure(dtype).map_err(|e| anyhow!("{arm}: {e}"))?;
             }
@@ -82,7 +88,8 @@ pub fn arm_device(arm: &str) -> Result<Option<Device>> {
 /// this build. A child that crashes is an error, which the caller reports as
 /// that arm's result.
 pub fn run_arm(args: &[String], arm: &str) -> Result<Option<Step>> {
-    if arm_device(arm)?.is_none() {
+    // Only a lookup: a precision set here would stay for the later arms.
+    if parse_arm(arm)?.is_none() {
         return Ok(None);
     }
     let output = Command::new(std::env::current_exe()?)
