@@ -1873,24 +1873,39 @@ where
     // zero steps executed) must not rewrite the header to claim FEWER steps
     // than the file it resumed from.
     let steps_done = total.max(start_step - 1);
-    export_adapters(
-        &set,
-        ExportFormat::Krea2Diffusers,
-        Some(&metadata_for(steps_done, true)),
-        &adapter_path,
-    )
-    .context("writing the final adapter export")?;
-    crate::resume::save_optimizer_state(
-        &optim,
-        &set,
-        crate::resume::OptimProgress {
-            steps_done,
-            loss_scale,
-            clean_streak,
-        },
-        &crate::resume::optim_sidecar_path(&adapter_path),
-    )
-    .context("writing the final optimizer state")?;
+    let final_metadata = metadata_for(steps_done, true);
+    let save_final = |path: &Path| -> Result<()> {
+        export_adapters(
+            &set,
+            ExportFormat::Krea2Diffusers,
+            Some(&final_metadata),
+            path,
+        )
+        .with_context(|| format!("writing the final adapter export to {}", path.display()))?;
+        crate::resume::save_optimizer_state(
+            &optim,
+            &set,
+            crate::resume::OptimProgress {
+                steps_done,
+                loss_scale,
+                clean_streak,
+            },
+            &crate::resume::optim_sidecar_path(path),
+        )
+        .with_context(|| format!("writing the final optimizer state for {}", path.display()))
+    };
+    save_final(&adapter_path)?;
+    // A resumed run overwrites `adapter_path`, so the final step is also kept
+    // under its step number. A rerun that trained no steps has nothing new to
+    // keep.
+    if start_step <= total {
+        let path = config
+            .output
+            .dir
+            .join(format!("checkpoint-{total}.safetensors"));
+        save_final(&path)?;
+        sink(TrainEvent::Checkpoint { step: total, path });
+    }
     sink(TrainEvent::Finished {
         adapter_path: adapter_path.clone(),
     });
