@@ -20,7 +20,9 @@
 
 mod common;
 
-use common::{gpu_device, reload_and_sample, run_smoke, smoke_config};
+use common::{
+    a_failed_allocation_fails_the_read, gpu_device, reload_and_sample, run_smoke, smoke_config,
+};
 use loractl_core::config::{BackendKind, ComputeConfig};
 
 #[test]
@@ -38,4 +40,14 @@ fn cuda_training_smoke() {
     reload_and_sample(&adapter, &device);
 
     let _ = std::fs::remove_dir_all(&out_dir);
+}
+
+#[test]
+#[ignore = "requires an NVIDIA GPU; run via `just test-cuda`"]
+fn cuda_failed_allocation_reaches_the_read() {
+    let compute = ComputeConfig {
+        backend: BackendKind::Cuda,
+        ..ComputeConfig::default()
+    };
+    a_failed_allocation_fails_the_read(&gpu_device(&compute, "Cuda"));
 }

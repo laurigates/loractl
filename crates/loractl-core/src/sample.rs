@@ -21,7 +21,7 @@
 
 use crate::config::TaskKind;
 use crate::model::LoraMlp;
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use burn::tensor::Device;
 use burn::tensor::{Tensor, TensorData};
 use std::path::Path;
@@ -99,7 +99,9 @@ pub fn run_sample(model: &LoraMlp, seed: u64, device: &Device) -> Result<SampleO
     let data = splitmix64_vec(seed, d_in);
     let input = Tensor::<2>::from_data(TensorData::new(data, [1, d_in]), device);
     let logits = model.forward(input);
-    let logits: Vec<f32> = logits.into_data().convert::<f32>().try_into_vec().unwrap();
+    let logits = logits
+        .try_into_vec_as::<f32>()
+        .context("reading the logits from the device")?;
     ensure!(
         logits.iter().all(|l| l.is_finite()),
         "model produced non-finite logits {logits:?} — the adapter may be corrupted \

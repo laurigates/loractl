@@ -60,6 +60,7 @@
 
 use crate::adapter;
 use crate::config::{BackendKind, FlowConfig, Quant, ShiftMode, TaskKind, TrainConfig};
+use crate::diffusion_trainer::read_scalar;
 use crate::event::TrainEvent;
 use crate::flow;
 use crate::model::LoraMlp;
@@ -351,7 +352,7 @@ fn run_classification(
         let loss = loss_fn.forward(logits, y.clone());
         // Read the loss BEFORE `backward()` consumes the graph — this order
         // must match the PyTorch reference's record-before-step ordering.
-        let loss_value: f32 = loss.clone().into_scalar();
+        let loss_value = read_scalar(loss.clone(), "the loss", step)?;
         sink(TrainEvent::Step {
             step,
             loss: loss_value,
@@ -479,7 +480,7 @@ fn run_flow_matching(
         let loss = diff.clone().mul(diff).mean();
         // Read the loss BEFORE `backward()` consumes the graph — this order
         // must match the PyTorch reference's record-before-step ordering.
-        let loss_value: f32 = loss.clone().into_scalar();
+        let loss_value = read_scalar(loss.clone(), "the loss", step)?;
         sink(TrainEvent::Step {
             step,
             loss: loss_value,

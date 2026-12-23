@@ -6,7 +6,7 @@
 //!   used by the staged-parity suite (`*_parity.rs`, `*_real.rs`), which is
 //!   partly always-compiled and partly behind the opt-in real-weights features.
 //! - **GPU smoke** ([`smoke_config`], [`run_smoke`], [`gpu_device`],
-//!   [`assert_in_use`]) — used by `wgpu_smoke.rs`, `wgpu_f16_smoke.rs`,
+//!   [`assert_in_use`], [`a_failed_allocation_fails_the_read`]) — used by `wgpu_smoke.rs`, `wgpu_f16_smoke.rs`,
 //!   `cuda_smoke.rs` and the cuda tests of the diffusion suites, all
 //!   feature-gated.
 //!
@@ -16,12 +16,14 @@
 //! blanket allow, which is what keeps `just lint`'s `-D warnings` green.
 #![allow(dead_code)]
 
-use loractl_core::Device;
+use burn::module::Param;
+use burn::tensor::Tensor;
 use loractl_core::compute::resolve_device;
 use loractl_core::config::{
     ComputeConfig, DatasetConfig, LoraConfig, OptimConfig, OutputConfig, TaskKind,
 };
 use loractl_core::{BurnTrainer, TrainConfig, TrainEvent, Trainer};
+use loractl_core::{Device, ExportFormat, LoraAdapters, LoraDelta, export_adapters};
 use std::path::PathBuf;
 
 /// Peak absolute elementwise difference between two flattened tensors.
@@ -71,6 +73,10 @@ pub fn assert_stage(name: &str, got: &[f32], want: &[f32], tol: f32) {
     assert!(diff <= tol, "{name}: max|Δ| = {diff:e} exceeds tol {tol:e}",);
     eprintln!("{name}: max|Δ| = {diff:e} (tol {tol:e})");
 }
+
+/// Held while a smoke uses the GPU, so that [`assert_in_use`] cannot see another
+/// test's tensors.
+static GPU: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// The device `compute` selects, checked to belong to the GPU `runtime` ("Cuda"
 /// or "Wgpu").
@@ -136,6 +142,7 @@ pub fn smoke_config(compute: ComputeConfig, tag: &str, steps: u64) -> (TrainConf
 /// Drive one training run and apply the portability assertions (on `device`;
 /// finite, decreasing loss; one Step per step; adapter written).
 pub fn run_smoke(config: &TrainConfig, steps: u64, device: &Device) -> PathBuf {
+    let _gpu = GPU.lock().unwrap_or_else(|e| e.into_inner());
     let mut losses = Vec::new();
     let mut started_total = None;
     let mut step_count = 0u64;
@@ -197,4 +204,35 @@ pub fn reload_and_sample(adapter: &std::path::Path, device: &Device) {
         out.logits.iter().all(|l| l.is_finite()),
         "reloaded logits should be finite"
     );
+}
+
+/// An allocation the device cannot make has to come back as an error from the
+/// read of anything computed from it. That is how the trainer learns of an
+/// out-of-memory instead of training on garbage, and why an export cannot write
+/// a factor that was never computed (ADR-0005, Addendum 5).
+///
+/// 64 TiB, so it fails on every card without filling it.
+pub fn a_failed_allocation_fails_the_read(device: &Device) {
+    let _gpu = GPU.lock().unwrap_or_else(|e| e.into_inner());
+    let sum = |t: Tensor<2>| t.sum().try_into_scalar::<f32>();
+    let healthy = || Tensor::<2>::ones([2, 6], device);
+    assert_eq!(sum(healthy()).unwrap(), 12.0);
+
+    let huge = Tensor::<2>::zeros([1 << 22, 1 << 22], device);
+    let dependent = huge.slice([0..2, 0..6]) + 1.0;
+    let err = sum(dependent.clone()).expect_err("computed from a failed allocation");
+    println!("the read reported: {err}");
+
+    let mut set = LoraAdapters {
+        deltas: vec![LoraDelta::new(4, 6, 2, 8.0, 0.0, device)],
+        targets: vec!["transformer.h.0.attn.c_attn".into()],
+    };
+    set.deltas[0].lora_b.weight = Param::from_tensor(dependent);
+    let path = std::env::temp_dir().join(format!("loractl-failed-{}", std::process::id()));
+    let err = export_adapters(&set, ExportFormat::KohyaSs, None, &path)
+        .expect_err("a factor that was never computed");
+    assert!(format!("{err:#}").contains("lora_up"), "{err:#}");
+    assert!(!path.exists());
+
+    assert_eq!(sum(healthy()).expect("unrelated work still runs"), 12.0);
 }

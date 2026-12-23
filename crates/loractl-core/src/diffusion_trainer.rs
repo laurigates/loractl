@@ -1345,7 +1345,7 @@ fn checked_read<T>(read: Result<T, TensorReadError>, what: &str, step: u64) -> R
 }
 
 /// Read a one-element tensor back to the host. This drains the device queue.
-fn read_scalar(tensor: Tensor<1>, what: &str, step: u64) -> Result<f32> {
+pub(crate) fn read_scalar(tensor: Tensor<1>, what: &str, step: u64) -> Result<f32> {
     checked_read(tensor.try_into_scalar::<f32>(), what, step)
 }
 

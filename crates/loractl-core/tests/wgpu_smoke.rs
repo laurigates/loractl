@@ -24,7 +24,9 @@
 
 mod common;
 
-use common::{gpu_device, reload_and_sample, run_smoke, smoke_config};
+use common::{
+    a_failed_allocation_fails_the_read, gpu_device, reload_and_sample, run_smoke, smoke_config,
+};
 use loractl_core::config::{BackendKind, ComputeConfig};
 
 #[test]
@@ -41,4 +43,14 @@ fn wgpu_training_smoke() {
     reload_and_sample(&adapter, &device);
 
     let _ = std::fs::remove_dir_all(&out_dir);
+}
+
+#[test]
+#[ignore = "requires a GPU (Metal on Apple Silicon); run via `just test-wgpu`"]
+fn wgpu_failed_allocation_reaches_the_read() {
+    let compute = ComputeConfig {
+        backend: BackendKind::Wgpu,
+        ..ComputeConfig::default()
+    };
+    a_failed_allocation_fails_the_read(&gpu_device(&compute, "Wgpu"));
 }
