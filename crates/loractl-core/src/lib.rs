@@ -68,6 +68,7 @@
 #![warn(missing_docs)]
 
 pub mod accuracy;
+mod adamw;
 pub mod adapter;
 pub mod adapters;
 mod atomic_file;

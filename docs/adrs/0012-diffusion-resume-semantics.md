@@ -336,9 +336,10 @@ The sidecar format did not change, and a 0.21 run's artifacts resume (#79).
   bytes, which name each entry `{param_id}.momentum.{field}`. Parameter ids are
   still random per construction, so Decision 5's rejection of burn's own format
   stands.
-- burn builds a loaded optimizer state on its default device and moves it to each
-  parameter's device at the next step. In a binary with several GPU backends a
-  resume therefore also touches the default one (CUDA first).
+- burn would build a loaded optimizer state on its default device, the best backend
+  compiled in. In a `cuda,wgpu` build that made a CPU resume fail on a machine
+  without CUDA. `src/adamw.rs` wraps burn's AdamW and keeps the loaded moments on
+  the host until the first step says where they belong.
 - burn still cannot save or restore its RNG state.
 - safetensors 0.8 writes through a temporary file with mode 0600. The atomic
   writer restores the ordinary mode.

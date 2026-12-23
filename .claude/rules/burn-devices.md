@@ -51,5 +51,7 @@ during the run, which checks that the device holds allocations.
 ## burn itself uses the default device in one place
 
 `ModuleOptimizer::load_record` builds the loaded state on `Device::default()` and
-moves it at the next step. With several GPU backends compiled in, a resume touches
-the first one.
+moves it at the next step. In a `cuda,wgpu` build, resuming on the CPU then failed
+on a machine without CUDA. `src/adamw.rs` wraps AdamW so that the loaded moments
+stay on the host until that move. Any other optimizer that is restored needs the
+same treatment.

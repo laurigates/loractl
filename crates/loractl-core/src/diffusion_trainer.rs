@@ -70,6 +70,7 @@
 //! renders; the front-ends changed only at their constructor seam (a
 //! two-armed factory on `model.base`).
 
+use crate::adamw::lora_adamw;
 use crate::adapters::{LoraAdapters, build_adapters, validate_targets};
 use crate::config::{
     BackendKind, ComputeConfig, ModelConfig, ModelVariant, Precision, Quant, TaskKind, TrainConfig,
@@ -90,7 +91,7 @@ use crate::tag_dropout::CaptionPolicy;
 use crate::train::Trainer;
 use anyhow::{Context, Result, anyhow, bail};
 use burn::module::{Module, Param};
-use burn::optim::{AdamWConfig, GradientsParams};
+use burn::optim::GradientsParams;
 use burn::tensor::Device;
 use burn::tensor::quantization::QuantValue;
 use burn::tensor::{DType, Tensor, TensorReadError};
@@ -1747,9 +1748,7 @@ fn run_diffusion(
         })
     };
 
-    let mut optim = AdamWConfig::new()
-        .with_weight_decay(config.optim.weight_decay as f32)
-        .init();
+    let mut optim = lora_adamw(config.optim.weight_decay as f32);
     let mut loss_scale = INITIAL_LOSS_SCALE;
     let mut clean_streak = 0u32;
     let mut skips_at_min_scale = 0u32;
@@ -2566,7 +2565,7 @@ mod step_loss_tests {
     /// ordinary at f16, whose range a squared gradient leaves from 256 on.
     #[test]
     fn a_non_finite_optimizer_state_is_refused_except_at_f16() {
-        use burn::optim::{AdamWConfig, GradientsParams};
+        use burn::optim::GradientsParams;
         let device = cpu_device().autodiff();
         let lora = crate::config::LoraConfig {
             targets: vec![crate::config::TargetSpec {
@@ -2586,7 +2585,7 @@ mod step_loss_tests {
                 up.id,
                 burn::tensor::Tensor::<2>::full(up.dims(), grad, &cpu_device()),
             );
-            let mut optim = AdamWConfig::new().init();
+            let mut optim = crate::adamw::lora_adamw(1e-4);
             let set = optim.step(1e-3, set, grads);
             (optim, set)
         };

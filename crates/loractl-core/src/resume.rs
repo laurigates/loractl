@@ -61,7 +61,8 @@ use safetensors::tensor::Dtype;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-/// The optimizer the diffusion trainer runs: AdamW over one parameter group.
+/// The optimizer the diffusion trainer runs: AdamW over one parameter group
+/// (`src/adamw.rs`).
 pub type LoraOptimizer = ModuleOptimizer;
 
 /// `__metadata__` key naming the sidecar for what it is. Written so
@@ -833,9 +834,8 @@ pub(crate) fn non_finite_moment(
 /// params (and so their ids) with fresh ones, and the ids the optimizer will
 /// route by are the post-import ones.
 ///
-/// burn builds the loaded state on `Device::default()` and moves it to each
-/// parameter's own device at the next step, so in a build with several GPU
-/// backends a resume also touches the default one.
+/// The moments stay on the host until the next step moves them to each
+/// parameter's device (`src/adamw.rs`).
 ///
 /// Every target in `set` must be present with matching shapes; a missing site
 /// or a changed rank is an error naming the site, not a partial restore.
