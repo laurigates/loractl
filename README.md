@@ -142,22 +142,8 @@ separate, CPU-only binary: `cargo install --path crates/loractl-api`.
   and (on the diffusion path) an embedded `__metadata__` header carrying the
   trigger words and training record (see [below](#adapter-metadata--trigger-words-and-the-training-record)).
 - **Resume** (diffusion path). Re-running a config against an output dir that
-  already holds an adapter *continues* it: `steps` is a **total**, not a
-  remainder, so a 200-step artifact re-run with `steps: 500` executes 201..=500.
-  AdamW's moments, the loss scale and the step counter round-trip through a
-  `{name}.optim.safetensors` sidecar that no LoRA loader keys on, and the
-  timestep and noise draws are a function of the global step, so a resumed run
-  continues the sequence the uninterrupted run would have drawn. LoRA dropout
-  masks (`lora.dropout`) are not restored, and the run says so.
-
-  `--resume <file>` names a source explicitly (any `checkpoint-N.safetensors`
-  works) and `--no-resume` forces a fresh start. Without them an artifact whose
-  `__metadata__` says its run did not finish is refused by name unless
-  `--resume-unfinished` is passed, and so is one trained on another dataset
-  folder, base model or set of sites. After an interrupted run the output dir
-  holds checkpoints ahead of the final adapter: re-running the config stops and
-  prints the `--resume` command for the newest one instead of overwriting it.
-  Checkpoints left by a run older than the final adapter do not stop it.
+  already holds an adapter *continues* it. See [Extending or resuming a
+  run](#extending-or-resuming-a-run).
 - **Learning-rate schedules** (#212). `optim.lr` is the peak rate; an optional
   `optim.schedule` block adds linear warmup and a `linear` / `cosine` /
   `exponential` / `step` decay (`constant` is the default, so existing configs
@@ -190,13 +176,72 @@ separate, CPU-only binary: `cargo install --path crates/loractl-api`.
   golden (`1e-5` tolerance; frozen base bit-exact), plus a black-box
   convergence test. `just test-mnist` adds an opt-in real-MNIST accuracy proof.
 
+### Extending or resuming a run
+
+This applies to the diffusion trainer. The synthetic and MNIST demo trainers
+never resume: a rerun starts over.
+
+`steps` is a **total**. To train a finished 500-step LoRA to 1000 steps, set
+`steps: 1000` and run the same config again: it loads
+`<output.dir>/<output.name>.safetensors` and runs steps 501 to 1000. Running a
+finished config again without raising `steps` trains nothing and leaves the file
+as it is.
+
+| Flag | Effect |
+|---|---|
+| `--resume <file>` | Continue from this file, such as a `checkpoint-N.safetensors` |
+| `--no-resume` | Start over, even though the output dir holds an adapter |
+| `--resume-unfinished` | Accept an adapter at the final path whose metadata says its run did not finish |
+
+The weights, the step count and the optimizer state (from
+`<name>.optim.safetensors`, next to the adapter) carry over. Timesteps and noise
+depend only on the seed and the step number, so they continue as well. The masks
+of `lora.dropout` do not. The run prints a warning that says what was and was
+not restored.
+
+Before you extend a run:
+
+- **The final file is overwritten.** The 500-step version stays available as
+  `checkpoint-500.safetensors`. Adapters finished with version 1.1.0 or earlier
+  have no such file, so copy theirs (and `<name>.optim.safetensors`) first.
+  Checkpoint names hold only the step number, so give each experiment its own
+  `output.dir`; another `output.name` is not enough.
+- **After an interruption, name the checkpoint.** A plain rerun stops when the
+  output dir holds a checkpoint newer than the final file, or checkpoints and no
+  final file. It prints the `--resume` command for the newest one and does not
+  pick it up by itself. Checkpoints older than the final file are ignored. Moving
+  a finished adapter out of the output dir has the same effect, because its
+  `checkpoint-N` stays: pass `--no-resume` or use a new `output.dir` to train
+  again. A killed run can leave a `*.tmp<number>-<number>` file, which is safe to
+  delete.
+- **Keep `lora.rank` and `lora.alpha`.** Changing either one is an error.
+- **Keep the base model, the dataset folder's name and `lora.targets`.** If one
+  of them differs, a plain rerun stops, because the adapter at that path looks
+  like another experiment's. `--resume <file>` accepts a different base model or
+  folder name; different targets are always an error.
+- **`linear` and `cosine` schedules follow the new total**, so the learning rate
+  jumps back up at step 501. The run warns about this.
+- **`--no-metadata` files have no step count.** The weights load, but numbering
+  restarts at 1, so `steps: 1000` trains 1000 more steps.
+
+**Changing the images or captions in between** is allowed. The remaining steps use the new
+images and captions, and only what changed is re-encoded. The run does not warn
+that the dataset is different. A new image gets fewer passes than the others,
+and the earlier steps keep the influence of the old captions. That is fine for
+caption fixes or a few extra images. After changing the trigger word, rewriting
+most captions or removing bad images, start over with `--no-resume` and a new
+`output.dir`.
+
+The reasons behind these rules are in
+[ADR-0012](docs/adrs/0012-diffusion-resume-semantics.md).
+
 ### Loss / LR curve (opt-in `plot` feature)
 
 A finished run normally leaves no visual record — the `TrainEvent` stream is
 rendered live and gone. Build the CLI with the `plot` feature and `loractl train`
 also writes **`<output.dir>/<output.name>.curve.png`** beside the adapter (same
-stem) at the end of the run: the loss series on top, the learning rate beneath it
-(flat unless `optim.schedule` is set), both against step.
+stem) at the end of the run: the loss series on top, the learning rate beneath it (flat
+unless `optim.schedule` is set), both against step.
 
 ```
 cargo install --path crates/loractl-cli --features plot      # or: just install wgpu,plot
@@ -277,6 +322,17 @@ is instant even on a multi-gigabyte checkpoint:
 loractl inspect output/my-lora.safetensors        # grouped listing
 loractl inspect output/my-lora.safetensors --json # the raw map
 ```
+
+Two limits to know about:
+
+- **The header describes only the latest run.** After a resume, the start time,
+  settings and dataset facts are those of the last run, and nothing shows that
+  earlier steps used other captions or images (#296). Compare with the
+  `inspect --json` output of an earlier checkpoint.
+- **Your captions are in the file.** `ss_tag_frequency` holds every
+  comma-separated piece of every caption, and a caption without commas appears
+  whole. `--no-metadata` leaves them out, along with the trigger words and the
+  step count.
 
 ### HTTP API
 

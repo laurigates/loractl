@@ -788,8 +788,9 @@ pub struct OutputConfig {
     pub dir: PathBuf,
     /// Base name of the final adapter file (no extension).
     pub name: String,
-    /// Write a checkpoint every N steps (0 = disabled; the final adapter is
-    /// always written).
+    /// Write a checkpoint every N steps (0 = none during the run). The diffusion
+    /// trainer also writes one for the final step, whatever N is, so extending
+    /// the run does not lose it.
     pub checkpoint_every: u64,
     /// Write a validation sample every N steps (0 = disabled).
     pub sample_every: u64,

@@ -388,8 +388,8 @@ fn tiny_krea2_int8_trains_end_to_end_and_exports_kohya() {
         assert!(keys.contains(&expect.to_string()), "missing key {expect}");
     }
 
-    // Mid-run checkpoints are the same kohya layout (steps 5, 10; 12 is final).
-    assert_eq!(checkpoints.len(), 2, "checkpoints at steps 5 and 10");
+    // Checkpoints are the same kohya layout (steps 5, 10, and the final 12).
+    assert_eq!(checkpoints.len(), 3, "checkpoints at steps 5, 10 and 12");
     for (step, path) in &checkpoints {
         assert_eq!(
             kohya_keys(path),
@@ -536,7 +536,7 @@ fn tiny_krea2_int4_trains_end_to_end_and_exports_kohya() {
     let adapter = finished.unwrap_or(adapter);
     let keys = kohya_keys(&adapter);
     assert_eq!(keys.len(), 42, "unexpected int4 export keys: {keys:?}");
-    assert_eq!(checkpoints.len(), 2, "checkpoints at steps 5 and 10");
+    assert_eq!(checkpoints.len(), 3, "checkpoints at steps 5, 10 and 12");
 
     // The adapter genuinely trained on top of the frozen int4 base: zero-init
     // `B` (lora_up) moved off zero (gradients flow through the custom quant op).
