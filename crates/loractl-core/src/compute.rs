@@ -12,7 +12,7 @@
 use crate::config::{BackendKind, CANDLE_REMOVED, ComputeConfig, Precision};
 use anyhow::{Result, bail};
 use burn::tensor::Tensor;
-use burn::tensor::{Device, FloatDType};
+use burn::tensor::{Device, DeviceError, FloatDType};
 
 /// The always-available CPU device: the dataset encode, `sample`, and tests.
 #[allow(deprecated)] // ndarray stays the CPU backend until #226 decides on flex
@@ -145,15 +145,19 @@ fn with_precision(mut device: Device, precision: Precision) -> Result<Device> {
         Precision::F16 => FloatDType::F16,
         Precision::Bf16 => FloatDType::BF16,
     };
-    if let Err(err) = device.configure(want) {
-        let current = device.settings().float_dtype;
-        if current != want {
-            bail!(
-                "compute.precision {want:?} cannot be used on {device:?}, which is set to \
-                 {current:?}. A process fixes a device's precision at the first run that \
-                 uses it, so a run at another one needs a new process: {err}"
-            );
+    match device.configure(want) {
+        Ok(()) => {}
+        Err(DeviceError::AlreadyInitialized { .. }) => {
+            let current = device.settings().float_dtype;
+            if current != want {
+                bail!(
+                    "compute.precision {want:?} cannot be used on {device:?}, which is set to \
+                     {current:?}. A process fixes a device's precision at the first run that \
+                     uses it, so a run at another one needs a new process"
+                );
+            }
         }
+        Err(err) => bail!("compute.precision {want:?} cannot be used on {device:?}: {err}"),
     }
     Ok(device)
 }
@@ -185,19 +189,25 @@ mod tests {
     }
 
     /// The device's dtype is process-wide, so this shares the CPU device with
-    /// every other test in the binary and must leave it at f32.
+    /// every other test in the binary and must leave it at f32. ndarray has no
+    /// f16, so burn refuses it before checking whether the device is in use; that
+    /// is not a precision conflict, and a new process would not help.
     #[test]
-    fn a_second_precision_on_a_used_device_is_refused_by_name() {
+    fn an_unsupported_precision_is_not_reported_as_a_conflict() {
         let compute = ComputeConfig::default();
         let device = resolve_device(&compute).expect("f32 on the CPU");
         let one = Tensor::<1>::ones([1], &device);
         assert_eq!(one.dtype(), burn::tensor::DType::F32);
 
         let err = with_precision(cpu_device(), Precision::F16)
-            .expect_err("the device is fixed at f32 by now")
+            .expect_err("ndarray has no f16")
             .to_string();
-        assert!(err.contains("F16") && err.contains("F32"), "{err}");
-        resolve_device(&compute).expect("the first precision still resolves");
+        assert!(
+            err.contains("F16") && err.contains("does not support"),
+            "{err}"
+        );
+        assert!(!err.contains("new process"), "{err}");
+        resolve_device(&compute).expect("the used device keeps its precision");
     }
 
     #[test]
