@@ -22,11 +22,12 @@ anchors:
       two must change together or a round-trip silently degrades.
     at:
       - crates/loractl-core/src/export.rs > export_adapters
+      - crates/loractl-core/src/export.rs > export_adapters_checked
       - crates/loractl-core/src/export.rs > import_adapters
-    hash: 2:8ca83d410bb5
+    hash: 2:2c1a2b77d71f
     id: c_18c63b4af1e172780002
-    verified_at: 2026-12-22T20:31:33Z
-    verified_commit: 711ec8a32eee834853a837d8aea536f80fb379d4
+    verified_at: 2026-12-24T04:38:42Z
+    verified_commit: 289b07226e41d7d668562bd32d3b0008ff2994b1
 refs: []
 ---
 
@@ -45,7 +46,8 @@ Two independent things must hold, and they fail differently:
   separately by `tests/krea2_lora_keys.rs` against a golden generated from ComfyUI's own
   key map at a pinned commit, not against our own convention.
 - **The tensor layout must match.** That is what the anchor above guards: a dropped or
-  flipped transpose is a logic change in `export_adapters`, and this gate fires.
+  flipped transpose is a logic change in `export_adapters_checked`, the body behind
+  `export_adapters`, and this gate fires.
 
 **Boundary.** Surface guards the *code* these claims point at. It cannot tell you the
 consumer still accepts the keys — that is the consumer-contract test's job, and the two

@@ -71,7 +71,6 @@
 //! two-armed factory on `model.base`).
 
 use crate::adapters::{LoraAdapters, build_adapters, validate_targets};
-use crate::atomic_file::write_atomically;
 use crate::config::{
     BackendKind, ComputeConfig, ModelConfig, ModelVariant, Precision, Quant, TaskKind, TrainConfig,
 };
@@ -81,7 +80,7 @@ use crate::dataset::{
 };
 use crate::device_watch::{DeviceWatch, explain};
 use crate::event::{PhaseCounters, PhaseName, TrainEvent};
-use crate::export::{ExportFormat, export_adapters, import_adapters};
+use crate::export::{ExportFormat, export_adapters_checked, import_adapters};
 use crate::flow::{interpolate, resolve_shift, velocity_target};
 use crate::fp8::WeightFile;
 use crate::metadata::LoraMetadata;
@@ -486,8 +485,8 @@ impl Trainer for DiffusionTrainer {
         }));
         let failure = watch.failure();
         match (outcome, failure) {
-            // Every file was checked before it was moved into place, so a
-            // failure seen after the last check reached none of them.
+            // Every file was written after a device check, so a failure seen
+            // after the last check reached none of them.
             (Ok(Ok(adapter)), _) => Ok(adapter),
             (Ok(Err(err)), Some(failure)) => {
                 Err(err.context(explain(&failure, config, last_checkpoint.as_deref())))
@@ -1500,9 +1499,9 @@ fn check_device<B: burn::tensor::backend::Backend>(
 
 /// Write the adapter to `path` and the optimizer state beside it.
 ///
-/// Both are read back from the device, and a task can fail during those reads.
-/// The adapter is therefore written to a staging file, and neither file reaches
-/// its place unless the device is still clean after the last read.
+/// Both are read back from the device, and a task can fail during those reads,
+/// so neither file is written unless the device is still clean after the last
+/// one.
 fn save_artifacts<AB: AutodiffBackend>(
     set: &LoraAdapters<AB>,
     optim: &crate::resume::LoraOptimizer<AB>,
@@ -1515,12 +1514,17 @@ fn save_artifacts<AB: AutodiffBackend>(
     let sidecar = crate::resume::optim_sidecar_path(path);
     let state = crate::resume::read_optimizer_state(optim, set, progress)
         .with_context(|| format!("reading the optimizer state for {}", path.display()))?;
-    write_atomically(path, |staged| {
-        export_adapters(set, ExportFormat::Krea2Diffusers, Some(metadata), staged)?;
-        #[cfg(test)]
-        watch.inject_readback_failure(path);
-        check_device::<AB>(watch, device, &format!("step {}", progress.steps_done))
-    })
+    export_adapters_checked(
+        set,
+        ExportFormat::Krea2Diffusers,
+        Some(metadata),
+        path,
+        || {
+            #[cfg(test)]
+            watch.inject_readback_failure(path);
+            check_device::<AB>(watch, device, &format!("step {}", progress.steps_done))
+        },
+    )
     .with_context(|| format!("writing the adapter to {}", path.display()))?;
     if let Some(state) = state {
         state
