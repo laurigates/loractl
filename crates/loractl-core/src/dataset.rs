@@ -1043,6 +1043,11 @@ pub struct PreparedDataset {
     /// The shared empty-caption conditioning, present exactly when the run was
     /// planned with `caption_dropout_rate > 0` (#219).
     pub empty_conditioning: Option<EmptyConditioning>,
+    /// One hash over every image's file name, bytes and caption (#296).
+    /// Editing a caption, replacing an image or adding one changes it; the
+    /// order files were created in does not. Settings such as the resolution
+    /// are not part of it.
+    pub content_hash: String,
 }
 
 /// Where the shared empty-caption conditioning lives (#219) — the plan-side
@@ -1469,6 +1474,8 @@ struct EntryPaths<'a> {
     stem: &'a str,
     /// The image's content hash, as keyed into `latent`.
     image_hash: String,
+    /// The caption's content hash, as keyed into `cond`.
+    caption_hash: String,
     latent: PathBuf,
     cond: PathBuf,
 }
@@ -1491,13 +1498,33 @@ fn entry_paths<'a>(
         .with_context(|| format!("non-UTF-8 image name {}", entry.image_path.display()))?;
     let stem = file_stem(entry)?;
     let image_hash = image_hash(&entry.image_path)?;
+    let caption_hash = caption_hash(&entry.caption);
     Ok(EntryPaths {
         file_name,
         stem,
         latent: cache.latent_path(file_name, bucket, &image_hash),
-        cond: cache.cond_path(stem, &caption_hash(&entry.caption)),
+        cond: cache.cond_path(stem, &caption_hash),
         image_hash,
+        caption_hash,
     })
+}
+
+/// [`PreparedDataset::content_hash`], from the per-file hashes the cache keys
+/// already needed.
+///
+/// A file name cannot hold a NUL and the two hashes have a fixed length, so no
+/// two datasets feed the hasher the same bytes.
+fn content_hash(paths: &[EntryPaths<'_>]) -> String {
+    let mut files: Vec<_> = paths
+        .iter()
+        .map(|p| (p.file_name, &p.image_hash, &p.caption_hash))
+        .collect();
+    files.sort_unstable();
+    let mut hasher = Sha256::new();
+    for (name, image, caption) in files {
+        hasher.update(format!("{name}\0{image}\0{caption}\0"));
+    }
+    short_hash(hasher)
 }
 
 /// One tag-dropout variant of an entry's caption (#220).
@@ -1903,6 +1930,7 @@ pub fn prepare_dataset<B: Backend>(
     // Resolved up front so the decode pre-pass can consult a latent path
     // without re-deriving it, and so the two derivations cannot disagree.
     let cache_paths = all_entry_paths(&entries, &buckets, &cache)?;
+    let content_hash = content_hash(&cache_paths);
 
     let mut items = Vec::with_capacity(entries.len());
     let window = decode_window();
@@ -2053,6 +2081,7 @@ pub fn prepare_dataset<B: Backend>(
         buckets,
         entries,
         empty_conditioning,
+        content_hash,
     })
 }
 
@@ -2127,6 +2156,7 @@ pub fn plan_dataset(
     let total = entries.len();
     let mut items = Vec::with_capacity(entries.len());
     let cache_paths = all_entry_paths(&entries, &buckets, &cache)?;
+    let content_hash = content_hash(&cache_paths);
     for (done, (entry, paths)) in entries.iter().zip(cache_paths).enumerate() {
         progress(DatasetProgress {
             done,
@@ -2207,5 +2237,6 @@ pub fn plan_dataset(
         buckets,
         entries,
         empty_conditioning,
+        content_hash,
     })
 }

@@ -231,6 +231,7 @@ fn every_key_the_consumer_reads_is_written_or_deliberately_omitted() {
         base_model_file: Some("raw.safetensors".into()),
         started_at: Some(1_785_069_296),
         finished_at: Some(1_785_069_356),
+        history: &[],
     });
 
     // Read the keys back off a REAL export, not from the builder's return

@@ -16,6 +16,7 @@
 //! | `ss_*` | kohya-ss / sd-scripts convention; A1111, Forge, ComfyUI tag auto-complete, Civitai | the training record: network topology, optimizer, dataset buckets, [`ss_tag_frequency`](build_metadata) |
 //! | `modelspec.*` | Stability AI's [ModelSpec] schema | title/author/license/date/architecture/`trigger_phrase` |
 //! | `sshs_*` | sd-webui-additional-networks | the two file hashes (see [`crate::export`]) |
+//! | `ss_loractl_*` | loractl only | what no other vocabulary has a key for, such as the run history ([`crate::history`]) |
 //!
 //! ## Which consumer reads what (verified, 2026-07-25)
 //!
@@ -98,6 +99,7 @@
 
 use crate::config::{ModelVariant, Precision, Quant, ShiftMode, TrainConfig};
 use crate::dataset::{Bucket, DatasetEntry};
+use crate::history::{DATASET_HASH_KEY, RUN_HISTORY_KEY, RunRecord};
 use anyhow::{Context, Result, bail};
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -243,6 +245,9 @@ pub struct RunFacts<'a> {
     pub started_at: Option<u64>,
     /// Unix seconds at write time — see [`Self::started_at`].
     pub finished_at: Option<u64>,
+    /// Every run that trained these weights, this one last ([`crate::history`]).
+    /// Empty leaves both history keys out.
+    pub history: &'a [RunRecord],
 }
 
 /// Wall-clock now, in Unix seconds — the value a trainer passes as
@@ -264,7 +269,7 @@ pub fn unix_now() -> Option<u64> {
 /// date crate in for one field: the conversion is proleptic-Gregorian
 /// arithmetic with no locale, timezone, or leap-second subtleties, and core's
 /// dependency surface is deliberately small.
-pub(crate) fn rfc3339_utc(secs: u64) -> String {
+pub fn rfc3339_utc(secs: u64) -> String {
     let days = (secs / 86_400) as i64;
     let tod = secs % 86_400;
     let (y, m, d) = civil_from_days(days);
@@ -574,6 +579,16 @@ pub fn build_metadata(facts: &RunFacts<'_>) -> LoraMetadata {
     }
     if let Some(at) = facts.finished_at {
         m.set("ss_training_finished_at", at.to_string());
+    }
+
+    // ---- The runs behind these weights (#296). Everything else in this header
+    // describes only the last one. ----
+    if let Some(last) = facts.history.last() {
+        m.set(
+            RUN_HISTORY_KEY,
+            serde_json::to_string(facts.history).expect("run records serialize"),
+        );
+        m.set_opt(DATASET_HASH_KEY, last.dataset_hash.clone());
     }
 
     // ---- The flow-matching sampler (sd-scripts' flux/SD3 keys). ----

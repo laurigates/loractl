@@ -215,6 +215,7 @@ fn metadata_for(config: &TrainConfig, entries: &[DatasetEntry]) -> LoraMetadata 
         base_model_file: Some("turbo.safetensors".into()),
         started_at: Some(1_785_069_296),
         finished_at: Some(1_785_069_356),
+        history: &[],
     })
 }
 
