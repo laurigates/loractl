@@ -77,6 +77,7 @@ pub mod cache_guard;
 pub mod captions;
 pub mod config;
 pub mod dataset;
+mod device_watch;
 pub mod diffusion_trainer;
 mod draws;
 pub mod envelope;

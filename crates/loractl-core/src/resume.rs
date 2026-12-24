@@ -460,7 +460,7 @@ pub(crate) fn refuse_newer_checkpoint(
 }
 
 /// `path` as one shell word, for the commands the errors print.
-fn shell_path(path: &Path) -> String {
+pub(crate) fn shell_path(path: &Path) -> String {
     let path = path.display().to_string();
     let plain = |c: char| c.is_ascii_alphanumeric() || "_@%+=:,./-".contains(c);
     if path.chars().all(plain) {
@@ -759,6 +759,25 @@ pub fn save_optimizer_state<AB: AutodiffBackend>(
     progress: OptimProgress,
     path: &Path,
 ) -> Result<()> {
+    match read_optimizer_state(optim, set, progress)? {
+        Some(state) => state.write(path),
+        None => Ok(()),
+    }
+}
+
+/// An optimizer sidecar read back to the host and not yet written.
+pub(crate) struct OptimSnapshot {
+    tensors: Vec<(String, OwnedF32Tensor)>,
+    header: HashMap<String, String>,
+}
+
+/// The device half of [`save_optimizer_state`]: `None` when the optimizer has
+/// no state to record.
+pub(crate) fn read_optimizer_state<AB: AutodiffBackend>(
+    optim: &LoraOptimizer<AB>,
+    set: &LoraAdapters<AB>,
+    progress: OptimProgress,
+) -> Result<Option<OptimSnapshot>> {
     let records = optim.to_record();
     let mut tensors: Vec<(String, OwnedF32Tensor)> = Vec::with_capacity(set.deltas.len() * 4);
     let mut time: Option<usize> = None;
@@ -822,7 +841,7 @@ pub fn save_optimizer_state<AB: AutodiffBackend>(
     // Leaving the existing sidecar alone is also the correct content, since no
     // update was applied to the weights it belongs to.
     if tensors.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
 
     let mut header = HashMap::new();
@@ -835,21 +854,32 @@ pub fn save_optimizer_state<AB: AutodiffBackend>(
     );
     header.insert(STEPS_DONE_KEY.to_string(), progress.steps_done.to_string());
 
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("creating optimizer-state dir {}", parent.display()))?;
+    Ok(Some(OptimSnapshot { tensors, header }))
+}
+
+impl OptimSnapshot {
+    /// Write the sidecar to `path`. Host work only.
+    pub(crate) fn write(self, path: &Path) -> Result<()> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("creating optimizer-state dir {}", parent.display()))?;
+        }
+        let views: Vec<(&str, &OwnedF32Tensor)> =
+            self.tensors.iter().map(|(k, t)| (k.as_str(), t)).collect();
+        // No sd-webui hashes here (unlike `export_adapters`): nothing indexes
+        // this file, and computing them costs a second full serialization of the
+        // largest artifact the run writes.
+        write_atomically(path, |tmp| {
+            Ok(safetensors::serialize_to_file(
+                views,
+                Some(self.header),
+                tmp,
+            )?)
+        })
+        .with_context(|| format!("writing optimizer state to {}", path.display()))
     }
-    let views: Vec<(&str, &OwnedF32Tensor)> =
-        tensors.iter().map(|(k, t)| (k.as_str(), t)).collect();
-    // No sd-webui hashes here (unlike `export_adapters`): nothing indexes this
-    // file, and computing them costs a second full serialization of the
-    // largest artifact the run writes.
-    write_atomically(path, |tmp| {
-        Ok(safetensors::serialize_to_file(views, Some(header), tmp)?)
-    })
-    .with_context(|| format!("writing optimizer state to {}", path.display()))
 }
 
 /// The first NaN or infinite value in AdamW's state for `set`, with its sidecar

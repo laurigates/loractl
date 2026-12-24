@@ -435,7 +435,8 @@ allocation both `sync` and the read return `Ok`. The non-finite and negative-los
 checks remain the only in-run signal, and the gate stays a zero-panic
 `just step-probe`.
 
-**No front-end panic hook.** Decided against, for these reasons:
+**No front-end panic hook.** *(Superseded by Addendum 5: the hook is in core.)*
+Decided against, for these reasons:
 
 - A hook cannot stop a run. `Trainer::train` takes an event sink and gives the
   front-end no way to abort, so the flag would have to be threaded through core
@@ -453,6 +454,38 @@ checks remain the only in-run signal, and the gate stays a zero-panic
 
 If #79 slips for long, the version to build is a CLI-only counter of panics on
 `DS*` threads that turns a finished run into a non-zero exit.
+
+## Addendum 5 (2026-12-23 — a swallowed device panic ends the run; #181)
+
+A real run on 2026-12-22 ran out of memory and continued. Its log had the
+`Memory page 0 doesn't exist` panic, and nothing told the operator that the
+weights were affected or that repeating the command would fail the same way.
+
+**Decision.** Core installs a chained panic hook (`device_watch.rs`) that counts
+panics on cubecl's `DSU-*` / `DSD-*` threads. `DiffusionTrainer` checks the count
+after the model load, after each loss and gradient readback, and, following a
+`Backend::sync`, before every checkpoint and final write. A write reads tensors
+back from the device, so the check runs again after those reads and before
+either file is written. A failure ends the run
+with an error that names the cause, who holds memory on the card (cuda only), the
+last good checkpoint and the command that continues from it.
+
+This answers the reasons in Addendum 4. The trainer does the check, so no abort
+path through the front-ends is needed, and the error adds the diagnosis the panic
+text lacks. The hook calls the previous one, so the log output is unchanged.
+
+**Limits.**
+
+- The hook and the device threads are process-wide. With several runs at once in
+  `loractl-api`, one run's failure ends all of them.
+- The thread names and panic texts are cubecl implementation details. In a real
+  failed allocation the first panic is `can't allocate buffer of size: N`
+  (`server.rs:124`), and the `Memory page 0` panics follow it. The ignored test
+  `cuda_a_failed_allocation_stops_the_run` (`just test-cuda`) forces a real failed
+  allocation and fails if they change.
+- `BurnTrainer` (synthetic and MNIST) does not check.
+
+Remove the watch at the burn 0.22 migration (#79) if that test passes without it.
 
 [burn#5193]: https://github.com/tracel-ai/burn/issues/5193
 [burn#5194]: https://github.com/tracel-ai/burn/pull/5194
