@@ -14,8 +14,11 @@ use figment::{
     providers::{Env, Format, Yaml},
 };
 use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
+use loractl_core::history::RUN_HISTORY_KEY;
+use loractl_core::metadata::rfc3339_utc;
 use loractl_core::{
-    BackendKind, Precision, Quant, TaskKind, TrainConfig, TrainEvent, Trainer, select_trainer,
+    BackendKind, Precision, Quant, RunRecord, TaskKind, TrainConfig, TrainEvent, Trainer,
+    read_history, select_trainer,
 };
 use sentry::integrations::tracing::{BreadcrumbLayer, ErrorLayer, SpanLayer};
 use std::io::Write as _;
@@ -788,6 +791,7 @@ fn inspect(cmd: InspectCmd) -> Result<()> {
     }
 
     println!("{}  ({} keys)", cmd.file.display(), meta.len());
+    let history = read_history(&meta);
     // Grouped by vocabulary, in the order a reader cares about: what it is,
     // then how it was trained, then the file's identity hashes. Anything with
     // an unknown prefix still prints, under "other" — never silently dropped.
@@ -798,7 +802,17 @@ fn inspect(cmd: InspectCmd) -> Result<()> {
         }
         println!("\n{label}:");
         for (key, value) in group.iter() {
+            // Shown as its own section below.
+            if key == RUN_HISTORY_KEY && history.is_some() {
+                continue;
+            }
             println!("  {key} = {}", pretty_value(value));
+        }
+    }
+    if let Some(history) = &history {
+        println!("\nrun history:");
+        for run in history {
+            println!("  {}", describe_run(run));
         }
     }
     let others: Vec<(&str, &str)> = meta
@@ -812,6 +826,32 @@ fn inspect(cmd: InspectCmd) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// One line of `inspect`'s run history. A field the header lacks is left out.
+fn describe_run(run: &RunRecord) -> String {
+    let steps = match (run.first_step, run.last_step) {
+        (Some(first), Some(last)) if first == last => format!("step {first}"),
+        (Some(first), Some(last)) => format!("steps {first}-{last}"),
+        _ => "an unknown number of steps".to_string(),
+    };
+    if run.unrecorded {
+        return format!("{steps}: not recorded");
+    }
+    let facts: Vec<String> = [
+        run.started_at
+            .map(|at| format!("started {}", rfc3339_utc(at))),
+        run.images.map(|n| format!("{n} image(s)")),
+        run.dataset_hash.as_ref().map(|h| format!("dataset {h}")),
+        run.learning_rate.map(|lr| format!("lr {lr}")),
+        run.resumed_from
+            .as_ref()
+            .map(|file| format!("resumed from {file}")),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    format!("{steps}: {}", facts.join(", "))
 }
 
 /// Values such as `ss_tag_frequency` are JSON *inside* a string; re-render
@@ -1581,6 +1621,40 @@ mod tests {
         assert_eq!(pretty_value("16"), "16", "a scalar is not JSON-normalized");
         assert_eq!(pretty_value("networks.lora"), "networks.lora");
         assert_eq!(pretty_value("(512, 512)"), "(512, 512)");
+    }
+
+    #[test]
+    fn inspect_describes_each_run_on_one_line() {
+        let run = RunRecord {
+            first_step: Some(501),
+            last_step: Some(1000),
+            started_at: Some(1_785_069_356),
+            dataset_hash: Some("0123456789abcdef".into()),
+            images: Some(12),
+            learning_rate: Some(1e-4),
+            resumed_from: Some("checkpoint-500.safetensors".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            describe_run(&run),
+            "steps 501-1000: started 2026-07-26T12:35:56Z, 12 image(s), \
+             dataset 0123456789abcdef, lr 0.0001, resumed from checkpoint-500.safetensors"
+        );
+        let earlier = RunRecord {
+            first_step: Some(1),
+            last_step: Some(500),
+            unrecorded: true,
+            ..Default::default()
+        };
+        assert_eq!(describe_run(&earlier), "steps 1-500: not recorded");
+        let foreign = RunRecord {
+            unrecorded: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            describe_run(&foreign),
+            "an unknown number of steps: not recorded"
+        );
     }
 
     /// Every metadata key `inspect` can encounter must land in exactly one

@@ -2100,3 +2100,61 @@ fn stale_cache_files_lists_superseded_removed_and_unhashed_entries_only() {
 
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// The dataset hash a header records (#296) follows the images, the captions
+/// and the file names, and nothing else.
+#[test]
+fn the_dataset_hash_changes_with_the_content_only() {
+    let dir = temp_dataset_dir("content-hash");
+    write_png(&dir, "a.png", 32, 32);
+    write_png(&dir, "b.png", 32, 32);
+    std::fs::write(dir.join("a.txt"), "first").unwrap();
+    std::fs::write(dir.join("b.txt"), "second").unwrap();
+    let config = config_for(&dir);
+    let hash_of = |config: &DatasetConfig| {
+        let encoded = prepare_dataset(
+            config,
+            "content-hash",
+            &loractl_core::compute::cpu_device(),
+            mock_encode_image,
+            mock_encode_caption,
+            |_| {},
+        )
+        .unwrap()
+        .content_hash;
+        let planned = plan_dataset(config, "content-hash", |_| {}).unwrap();
+        assert_eq!(planned.content_hash, encoded, "both phases must agree");
+        encoded
+    };
+
+    let original = hash_of(&config);
+    let mut seen = vec![original.clone()];
+    let mut changed = |what: &str| {
+        let hash = hash_of(&config);
+        assert!(!seen.contains(&hash), "{what} must change the hash");
+        seen.push(hash);
+    };
+
+    std::fs::write(dir.join("a.txt"), "edited").unwrap();
+    changed("editing a caption");
+    std::fs::write(dir.join("a.txt"), "second").unwrap();
+    std::fs::write(dir.join("b.txt"), "first").unwrap();
+    changed("swapping two captions");
+    std::fs::write(dir.join("a.txt"), "first").unwrap();
+    std::fs::write(dir.join("b.txt"), "second").unwrap();
+    let before = std::fs::read(dir.join("a.png")).unwrap();
+    write_png(&dir, "a.png", 40, 40);
+    changed("replacing an image");
+    std::fs::write(dir.join("a.png"), before).unwrap();
+    write_png(&dir, "c.png", 32, 32);
+    changed("adding an image");
+    std::fs::remove_file(dir.join("c.png")).unwrap();
+
+    // Back to the original files, under another resolution: the same dataset.
+    let mut larger = config.clone();
+    larger.resolution *= 2;
+    assert_eq!(hash_of(&config), original);
+    assert_eq!(hash_of(&larger), original);
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}

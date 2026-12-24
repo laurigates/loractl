@@ -216,7 +216,7 @@ burn 0.22.1 (#79). What that changes in Decisions 2 and 3:
   variant needs an arm only in the gradient collection loop.
 - burn's native QLoRA is not a memory lever here; it retains the dense weight for
   the backward. The measurement is in
-  [ADR-0005](0005-int4-training-vram-bound.md) Addendum 5.
+  [ADR-0005](0005-int4-training-vram-bound.md) Addendum 6.
 - burn still has no fp8 dtype, so COAT-style activations stay out of reach.
 - fusion is still compiled off (#174), and the burn#5162 ladder and the VRAM
   figures have not been repeated on a GPU under 0.22.

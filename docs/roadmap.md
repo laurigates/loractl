@@ -786,7 +786,7 @@ The workspace moved from burn 0.21.0 to 0.22.1 (cubecl 0.10 to 0.11.4).
   `loractl-api` refuses a run at another precision on a used device.
 - **The minimum Rust version is 1.95.**
 - **A failed GPU allocation ends the run** at the next loss or gradient read
-  (ADR-0005 Addendum 5).
+  (ADR-0005 Addendum 6).
 - **The numerics did not move on the CPU.** Every golden passes without being
   regenerated. Short synthetic, flow and tiny-krea2 runs (plain, checkpointed,
   int8, int4) gave the same loss bits and the same adapter tensors as 0.21, and a

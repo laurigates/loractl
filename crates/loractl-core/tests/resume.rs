@@ -19,7 +19,8 @@ use loractl_core::config::{
     TaskKind,
 };
 use loractl_core::{
-    BurnTrainer, DiffusionTrainer, TrainConfig, TrainEvent, Trainer, read_metadata,
+    BurnTrainer, DiffusionTrainer, RunRecord, TrainConfig, TrainEvent, Trainer, optim_sidecar_path,
+    read_history, read_metadata,
 };
 use std::path::{Path, PathBuf};
 
@@ -906,4 +907,136 @@ fn the_synthetic_trainer_does_not_resume() {
          from the seed, which burn's lazy Param init makes \
          RNG-history-dependent)"
     );
+}
+
+/// The run history and the dataset hash of a header (#296).
+fn history(path: &Path) -> (Vec<RunRecord>, Option<String>) {
+    let meta = read_metadata(path).unwrap();
+    let hash = meta.get("ss_loractl_dataset_hash").map(str::to_string);
+    (read_history(&meta).unwrap_or_default(), hash)
+}
+
+/// The step range of each entry.
+fn ranges(history: &[RunRecord]) -> Vec<(Option<u64>, Option<u64>)> {
+    history
+        .iter()
+        .map(|run| (run.first_step, run.last_step))
+        .collect()
+}
+
+/// A resumed run keeps the record of the runs before it, with the data each one
+/// trained on, and says when that data changed (#296).
+#[test]
+fn the_run_history_survives_a_resume_and_a_changed_dataset_is_announced() {
+    let _lock = TRAIN_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let out = TempDir::new("resume-history");
+    let dataset = staged_dataset(&out);
+    let dir = out.0.join("out");
+    let checkpoint = |step: u64| dir.join(format!("checkpoint-{step}.safetensors"));
+    const CHANGED: &str = "The dataset has CHANGED";
+
+    // A fresh run: one entry, in the mid-run checkpoint and the final export.
+    let mut first = config(dir.clone(), dataset.clone(), 2);
+    first.output.checkpoint_every = 1;
+    let (_, _, adapter) = run(&first);
+    let (runs, hash) = history(&adapter);
+    assert_eq!(ranges(&runs), [(Some(1), Some(2))]);
+    assert_eq!(runs[0].dataset_hash, hash);
+    assert!(hash.is_some());
+    assert_eq!(runs[0].learning_rate, Some(0.01));
+    assert!(runs[0].started_at.is_some());
+    assert_eq!(runs[0].resumed_from, None);
+    let (mid, mid_hash) = history(&checkpoint(1));
+    assert_eq!(ranges(&mid), [(Some(1), Some(1))]);
+    assert_eq!(mid_hash, hash);
+    // Each sidecar names the run its adapter names (#297).
+    for file in [&adapter, &checkpoint(1), &checkpoint(2)] {
+        let started = read_metadata(&optim_sidecar_path(file)).unwrap();
+        assert_eq!(
+            started.get("loractl_training_started_at"),
+            read_metadata(file).unwrap().get("ss_training_started_at"),
+            "{}",
+            file.display()
+        );
+        assert!(started.get("loractl_training_started_at").is_some());
+    }
+
+    // Extended on the same data: no dataset note.
+    let (_, note, _) = run(&config(dir.clone(), dataset.clone(), 3));
+    let note = note.expect("announced");
+    assert!(!note.contains(CHANGED), "{note}");
+    let (extended, extended_hash) = history(&adapter);
+    assert_eq!(ranges(&extended), [(Some(1), Some(2)), (Some(3), Some(3))]);
+    assert_eq!(extended[0], runs[0], "the earlier entry is kept as it was");
+    assert_eq!(extended_hash, hash);
+    assert_eq!(
+        extended[1].resumed_from.as_deref(),
+        Some("krea2-lora.safetensors")
+    );
+
+    // Extended after a caption edit: announced, and each entry keeps its hash.
+    let caption = std::fs::read_dir(&dataset)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "txt"))
+        .expect("a caption file");
+    std::fs::write(&caption, "an edited caption").unwrap();
+    let mut third = config(dir.clone(), dataset.clone(), 4);
+    third.optim.lr = 0.005;
+    let (_, note, _) = run(&third);
+    let note = note.expect("announced");
+    assert!(note.contains(CHANGED), "{note}");
+    let (edited, edited_hash) = history(&adapter);
+    assert_eq!(edited[..2], extended[..]);
+    assert_eq!(ranges(&edited[2..]), [(Some(4), Some(4))]);
+    assert_eq!(edited[2].learning_rate, Some(0.005));
+    assert_ne!(edited_hash, hash);
+    assert_eq!(edited[2].dataset_hash, edited_hash);
+
+    // Nothing left to train: no entry, not even in a copy written elsewhere.
+    let mut copy = config(out.0.join("copy"), dataset.clone(), 4);
+    copy.resume.from = Some(adapter.clone());
+    let (steps, _, copied) = run(&copy);
+    assert!(steps.is_empty());
+    assert_eq!(history(&copied), (edited, edited_hash));
+
+    // A checkpoint from before the edit brings only its own runs.
+    let mut branch = config(out.0.join("branch"), dataset.clone(), 3);
+    branch.resume.from = Some(checkpoint(2));
+    let (_, note, branched) = run(&branch);
+    assert!(note.expect("announced").contains(CHANGED));
+    let (branched, _) = history(&branched);
+    assert_eq!(branched[0], runs[0]);
+    assert_eq!(ranges(&branched), [(Some(1), Some(2)), (Some(3), Some(3))]);
+    assert_eq!(
+        branched[1].resumed_from.as_deref(),
+        Some("checkpoint-2.safetensors")
+    );
+}
+
+/// A source that recorded no history still resumes, and its steps are listed as
+/// unrecorded instead of being credited to the new run (#296).
+#[test]
+fn steps_from_a_source_without_a_history_are_listed_as_unrecorded() {
+    let _lock = TRAIN_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let out = TempDir::new("resume-no-history");
+    let dataset = staged_dataset(&out);
+    let dir = out.0.join("out");
+
+    let mut first = config(dir.clone(), dataset.clone(), 1);
+    first.metadata.embed = false;
+    let (_, _, adapter) = run(&first);
+    assert_eq!(history(&adapter), (Vec::new(), None));
+
+    // Without a step count the new run numbers its steps from 1.
+    let (_, note, _) = run(&config(dir.clone(), dataset.clone(), 1));
+    let note = note.expect("announced");
+    assert!(!note.contains("CHANGED"), "nothing to compare: {note}");
+    let (runs, _) = history(&adapter);
+    assert_eq!(ranges(&runs), [(None, None), (Some(1), Some(1))]);
+    assert!(runs[0].unrecorded && !runs[1].unrecorded);
 }

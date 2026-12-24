@@ -209,7 +209,7 @@ pub fn reload_and_sample(adapter: &std::path::Path, device: &Device) {
 /// An allocation the device cannot make has to come back as an error from the
 /// read of anything computed from it. That is how the trainer learns of an
 /// out-of-memory instead of training on garbage, and why an export cannot write
-/// a factor that was never computed (ADR-0005, Addendum 5).
+/// a factor that was never computed (ADR-0005, Addendum 6).
 ///
 /// 64 TiB, so it fails on every card without filling it.
 pub fn a_failed_allocation_fails_the_read(device: &Device) {

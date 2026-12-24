@@ -79,6 +79,11 @@ Error: non-finite loss (NaN) at step 1 — numeric overflow. With
 compute.precision: f16 this means an activation exceeded f16's range; try f32
 ```
 
+Builds with `device_watch.rs` (ADR-0005 Addendum 5) stop earlier, with
+`the GPU ran out of memory, so the run was stopped before saving weights`, the
+other processes on the card and the `--resume` command. The rest of this section
+is for older builds.
+
 The real cause is normally that another process holds the card. Allocations
 fail, the forward computes garbage, and the loss goes non-finite. **The
 discriminator sits above the NaN in the log**, on a `DS*` thread:
@@ -94,8 +99,9 @@ swallows these (`WARN Task failed`), so the NaN is the only thing that surfaces.
 An exit code of **139** (SIGSEGV) is a second tell.
 
 **That log is from burn 0.21.** Since burn 0.22 a failed allocation should end the
-run with `the loss could not be read at step N: the device reported an error`
-instead (ADR-0005, Addendum 5; not yet seen on this card). A panic that is only
+run with the same message at the next read, followed by `the loss could not be read
+at step N: the device reported an error` (ADR-0005, Addendum 6; not yet seen on this
+card). A panic that is only
 logged reads `task panicked on device runner thread`.
 
 **Check contention before believing any VRAM number:**

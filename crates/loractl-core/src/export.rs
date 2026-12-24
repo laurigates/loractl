@@ -324,6 +324,19 @@ pub fn export_adapters(
     metadata: Option<&LoraMetadata>,
     path: &Path,
 ) -> Result<()> {
+    export_adapters_checked(set, fmt, metadata, path, || Ok(()))
+}
+
+/// [`export_adapters`] with a last check: `before_write` runs after the weights
+/// are read back from the device and before `path` is touched, and its error
+/// ends the export.
+pub(crate) fn export_adapters_checked(
+    set: &LoraAdapters,
+    fmt: ExportFormat,
+    metadata: Option<&LoraMetadata>,
+    path: &Path,
+    before_write: impl FnOnce() -> Result<()>,
+) -> Result<()> {
     let mapper = fmt.mapper();
 
     if let Some(parent) = path.parent()
@@ -350,6 +363,7 @@ pub fn export_adapters(
         }
         tensors.push((mapper.alpha_key(target), scalar_f32(alpha)));
     }
+    before_write()?;
 
     // Checked before the file is opened: the loss of a step is checked before
     // its update, so an update that diverged right before this write has not

@@ -291,14 +291,14 @@ test-turbo-real fp8_path:
 # `tests/gpu_recipes.rs` keeps the lists complete.
 # `--no-fail-fast`: a failing file must not hide the results of the others.
 test-wgpu:
-    cargo test --no-fail-fast -p loractl-core --features wgpu --test wgpu_smoke --test wgpu_f16_smoke -- --ignored wgpu
+    cargo test --no-fail-fast -p loractl-core --features wgpu --test wgpu_smoke --test wgpu_f16_smoke --test device_failure -- --ignored wgpu
 
 # Run the cuda GPU smokes (the synthetic f32 + grad-checkpointing smoke and
 # the tiny-krea2 diffusion e2e) on a real NVIDIA GPU (Linux). The ONLY way the
 # double-gated `#[ignore]`d cuda tests run; `just lint-cuda` compiles them.
 # Builds only the listed test files, for the reason given above `test-wgpu`.
 test-cuda:
-    cargo test --no-fail-fast -p loractl-core --features cuda --test cuda_smoke --test block_ckpt --test diffusion_trainer --test quant_mmdit --test quant_trainer -- --ignored cuda
+    cargo test --no-fail-fast -p loractl-core --features cuda --test cuda_smoke --test device_failure --test block_ckpt --test diffusion_trainer --test quant_mmdit --test quant_trainer -- --ignored cuda
 
 # Train on an NVIDIA GPU through the real CLI, backend selected purely from
 # config/flags. f32-only (burn#5162 broke non-f32 autodiff on cuda under 0.21).

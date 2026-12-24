@@ -38,4 +38,4 @@ The same readback is the run's device health check since cubecl 0.11: a failed
 allocation or launch is reported by the read of a result computed from it, and by
 nothing else (`Device::sync` returns `Ok`). burn's `Tensor::cat` loses the report,
 so the training path joins tensors with `compute::cat`. Deferring it would also delay the end
-of a run that is out of memory (ADR-0005, Addendum 5).
+of a run that is out of memory (ADR-0005, Addendum 6).

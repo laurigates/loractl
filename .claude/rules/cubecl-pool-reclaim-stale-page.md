@@ -15,7 +15,7 @@ route).
 
 **Every measurement below is from burn 0.21 (cubecl 0.10).** burn 0.22 brings
 cubecl 0.11.4, whose allocator is new, and no figure has been re-measured on it.
-Two things known to change (ADR-0005, Addendum 5): a failed allocation now marks
+Two things known to change (ADR-0005, Addendum 6): a failed allocation now marks
 its buffer, so the run ends at the next loss or gradient read with the device's
 reason instead of printing `Memory page 0 doesn't exist` and going on; and the
 fork PRs named under "What survives" are superseded by that.

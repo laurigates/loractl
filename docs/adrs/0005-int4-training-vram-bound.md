@@ -435,7 +435,8 @@ allocation both `sync` and the read return `Ok`. The non-finite and negative-los
 checks remain the only in-run signal, and the gate stays a zero-panic
 `just step-probe`.
 
-**No front-end panic hook.** Decided against, for these reasons:
+**No front-end panic hook.** *(Superseded by Addendum 5: the hook is in core.)*
+Decided against, for these reasons:
 
 - A hook cannot stop a run. `Trainer::train` takes an event sink and gives the
   front-end no way to abort, so the flag would have to be threaded through core
@@ -454,7 +455,39 @@ checks remain the only in-run signal, and the gate stays a zero-panic
 If #79 slips for long, the version to build is a CLI-only counter of panics on
 `DS*` threads that turns a finished run into a non-zero exit.
 
-## Addendum 5 (2026-12-23 — burn 0.22; #79, #181)
+## Addendum 5 (2026-12-23 — a swallowed device panic ends the run; #181)
+
+A real run on 2026-12-22 ran out of memory and continued. Its log had the
+`Memory page 0 doesn't exist` panic, and nothing told the operator that the
+weights were affected or that repeating the command would fail the same way.
+
+**Decision.** Core installs a chained panic hook (`device_watch.rs`) that counts
+panics on cubecl's `DSU-*` / `DSD-*` threads. `DiffusionTrainer` checks the count
+after the model load, after each loss and gradient readback, and, following a
+`Backend::sync`, before every checkpoint and final write. A write reads tensors
+back from the device, so the check runs again after those reads and before
+either file is written. A failure ends the run
+with an error that names the cause, who holds memory on the card (cuda only), the
+last good checkpoint and the command that continues from it.
+
+This answers the reasons in Addendum 4. The trainer does the check, so no abort
+path through the front-ends is needed, and the error adds the diagnosis the panic
+text lacks. The hook calls the previous one, so the log output is unchanged.
+
+**Limits.**
+
+- The hook and the device threads are process-wide. With several runs at once in
+  `loractl-api`, one run's failure ends all of them.
+- The thread names and panic texts are cubecl implementation details. In a real
+  failed allocation the first panic is `can't allocate buffer of size: N`
+  (`server.rs:124`), and the `Memory page 0` panics follow it. An ignored cuda
+  test forced a real failed allocation (replaced in Addendum 6).
+- `BurnTrainer` (synthetic and MNIST) does not check.
+
+Remove the watch at the burn 0.22 migration (#79) if that test passes without it.
+*(Kept: Addendum 6.)*
+
+## Addendum 6 (2026-12-23 — burn 0.22; #79, #181)
 
 The workspace moved from burn 0.21.0 (cubecl 0.10) to burn 0.22.1 (cubecl
 0.11.4). **No VRAM or throughput figure in this ADR has been re-measured since.**
@@ -497,11 +530,16 @@ optimizer sidecar goes through burn's record, whose read panics on the same erro
 Tested by asking for a 64 TiB tensor
 (`a_failed_allocation_fails_the_read` in `tests/common/mod.rs`): it holds on wgpu
 under Mesa's software Vulkan driver, and `just test-cuda` runs the same test.
+A failed allocation outside the run's graph no longer affects the run, so the cuda
+test of Addendum 5 now checks that the run finishes (`tests/device_failure.rs`; it
+passes on the same software driver).
 
 Still open: a real out-of-memory in the middle of a step on the RTX 4090. A panic
 on the device thread outside a launch is still caught and only logged
 (`cubecl-common-0.11.4/src/device/handle/channel.rs:188`), so the negative-loss
-check stays as a backstop. A failed allocation is now logged instead of
+check stays as a backstop and so does the device watch of Addendum 5, which counts
+those panics. The trainer reports a device error from a read in the same way as a
+panic the watch saw: cause, memory on the card, last good checkpoint. A failed allocation is now logged instead of
 panicking, so the fit gate is a run with zero panics and zero device warnings;
 `step_probe` prints and counts those.
 
