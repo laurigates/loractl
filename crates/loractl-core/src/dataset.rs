@@ -1382,7 +1382,8 @@ impl PreparedDataset {
         Ok(DatasetBatch {
             latents: crate::compute::cat(latents, 0),
             conditioning: crate::compute::cat(conditioning, 0),
-            mask: Tensor::cat(masks, 0),
+            // compute::cat is float-only; the masks are 0/1, so the round trip is exact.
+            mask: crate::compute::cat(masks.into_iter().map(|m| m.float()).collect(), 0).int(),
         })
     }
 }
