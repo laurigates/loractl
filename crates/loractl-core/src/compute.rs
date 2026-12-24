@@ -123,13 +123,15 @@ fn gpu_kind(index: usize) -> burn::tensor::DeviceKind {
 /// burn writes the pieces into one new buffer, and cubecl clears a buffer's
 /// failure mark on every successful write. A healthy last piece would therefore
 /// hide that an earlier one was never computed, and training would go on over
-/// garbage. Adding zero times one element of each earlier piece to the last one
-/// carries the failure over without changing a value.
+/// garbage. Adding a zero computed from one element of each earlier piece to the
+/// last one carries the failure over without changing a value: a NaN or ±inf
+/// element times zero is NaN, so those zeros are masked back to zero.
 pub fn cat<const D: usize>(mut parts: Vec<Tensor<D>>, dim: usize) -> Tensor<D> {
     if let Some(mut last) = parts.pop() {
         for part in parts.iter().filter(|p| !p.dims().contains(&0)) {
-            let element = part.clone().detach().slice([(); D].map(|()| 0..1));
-            last = last + element * 0.0;
+            let zero = part.clone().detach().slice([(); D].map(|()| 0..1)) * 0.0;
+            let zero = zero.clone().mask_fill(zero.is_nan(), 0.0);
+            last = last + zero;
         }
         parts.push(last);
     }
@@ -186,6 +188,13 @@ mod tests {
         let empty = Tensor::<2>::zeros([0, 2], &device);
         let one = Tensor::<2>::ones([1, 2], &device);
         assert_eq!(cat(vec![empty, one], 0).dims(), [1, 2]);
+
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let a = Tensor::<2>::from_floats([[bad, 1.0]], &device);
+            let b = Tensor::<2>::from_floats([[3.0, 0.25]], &device);
+            let last = cat(vec![a, b], 0).narrow(0, 1, 1).into_data();
+            assert_eq!(last.try_to_vec::<f32>().unwrap(), [3.0, 0.25], "{bad}");
+        }
     }
 
     /// The device's dtype is process-wide, so this shares the CPU device with
