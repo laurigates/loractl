@@ -107,6 +107,9 @@ thread_local! {
     /// The step whose update fails, for trainer tests on this thread.
     pub(crate) static FAIL_UPDATE_AT: std::cell::Cell<Option<u64>> =
         const { std::cell::Cell::new(None) };
+    /// The adapter whose readback fails, for trainer tests on this thread.
+    pub(crate) static FAIL_READBACK_OF: std::cell::Cell<Option<&'static str>> =
+        const { std::cell::Cell::new(None) };
 }
 
 #[cfg(test)]
@@ -115,6 +118,17 @@ impl DeviceWatch {
     pub(crate) fn inject_update_failure(&self, step: u64) {
         if FAIL_UPDATE_AT.get() == Some(step) {
             *lock(&self.0) = Some(DeviceFailure::new("the update failed"));
+        }
+    }
+
+    /// Report a readback of the adapter at `path` as failed when the test asked
+    /// for it.
+    pub(crate) fn inject_readback_failure(&self, path: &Path) {
+        if FAIL_READBACK_OF
+            .get()
+            .is_some_and(|name| path.ends_with(name))
+        {
+            *lock(&self.0) = Some(DeviceFailure::new("the readback failed"));
         }
     }
 }

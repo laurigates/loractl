@@ -464,7 +464,9 @@ weights were affected or that repeating the command would fail the same way.
 **Decision.** Core installs a chained panic hook (`device_watch.rs`) that counts
 panics on cubecl's `DSU-*` / `DSD-*` threads. `DiffusionTrainer` checks the count
 after the model load, after each loss and gradient readback, and, following a
-`Backend::sync`, before every checkpoint and final write. A failure ends the run
+`Backend::sync`, before every checkpoint and final write. A write reads tensors
+back from the device, so the check runs again after those reads and before the
+adapter is moved into place. A failure ends the run
 with an error that names the cause, who holds memory on the card (cuda only), the
 last good checkpoint and the command that continues from it.
 
