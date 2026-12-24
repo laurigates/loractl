@@ -45,3 +45,6 @@ http-body-util = "=0.1.5"
 # The HTTP server is not released by dist; only the CLI is (ADR-0014)
 [package.metadata.dist]
 dist = false
+
+[lints]
+workspace = true
