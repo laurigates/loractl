@@ -48,6 +48,7 @@ use crate::adapters::LoraAdapters;
 use crate::atomic_file::write_atomically;
 use crate::config::{OutputConfig, ResumeConfig, ScheduleConfig, ScheduleKind, TrainConfig};
 use crate::export::{ExportFormat, OwnedF32Tensor, site_mismatch, to_owned_f32};
+use crate::history::{RunRecord, inherited_history};
 use crate::metadata::{LoraMetadata, base_model_version, dataset_name, read_metadata};
 use crate::mmdit::MmditConfig;
 use anyhow::{Context, Result, bail, ensure};
@@ -88,6 +89,10 @@ const CLEAN_STREAK_KEY: &str = "loractl_clean_streak";
 /// run is caught — the file is written and read, and the check that makes it
 /// mean something lives there, not here.
 const STEPS_DONE_KEY: &str = "loractl_steps_done";
+/// When the run that wrote the sidecar started: the adapter's
+/// `ss_training_started_at`. [`stale_sidecar`] compares the two, because two
+/// runs in one directory can stop at the same step.
+const STARTED_AT_KEY: &str = "loractl_training_started_at";
 
 /// The two kohya factor names a site path is suffixed with, plus which of the
 /// pair is the `A` (down) factor. The torch AdamW state names (`exp_avg`,
@@ -177,11 +182,14 @@ pub struct ResumePlan {
     /// it was configured with, finished or not. Read for
     /// [`schedule_horizon_warning`] (#247).
     pub recorded_total: Option<u64>,
+    /// The runs that trained `source` ([`crate::history`]). Never empty for a
+    /// source that has steps: ones it did not record get an unrecorded entry.
+    pub history: Vec<RunRecord>,
     /// The sidecar beside `source`, when one exists **and belongs to it**
     /// (see [`stale_sidecar`]).
     pub optim_state: Option<PathBuf>,
     /// Set instead of [`Self::optim_state`] when a sidecar sits beside the
-    /// source but records a different run's step count. Carried rather than
+    /// source but was written by a different run. Carried rather than
     /// dropped so [`resume_message`] can say *why* the moments are missing.
     pub stale_optim: Option<StaleSidecar>,
 }
@@ -293,7 +301,7 @@ pub fn plan_resume(resume: &ResumeConfig, output: &OutputConfig) -> Result<Optio
     let sidecar = optim_sidecar_path(&source);
     let (optim_state, stale_optim) = match sidecar.exists() {
         false => (None, None),
-        true => match stale_sidecar(&sidecar, &provenance) {
+        true => match stale_sidecar(&sidecar, &provenance, &meta) {
             Some(stale) => (None, Some(stale)),
             None => (Some(sidecar), None),
         },
@@ -304,6 +312,7 @@ pub fn plan_resume(resume: &ResumeConfig, output: &OutputConfig) -> Result<Optio
         explicit,
         provenance,
         recorded_total,
+        history: inherited_history(&meta),
         optim_state,
         stale_optim,
     }))
@@ -460,7 +469,7 @@ pub(crate) fn refuse_newer_checkpoint(
 }
 
 /// `path` as one shell word, for the commands the errors print.
-fn shell_path(path: &Path) -> String {
+pub(crate) fn shell_path(path: &Path) -> String {
     let path = path.display().to_string();
     let plain = |c: char| c.is_ascii_alphanumeric() || "_@%+=:,./-".contains(c);
     if path.chars().all(plain) {
@@ -684,7 +693,17 @@ fn configured_sites(config: &TrainConfig) -> Result<Vec<String>> {
 /// (`metadata.embed: false`, or a third-party export) has no `ss_steps` to
 /// compare against, and a sidecar with no [`STEPS_DONE_KEY`] was not written
 /// by this code path — neither is evidence of a mismatch, so neither skips.
-fn stale_sidecar(path: &Path, provenance: &ResumeProvenance) -> Option<StaleSidecar> {
+///
+/// Equal step counts are not enough either. The adapter is written before its
+/// sidecar, so a run restarted in a used directory and killed between the two
+/// leaves its own `checkpoint-N` beside the older run's sidecar for the same N.
+/// The start times ([`STARTED_AT_KEY`]) tell those apart, when both files
+/// recorded one.
+fn stale_sidecar(
+    path: &Path,
+    provenance: &ResumeProvenance,
+    source: &LoraMetadata,
+) -> Option<StaleSidecar> {
     let source_steps_done = match provenance {
         ResumeProvenance::Finished { steps_done }
         | ResumeProvenance::Unfinished { steps_done, .. } => *steps_done,
@@ -692,7 +711,10 @@ fn stale_sidecar(path: &Path, provenance: &ResumeProvenance) -> Option<StaleSide
     };
     let meta = read_metadata(path).ok()?;
     let steps_done = meta.get(STEPS_DONE_KEY)?.parse::<u64>().ok()?;
-    (steps_done != source_steps_done).then(|| StaleSidecar {
+    let other_run = unix_time(&meta, STARTED_AT_KEY)
+        .zip(unix_time(source, "ss_training_started_at"))
+        .is_some_and(|(sidecar, source)| sidecar != source);
+    (steps_done != source_steps_done || other_run).then(|| StaleSidecar {
         path: path.to_path_buf(),
         steps_done,
         source_steps_done,
@@ -726,6 +748,9 @@ pub struct OptimProgress {
     pub loss_scale: f32,
     /// Consecutive clean (non-overflowing) steps.
     pub clean_streak: u32,
+    /// When this run started: the value the adapter beside the sidecar records
+    /// as `ss_training_started_at`.
+    pub started_at: Option<u64>,
 }
 
 /// What [`load_optimizer_state`] actually put back.
@@ -759,6 +784,25 @@ pub fn save_optimizer_state<AB: AutodiffBackend>(
     progress: OptimProgress,
     path: &Path,
 ) -> Result<()> {
+    match read_optimizer_state(optim, set, progress)? {
+        Some(state) => state.write(path),
+        None => Ok(()),
+    }
+}
+
+/// An optimizer sidecar read back to the host and not yet written.
+pub(crate) struct OptimSnapshot {
+    tensors: Vec<(String, OwnedF32Tensor)>,
+    header: HashMap<String, String>,
+}
+
+/// The device half of [`save_optimizer_state`]: `None` when the optimizer has
+/// no state to record.
+pub(crate) fn read_optimizer_state<AB: AutodiffBackend>(
+    optim: &LoraOptimizer<AB>,
+    set: &LoraAdapters<AB>,
+    progress: OptimProgress,
+) -> Result<Option<OptimSnapshot>> {
     let records = optim.to_record();
     let mut tensors: Vec<(String, OwnedF32Tensor)> = Vec::with_capacity(set.deltas.len() * 4);
     let mut time: Option<usize> = None;
@@ -822,7 +866,7 @@ pub fn save_optimizer_state<AB: AutodiffBackend>(
     // Leaving the existing sidecar alone is also the correct content, since no
     // update was applied to the weights it belongs to.
     if tensors.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
 
     let mut header = HashMap::new();
@@ -834,22 +878,36 @@ pub fn save_optimizer_state<AB: AutodiffBackend>(
         progress.clean_streak.to_string(),
     );
     header.insert(STEPS_DONE_KEY.to_string(), progress.steps_done.to_string());
-
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("creating optimizer-state dir {}", parent.display()))?;
+    if let Some(at) = progress.started_at {
+        header.insert(STARTED_AT_KEY.to_string(), at.to_string());
     }
-    let views: Vec<(&str, &OwnedF32Tensor)> =
-        tensors.iter().map(|(k, t)| (k.as_str(), t)).collect();
-    // No sd-webui hashes here (unlike `export_adapters`): nothing indexes this
-    // file, and computing them costs a second full serialization of the
-    // largest artifact the run writes.
-    write_atomically(path, |tmp| {
-        Ok(safetensors::serialize_to_file(views, Some(header), tmp)?)
-    })
-    .with_context(|| format!("writing optimizer state to {}", path.display()))
+
+    Ok(Some(OptimSnapshot { tensors, header }))
+}
+
+impl OptimSnapshot {
+    /// Write the sidecar to `path`. Host work only.
+    pub(crate) fn write(self, path: &Path) -> Result<()> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("creating optimizer-state dir {}", parent.display()))?;
+        }
+        let views: Vec<(&str, &OwnedF32Tensor)> =
+            self.tensors.iter().map(|(k, t)| (k.as_str(), t)).collect();
+        // No sd-webui hashes here (unlike `export_adapters`): nothing indexes
+        // this file, and computing them costs a second full serialization of the
+        // largest artifact the run writes.
+        write_atomically(path, |tmp| {
+            Ok(safetensors::serialize_to_file(
+                views,
+                Some(self.header),
+                tmp,
+            )?)
+        })
+        .with_context(|| format!("writing optimizer state to {}", path.display()))
+    }
 }
 
 /// The first NaN or infinite value in AdamW's state for `set`, with its sidecar
@@ -1101,17 +1159,27 @@ pub fn resume_message(
             o.params, o.time, o.loss_scale, o.clean_streak
         )),
         None => match &plan.stale_optim {
-            Some(stale) => msg.push_str(&format!(
-                ". Restored: adapter weights{counter}. NOT restored: AdamW's \
-                 moments — the sidecar beside the source ({}) records {} steps \
-                 while the source records {}, so it belongs to a different run \
-                 and was skipped rather than paired with these weights; the \
-                 optimizer re-warms from zero and the loss scale restarts at \
-                 its initial value.",
-                stale.path.display(),
-                stale.steps_done,
-                stale.source_steps_done,
-            )),
+            Some(stale) => {
+                let evidence = if stale.steps_done == stale.source_steps_done {
+                    format!(
+                        "records the same {} steps but another start time",
+                        stale.steps_done
+                    )
+                } else {
+                    format!(
+                        "records {} steps while the source records {}",
+                        stale.steps_done, stale.source_steps_done
+                    )
+                };
+                msg.push_str(&format!(
+                    ". Restored: adapter weights{counter}. NOT restored: AdamW's \
+                     moments — the sidecar beside the source ({}) {evidence}, so it \
+                     belongs to a different run and was skipped rather than paired \
+                     with these weights; the optimizer re-warms from zero and the \
+                     loss scale restarts at its initial value.",
+                    stale.path.display(),
+                ));
+            }
             None => msg.push_str(&format!(
                 ". Restored: adapter weights{counter}. NOT restored: AdamW's \
                  moments — no optimizer-state sidecar sits beside the source, \
@@ -1705,6 +1773,35 @@ mod tests {
         assert_eq!(plan.optim_state, Some(sidecar.clone()));
         assert!(plan.stale_optim.is_none());
 
+        // Same step count, another run: what a restart killed between its
+        // checkpoint and that checkpoint's sidecar leaves (#297). A sidecar
+        // from before the start time was recorded is still adopted.
+        for (sidecar_start, adopted) in [(Some("100"), false), (Some("200"), true), (None, true)] {
+            header_only_file(
+                &artifact,
+                &[
+                    ("ss_steps", "2"),
+                    ("ss_training_started_at", "200"),
+                    ("ss_training_finished_at", "300"),
+                ],
+            );
+            let mut header = vec![(STEPS_DONE_KEY, "2")];
+            header.extend(sidecar_start.map(|at| (STARTED_AT_KEY, at)));
+            header_only_file(&sidecar, &header);
+            let plan = plan_resume(&ResumeConfig::default(), &output)
+                .unwrap()
+                .expect("a plan");
+            assert_eq!(plan.optim_state.is_some(), adopted, "{sidecar_start:?}");
+            assert_eq!(plan.stale_optim.is_some(), !adopted, "{sidecar_start:?}");
+            if !adopted {
+                let msg = resume_message(&plan, 42, None, 0.0, 6);
+                assert!(
+                    msg.contains("records the same 2 steps but another start time"),
+                    "{msg}"
+                );
+            }
+        }
+
         // Nothing to compare against: a `metadata.embed: false` source has no
         // ss_steps, so its own sidecar must still be adopted.
         header_only_file(&artifact, &[]);
@@ -1725,6 +1822,7 @@ mod tests {
             explicit: false,
             provenance: ResumeProvenance::Finished { steps_done: 6 },
             recorded_total: Some(6),
+            history: Vec::new(),
             optim_state: None,
             stale_optim: None,
         };
@@ -1781,6 +1879,7 @@ mod tests {
                 planned: Some(6),
             },
             recorded_total: Some(6),
+            history: Vec::new(),
             optim_state: None,
             stale_optim: None,
         };

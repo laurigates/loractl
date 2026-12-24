@@ -225,8 +225,9 @@ Before you extend a run:
   restarts at 1, so `steps: 1000` trains 1000 more steps.
 
 **Changing the images or captions in between** is allowed. The remaining steps use the new
-images and captions, and only what changed is re-encoded. The run does not warn
-that the dataset is different. A new image gets fewer passes than the others,
+images and captions, and only what changed is re-encoded. The resume warning says so when the
+dataset is different, unless the source is from version 1.2.0 or earlier, which
+recorded no dataset hash. A new image gets fewer passes than the others,
 and the earlier steps keep the influence of the old captions. That is fine for
 caption fixes or a few extra images. After changing the trigger word, rewriting
 most captions or removing bad images, start over with `--no-resume` and a new
@@ -325,10 +326,13 @@ loractl inspect output/my-lora.safetensors --json # the raw map
 
 Two limits to know about:
 
-- **The header describes only the latest run.** After a resume, the start time,
-  settings and dataset facts are those of the last run, and nothing shows that
-  earlier steps used other captions or images (#296). Compare with the
-  `inspect --json` output of an earlier checkpoint.
+- **Most of the header describes only the latest run.** After a resume, the start
+  time, settings and dataset facts are those of the last run. The runs before it
+  are in the *run history* that `inspect` prints: one line per run with its steps,
+  start time, image count, dataset hash, learning rate and the file it resumed
+  from. Two runs with the same dataset hash used the same images and captions.
+  Steps from a file without a history (version 1.2.0 or earlier,
+  `--no-metadata`, another tool) are listed as not recorded.
 - **Your captions are in the file.** `ss_tag_frequency` holds every
   comma-separated piece of every caption, and a caption without commas appears
   whole. `--no-metadata` leaves them out, along with the trigger words and the
