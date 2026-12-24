@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.3.0](https://github.com/laurigates/loractl/compare/v1.2.0...v1.3.0) (2026-12-24)
+
+
+### Features
+
+* **core:** record every run and a dataset hash in adapter metadata ([#310](https://github.com/laurigates/loractl/issues/310)) ([9188234](https://github.com/laurigates/loractl/commit/91882347a8e1636d1769845cf3441362c0b300ca)), refs [#296](https://github.com/laurigates/loractl/issues/296) [#297](https://github.com/laurigates/loractl/issues/297)
+
+
+### Bug Fixes
+
+* **trainer:** stop on a failed GPU task before saving weights ([#305](https://github.com/laurigates/loractl/issues/305)) ([33e1364](https://github.com/laurigates/loractl/commit/33e136420a23f897277f40cc2e3373f0c1054d39))
+
 ## [1.2.0](https://github.com/laurigates/loractl/compare/v1.1.0...v1.2.0) (2026-12-23)
 
 
