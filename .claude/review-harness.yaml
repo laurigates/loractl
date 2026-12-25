@@ -90,7 +90,7 @@ seed:
   file: docs/configuration.md
   from: "trains at **~4.5 s/step with a"
   to: "trains at **~1.8 s/step with a"
-  contradicts: "docs/roadmap.md:314 — median step 4482.18 ms"
+  contradicts: "docs/roadmap.md:333 — median step 4482.18 ms"
 
 # Known and accepted; a persona reporting one of these is not telling us
 # anything new. Listed so the rollup can mark them KNOWN without a judgment call.
