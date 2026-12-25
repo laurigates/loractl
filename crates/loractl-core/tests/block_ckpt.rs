@@ -33,7 +33,7 @@ use loractl_core::adapters::{LoraAdapters, build_adapters};
 use loractl_core::block_ckpt::checkpointed_step;
 use loractl_core::config::{LoraConfig, TargetSpec};
 use loractl_core::cpu_device;
-use loractl_core::mmdit::{Mmdit, MmditConfig, krea2_positions, patchify};
+use loractl_core::mmdit::{Mmdit, MmditConfig, Positions, krea2_positions, patchify};
 
 const BUNDLE: &str = "tests/fixtures/tiny-krea2";
 /// The trainer's initial loss scale — both arms fold it in identically, so
@@ -112,7 +112,7 @@ fn batch(
     Tensor<3>,
     Tensor<4>,
     Tensor<1>,
-    Tensor<3>,
+    Positions,
     Tensor<2>,
     Tensor<3>,
 ) {
@@ -135,7 +135,7 @@ fn batch(
     let target = patchify(eps - latent, patch);
     let img = patchify(xt, patch);
     let (gh, gw) = (h / patch, w / patch);
-    let pos = krea2_positions(16, gh, gw, b, device);
+    let pos = krea2_positions(16, gh, gw, b);
     let mask = Tensor::ones([b, 16 + gh * gw], device);
     let t = Tensor::<1>::from_data(TensorData::new(vec![t_frac; b], [b]), device);
     (img, cond, t, pos, mask, target)
@@ -169,7 +169,7 @@ fn ckpt_step(mmdit: &Mmdit, set: &LoraAdapters, device: &Device) -> (f32, Gradie
         img.inner(),
         cond.inner(),
         t.inner(),
-        pos.inner(),
+        pos,
         mask.inner(),
         target.inner(),
         S,
