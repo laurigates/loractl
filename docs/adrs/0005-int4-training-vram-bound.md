@@ -490,9 +490,23 @@ Remove the watch at the burn 0.22 migration (#79) if that test passes without it
 ## Addendum 6 (2026-12-23 — burn 0.22; #79, #181)
 
 The workspace moved from burn 0.21.0 (cubecl 0.10) to burn 0.22.1 (cubecl
-0.11.4). **No VRAM or throughput figure in this ADR has been re-measured since.**
-cubecl 0.11 has a new allocator, so the 19.4 GB peak and the ~4 GB of headroom
-are 0.21 results until a zero-panic `just step-probe` repeats them.
+0.11.4). cubecl 0.11 has a new allocator, so figures elsewhere in this ADR are 0.21
+results. The step fit was measured again on 2026-12-25 (RTX 4090, 512px, int4,
+`grad_checkpointing: true`, attention targets):
+
+```text
+STEP_PROBE_SUMMARY targets=blocks\.\d+\.attn\. sites=112/196 steps=3/3 baseline_mib=677 peak_mib=21516 device_warnings=0
+```
+
+- The peak is now the quantize pass. Resident memory was at most 14,586 MiB at the
+  three steps.
+- The trainer calls `memory_cleanup` after that pass. Without it the first step
+  started with the pass's f32 buffers still held, one 402,653,184-byte allocation
+  failed and was retried, and the peak was 22,454 MiB. Both results repeated in two
+  runs each, with the same losses.
+- `just bench` with `--seq-len 1536`: median 4.61 s/step, against about 4.5 on 0.21.
+- At 1024px the first step runs out of memory. The run stops with the device's error
+  and writes no file (measured before the cleanup was added).
 
 **Both memory mechanisms stay.** Addendum 3 lists two workarounds as deletable at
 0.22, and `quant.rs` expected burn's native QLoRA to replace it.
