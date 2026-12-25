@@ -18,20 +18,22 @@
 //! input is UNTRACKED in the monolithic graph — the text path is frozen)
 //! would otherwise pass a value-only comparison vacuously.
 
-use burn::backend::{Autodiff, NdArray};
-use burn::module::{AutodiffModule, Module, Param};
+#[cfg(feature = "cuda")]
+mod common;
+
+use burn::module::{Module, Param};
 use burn::optim::GradientsParams;
-use burn::tensor::backend::AutodiffBackend;
-use burn::tensor::{Element, Tensor, TensorData};
+use burn::tensor::Device;
+use burn::tensor::{DType, Tensor, TensorData};
 use burn_store::{
-    KeyRemapper, ModuleAdapter, ModuleSnapshot, PyTorchToBurnAdapter, SafetensorsStore,
+    FloatCastAdapter, KeyRemapper, ModuleAdapter, ModuleSnapshot, PyTorchToBurnAdapter,
+    SafetensorsStore,
 };
-use loractl_core::CastFloatsAdapter;
 use loractl_core::adapters::{LoraAdapters, build_adapters};
 use loractl_core::block_ckpt::checkpointed_step;
 use loractl_core::config::{LoraConfig, TargetSpec};
+use loractl_core::cpu_device;
 use loractl_core::mmdit::{Mmdit, MmditConfig, krea2_positions, patchify};
-use loractl_core::quant::QuantBackend;
 
 const BUNDLE: &str = "tests/fixtures/tiny-krea2";
 /// The trainer's initial loss scale — both arms fold it in identically, so
@@ -51,16 +53,14 @@ fn det_vals(n: usize, seed: u32) -> Vec<f32> {
         .collect()
 }
 
-/// Load the tiny-krea2 fixture denoiser on `AB`, frozen.
-fn load_tiny<AB: AutodiffBackend + QuantBackend>(device: &AB::Device) -> Mmdit<AB> {
-    let mut mmdit = Mmdit::<AB>::init(MmditConfig::tiny_krea2(), device);
-    let remapper = KeyRemapper::from_patterns(Mmdit::<AB>::key_remap().to_vec()).unwrap();
+/// Load the tiny-krea2 fixture denoiser on `device`, frozen.
+fn load_tiny(device: &Device) -> Mmdit {
+    let mut mmdit = Mmdit::init(MmditConfig::tiny_krea2(), device);
+    let remapper = KeyRemapper::from_patterns(Mmdit::key_remap().to_vec()).unwrap();
     let mut store = SafetensorsStore::from_file(format!("{BUNDLE}/raw.safetensors"))
         .remap(remapper)
         .skip_enum_variants(true)
-        .with_from_adapter(PyTorchToBurnAdapter.chain(CastFloatsAdapter {
-            target: <AB::FloatElem as Element>::dtype(),
-        }));
+        .with_from_adapter(PyTorchToBurnAdapter.chain(FloatCastAdapter::to(DType::F32)));
     let result = mmdit.load_from(&mut store).expect("fixture loads");
     assert!(result.errors.is_empty(), "load errors: {:?}", result.errors);
     mmdit.no_grad()
@@ -69,10 +69,7 @@ fn load_tiny<AB: AutodiffBackend + QuantBackend>(device: &AB::Device) -> Mmdit<A
 /// Adapters over every trunk site with BOTH factors seeded deterministically
 /// off zero: with the stock zero-init `lora_b`, every `lora_a` gradient is
 /// identically zero and the comparison would be toothless on half the params.
-fn det_adapters<AB: AutodiffBackend + QuantBackend>(
-    mmdit: &Mmdit<AB>,
-    device: &AB::Device,
-) -> LoraAdapters<AB> {
+fn det_adapters(mmdit: &Mmdit, device: &Device) -> LoraAdapters {
     let lora = LoraConfig {
         rank: 4,
         alpha: 8.0,
@@ -83,8 +80,8 @@ fn det_adapters<AB: AutodiffBackend + QuantBackend>(
             alpha: None,
         }],
     };
-    let mut set = build_adapters::<AB>(&mmdit.injectable_sites(), &lora, device)
-        .expect("valid target patterns");
+    let mut set =
+        build_adapters(&mmdit.injectable_sites(), &lora, device).expect("valid target patterns");
     for (i, delta) in set.deltas.iter_mut().enumerate() {
         let [d_in, rank] = delta.lora_a.weight.dims();
         let a: Vec<f32> = det_vals(d_in * rank, 100 + i as u32)
@@ -109,27 +106,27 @@ fn det_adapters<AB: AutodiffBackend + QuantBackend>(
 /// The deterministic flow-matching batch grad_compare uses: latent
 /// `[1, 4, 8, 8]`, conditioning `[1, 16, 2, 32]`, full mask, t = 0.5.
 #[allow(clippy::type_complexity)]
-fn batch<AB: AutodiffBackend + QuantBackend>(
-    device: &AB::Device,
+fn batch(
+    device: &Device,
 ) -> (
-    Tensor<AB, 3>,
-    Tensor<AB, 4>,
-    Tensor<AB, 1>,
-    Tensor<AB, 3>,
-    Tensor<AB, 2>,
-    Tensor<AB, 3>,
+    Tensor<3>,
+    Tensor<4>,
+    Tensor<1>,
+    Tensor<3>,
+    Tensor<2>,
+    Tensor<3>,
 ) {
     let patch = MmditConfig::tiny_krea2().patch;
     let (b, z, h, w) = (1usize, 4usize, 8usize, 8usize);
-    let latent = Tensor::<AB, 4>::from_data(
+    let latent = Tensor::<4>::from_data(
         TensorData::new(det_vals(b * z * h * w, 7), [b, z, h, w]),
         device,
     );
-    let cond = Tensor::<AB, 4>::from_data(
+    let cond = Tensor::<4>::from_data(
         TensorData::new(det_vals(16 * 2 * 32, 11), [b, 16, 2, 32]),
         device,
     );
-    let eps = Tensor::<AB, 4>::from_data(
+    let eps = Tensor::<4>::from_data(
         TensorData::new(det_vals(b * z * h * w, 13), [b, z, h, w]),
         device,
     );
@@ -138,19 +135,15 @@ fn batch<AB: AutodiffBackend + QuantBackend>(
     let target = patchify(eps - latent, patch);
     let img = patchify(xt, patch);
     let (gh, gw) = (h / patch, w / patch);
-    let pos = krea2_positions::<AB>(16, gh, gw, b, device);
+    let pos = krea2_positions(16, gh, gw, b, device);
     let mask = Tensor::ones([b, 16 + gh * gw], device);
-    let t = Tensor::<AB, 1>::from_data(TensorData::new(vec![t_frac; b], [b]), device);
+    let t = Tensor::<1>::from_data(TensorData::new(vec![t_frac; b], [b]), device);
     (img, cond, t, pos, mask, target)
 }
 
 /// The monolithic step exactly as the trainer's knob-off arm runs it.
-fn monolithic_step<AB: AutodiffBackend + QuantBackend>(
-    mmdit: &Mmdit<AB>,
-    set: &LoraAdapters<AB>,
-    device: &AB::Device,
-) -> (f32, GradientsParams) {
-    let (img, cond, t, pos, mask, target) = batch::<AB>(device);
+fn monolithic_step(mmdit: &Mmdit, set: &LoraAdapters, device: &Device) -> (f32, GradientsParams) {
+    let (img, cond, t, pos, mask, target) = batch(device);
     let pred = mmdit.forward_with_adapters(img, cond, t, pos, mask, set);
     let diff = pred - target;
     let loss = diff.clone().mul(diff).mean();
@@ -158,7 +151,7 @@ fn monolithic_step<AB: AutodiffBackend + QuantBackend>(
         .clone()
         .into_data()
         .convert::<f32>()
-        .into_vec::<f32>()
+        .try_into_vec::<f32>()
         .unwrap()[0];
     (
         loss_value,
@@ -167,17 +160,10 @@ fn monolithic_step<AB: AutodiffBackend + QuantBackend>(
 }
 
 /// The checkpointed step on the same inputs (`.inner()` of the same batch).
-fn ckpt_step<AB: AutodiffBackend + QuantBackend>(
-    mmdit: &Mmdit<AB>,
-    set: &LoraAdapters<AB>,
-    device: &AB::Device,
-) -> (f32, GradientsParams)
-where
-    AB::InnerBackend: QuantBackend,
-{
-    let (img, cond, t, pos, mask, target) = batch::<AB>(device);
+fn ckpt_step(mmdit: &Mmdit, set: &LoraAdapters, device: &Device) -> (f32, GradientsParams) {
+    let (img, cond, t, pos, mask, target) = batch(device);
     let inner = mmdit.valid();
-    checkpointed_step::<AB>(
+    checkpointed_step(
         &inner,
         set,
         img.inner(),
@@ -193,11 +179,7 @@ where
 
 /// Assert the two GradientsParams agree exactly on every adapter param, and
 /// that BOTH are complete (2 grads per delta) and nowhere degenerate-zero.
-fn assert_grads_match<AB: AutodiffBackend>(
-    set: &LoraAdapters<AB>,
-    mono: &GradientsParams,
-    ckpt: &GradientsParams,
-) {
+fn assert_grads_match(set: &LoraAdapters, mono: &GradientsParams, ckpt: &GradientsParams) {
     let mut compared = 0usize;
     for (delta, site) in set.deltas.iter().zip(&set.targets) {
         for (name, id) in [
@@ -205,13 +187,21 @@ fn assert_grads_match<AB: AutodiffBackend>(
             ("lora_b", delta.lora_b.weight.id),
         ] {
             let gm = mono
-                .get::<AB::InnerBackend, 2>(id)
+                .get::<2>(id)
                 .unwrap_or_else(|| panic!("monolithic grad missing for {site} {name}"));
             let gc = ckpt
-                .get::<AB::InnerBackend, 2>(id)
+                .get::<2>(id)
                 .unwrap_or_else(|| panic!("checkpointed grad missing for {site} {name}"));
-            let vm = gm.into_data().convert::<f32>().into_vec::<f32>().unwrap();
-            let vc = gc.into_data().convert::<f32>().into_vec::<f32>().unwrap();
+            let vm = gm
+                .into_data()
+                .convert::<f32>()
+                .try_into_vec::<f32>()
+                .unwrap();
+            let vc = gc
+                .into_data()
+                .convert::<f32>()
+                .try_into_vec::<f32>()
+                .unwrap();
             let max: f32 = vm.iter().fold(0.0f32, |m, v| m.max(v.abs()));
             assert!(
                 max > 0.0,
@@ -237,9 +227,8 @@ fn assert_grads_match<AB: AutodiffBackend>(
 /// input is untracked in the monolithic graph (the text path is frozen).
 #[test]
 fn checkpointed_step_matches_monolithic() {
-    type AB = Autodiff<NdArray>;
-    let device = Default::default();
-    let mmdit = load_tiny::<AB>(&device);
+    let device = cpu_device().autodiff();
+    let mmdit = load_tiny(&device);
     let set = det_adapters(&mmdit, &device);
 
     let (loss_mono, grads_mono) = monolithic_step(&mmdit, &set, &device);
@@ -262,15 +251,14 @@ fn checkpointed_step_matches_monolithic() {
 #[test]
 fn checkpointed_step_matches_monolithic_quantized() {
     use burn::tensor::quantization::QuantValue;
-    type B = NdArray;
-    type AB = Autodiff<NdArray>;
-    let device = Default::default();
+    let device = cpu_device().autodiff();
+    let plain = cpu_device();
 
     // Random-init base is fine — both arms share the same materialized
-    // weights; quantize on the inner backend and lift, the trainer's path.
-    let base_inner = Mmdit::<B>::init(MmditConfig::tiny_krea2(), &device)
-        .into_quantized(QuantValue::Q8S, &device);
-    let mmdit = <Mmdit<AB> as AutodiffModule<AB>>::from_inner(base_inner).no_grad();
+    // weights. The base stays on the plain device, as in the trainer.
+    let mmdit = Mmdit::init(MmditConfig::tiny_krea2(), &plain)
+        .into_quantized(QuantValue::Q8S, &plain)
+        .no_grad();
     let set = det_adapters(&mmdit, &device);
 
     let (loss_mono, grads_mono) = monolithic_step(&mmdit, &set, &device);
@@ -292,10 +280,17 @@ fn checkpointed_step_matches_monolithic_quantized() {
 #[ignore = "needs --features cuda and an NVIDIA GPU (run via just test-cuda)"]
 #[cfg(feature = "cuda")]
 fn checkpointed_step_matches_monolithic_cuda() {
-    type AB = Autodiff<burn::backend::Cuda>;
-    let device = burn::backend::cuda::CudaDevice::new(0);
-    let mmdit = load_tiny::<AB>(&device);
+    let gpu = common::gpu_device(
+        &loractl_core::ComputeConfig {
+            backend: loractl_core::BackendKind::Cuda,
+            ..Default::default()
+        },
+        "Cuda",
+    );
+    let device = gpu.clone().autodiff();
+    let mmdit = load_tiny(&device);
     let set = det_adapters(&mmdit, &device);
+    common::assert_in_use(&gpu);
 
     let (loss_mono, grads_mono) = monolithic_step(&mmdit, &set, &device);
     let (loss_ckpt, grads_ckpt) = ckpt_step(&mmdit, &set, &device);

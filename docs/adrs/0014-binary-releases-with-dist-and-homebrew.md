@@ -54,3 +54,5 @@ toolchain pinned to `rust-version` 1.92.
   `macos-14`, so its release has no binaries (#282). The labels are resolved
   only when a tag builds, so `release-runners.yml` starts one empty job on each
   label on every release-please PR and once a week.
+
+**2026-12-23:** the minimum Rust version is 1.95 since the move to burn 0.22 (#79).

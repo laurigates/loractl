@@ -17,15 +17,11 @@
 //! guards against a tolerance masking a real error.
 
 mod common;
-
-use burn::backend::NdArray;
 use burn::tensor::{Int, Tensor, TensorData};
 use common::{assert_stage, cosine};
+use loractl_core::cpu_device;
 use loractl_core::qwen3vl::{Qwen3VlConfig, Qwen3VlEncoder};
 use serde::Deserialize;
-
-/// Plain (no-autodiff) CPU backend — this is a pure forward-parity check.
-type B = NdArray;
 
 const GOLDEN: &str = include_str!("fixtures/qwen3vl_tiny_golden.json");
 const SAFETENSORS: &str = "tests/fixtures/tiny-qwen3vl/model.safetensors";
@@ -47,8 +43,11 @@ struct Golden {
 }
 
 /// Flatten a burn tensor to a row-major `Vec<f32>`.
-fn flatten<const D: usize>(t: Tensor<B, D>) -> Vec<f32> {
-    t.into_data().convert::<f32>().into_vec::<f32>().unwrap()
+fn flatten<const D: usize>(t: Tensor<D>) -> Vec<f32> {
+    t.into_data()
+        .convert::<f32>()
+        .try_into_vec::<f32>()
+        .unwrap()
 }
 
 /// Index of the maximum element (the tolerance-free backstop's "argmax").
@@ -80,14 +79,14 @@ fn tiny_qwen3vl_conditioning_matches_transformers_golden() {
         "fixture must carry visual.* keys for the drop-filter proof"
     );
 
-    let device = Default::default();
-    let mut model = Qwen3VlEncoder::<B>::init(config.clone(), &device);
+    let device = cpu_device();
+    let mut model = Qwen3VlEncoder::init(config.clone(), &device);
 
     // The production load recipe: keep only `language_model.*` (drops the
     // vision tower), transpose nn.Linear weights (PyTorchToBurnAdapter) —
     // unlike GPT-2 (Conv1D, no transpose) and the M9 VAE (convs, verbatim).
     let mut store = SafetensorsStore::from_file(SAFETENSORS)
-        .with_regex(Qwen3VlEncoder::<B>::load_filter())
+        .with_regex(Qwen3VlEncoder::load_filter())
         .with_from_adapter(PyTorchToBurnAdapter)
         .allow_partial(true); // visual.* + post-select layers are unloaded by design
     let result = model.load_from(&mut store).expect("safetensors load");
@@ -110,8 +109,8 @@ fn tiny_qwen3vl_conditioning_matches_transformers_golden() {
 
     let [b, s] = [golden.input_shape[0], golden.input_shape[1]];
     let ids =
-        Tensor::<B, 2, Int>::from_data(TensorData::new(golden.input_ids.clone(), [b, s]), &device);
-    let mask = Tensor::<B, 2, Int>::from_data(
+        Tensor::<2, Int>::from_data(TensorData::new(golden.input_ids.clone(), [b, s]), &device);
+    let mask = Tensor::<2, Int>::from_data(
         TensorData::new(golden.attention_mask.clone(), [b, s]),
         &device,
     );

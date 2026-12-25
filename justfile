@@ -41,7 +41,7 @@ install features="detect":
         echo "install: refreshed ~/.zfunc/_loractl (open shells need: exec zsh)"
     fi
 
-# Install the NVIDIA CUDA toolkit (nvcc — what the `cuda` build feature needs)
+# Install the NVIDIA CUDA toolkit (libraries the `cuda` backend loads at run time)
 # from NVIDIA's official apt repo, on the GPU host itself. The version is
 # detected from the installed driver's ceiling (`nvidia-smi`'s "CUDA Version"),
 # overridable: `just install-cuda 12.9`. Installs `cuda-toolkit-X-Y` ONLY —
@@ -158,17 +158,19 @@ release-runners:
 lint-wgpu:
     cargo clippy -p loractl-core --all-targets --features wgpu -- -D warnings
 
-# Lint the opt-in candle GPU-backend path (Metal via candle-core; the bf16
-# arm). macOS-ONLY: candle-metal pulls objc2, which refuses to compile on
-# non-Apple platforms — so this recipe is local-only, not mirrored in CI
-# (the inverse of the cuda/tch situation).
-lint-candle:
-    cargo clippy -p loractl-core --all-targets --features candle -- -D warnings
+# Lint the opt-in metal GPU-backend path (native Metal shaders, bf16). Compiles
+# on Linux too; running needs macOS.
+lint-metal:
+    cargo clippy -p loractl-core --all-targets --features metal -- -D warnings
 
-# NOTE: cuda/tch are intentionally NOT local lint recipes — burn-cuda needs the
-# CUDA toolkit/nvcc and burn-tch a linked libtorch, neither present on this Mac.
-# They are build-verifiable only on a Linux+NVIDIA / libtorch host; on such a
-# host, `just test-cuda` runs the cuda smoke.
+# Lint the opt-in cuda GPU-backend path. Linux/Windows only. Neither nvcc nor a
+# GPU is needed to COMPILE (the CUDA libraries are loaded at run time; the first
+# build downloads a prebuilt LLVM, 320 MB in ~/.local/share/tracel) and nothing
+# runs; `just test-cuda` runs the smokes on a real GPU.
+lint-cuda:
+    cargo clippy -p loractl-core --all-targets --features cuda -- -D warnings
+
+# NOTE: tch has no lint recipe: burn-tch needs a linked libtorch.
 
 # Format the workspace.
 fmt:
@@ -283,18 +285,23 @@ test-turbo-real fp8_path:
 # Run the wgpu GPU smokes (M7 portability + the M13 f16/grad-checkpointing
 # variant) on a real GPU — Metal on Apple Silicon. The ONLY way the
 # double-gated `#[ignore]`d smokes run; never fires in CI.
+#
+# Only the test files with such tests are built: with a GPU backend linked in,
+# each test binary is ~400-500 MB, and the crate has over 70.
+# `tests/gpu_recipes.rs` keeps the lists complete.
+# `--no-fail-fast`: a failing file must not hide the results of the others.
 test-wgpu:
-    cargo test -p loractl-core --features wgpu -- --ignored wgpu
+    cargo test --no-fail-fast -p loractl-core --features wgpu --test wgpu_smoke --test wgpu_f16_smoke --test device_failure -- --ignored wgpu
 
 # Run the cuda GPU smokes (the synthetic f32 + grad-checkpointing smoke and
-# the tiny-krea2 diffusion e2e) on a real NVIDIA GPU — Linux + CUDA toolkit
-# at build time; NOT runnable on this Mac (see the cuda/tch note above). The
-# ONLY way the double-gated `#[ignore]`d cuda tests run.
+# the tiny-krea2 diffusion e2e) on a real NVIDIA GPU (Linux). The ONLY way the
+# double-gated `#[ignore]`d cuda tests run; `just lint-cuda` compiles them.
+# Builds only the listed test files, for the reason given above `test-wgpu`.
 test-cuda:
-    cargo test -p loractl-core --features cuda -- --ignored cuda
+    cargo test --no-fail-fast -p loractl-core --features cuda --test cuda_smoke --test device_failure --test block_ckpt --test diffusion_trainer --test quant_mmdit --test quant_trainer -- --ignored cuda
 
 # Train on an NVIDIA GPU through the real CLI, backend selected purely from
-# config/flags. f32-only (burn#5162 breaks non-f32 autodiff on cuda).
+# config/flags. f32-only (burn#5162 broke non-f32 autodiff on cuda under 0.21).
 run-cuda config="config/examples/lora.yaml":
     cargo run --release -p loractl-cli --features cuda -- train {{config}} --backend cuda
 
@@ -417,18 +424,14 @@ residency-matrix *args:
 # deprecate burn-ndarray in favour of burn-flex and asked exactly this, so the
 # answer has to be a measurement rather than a preference.
 #
-# Runs five arms of `examples/cpu_backend_probe.rs` — threading and SIMD are
-# Cargo features, not runtime switches, so each is its own build:
+# Runs five arms of `examples/cpu_backend_probe.rs`. The backend and SIMD are
+# Cargo features; threading is capped at run time:
 #
 #   1. ndarray, 1 thread   (RAYON_NUM_THREADS=1 MATMUL_NUM_THREADS=1)
 #   2. ndarray, all cores  (the config the library ships today)
-#   3. flex, scalar        (--features flex          — what burn's umbrella
-#                           actually gives a default-features=false consumer)
-#   4. flex, rayon         (--features flex-rayon)
-#   5. flex, rayon + SIMD  (--features flex-rayon,flex-simd — flex's own defaults)
-#
-# Arm 3 is not filler: it is the number that shows what the missing `rayon`
-# passthrough costs, which is the point of the upstream issue.
+#   3. flex, 1 thread      (--features flex, RAYON_NUM_THREADS=1)
+#   4. flex, all cores     (--features flex)
+#   5. flex, SIMD          (--features flex-simd)
 #
 # CPU-only and GPU-free, so it runs anywhere — but run it on the 24-core box if
 # the numbers are going anywhere public, since the figures already on burn#5332
@@ -444,16 +447,16 @@ flex-probe *args:
     RAYON_NUM_THREADS=1 MATMUL_NUM_THREADS=1 cargo run --release -p loractl-core --example cpu_backend_probe -- "$@"
     echo "=== arm 2/5: ndarray, all cores ==="
     cargo run --release -p loractl-core --example cpu_backend_probe -- "$@"
-    echo "=== arm 3/5: flex, scalar (no rayon, no simd) ==="
+    echo "=== arm 3/5: flex, single thread ==="
+    RAYON_NUM_THREADS=1 cargo run --release -p loractl-core --features flex --example cpu_backend_probe -- "$@"
+    echo "=== arm 4/5: flex, all cores ==="
     cargo run --release -p loractl-core --features flex --example cpu_backend_probe -- "$@"
-    echo "=== arm 4/5: flex, rayon ==="
-    cargo run --release -p loractl-core --features flex-rayon --example cpu_backend_probe -- "$@"
-    echo "=== arm 5/5: flex, rayon + simd ==="
-    cargo run --release -p loractl-core --features flex-rayon,flex-simd --example cpu_backend_probe -- "$@"
+    echo "=== arm 5/5: flex, all cores + simd ==="
+    cargo run --release -p loractl-core --features flex-simd --example cpu_backend_probe -- "$@"
 
 # Lint the opt-in flex probe path (compiles burn-flex + the probe; nothing runs).
 lint-flex:
-    cargo clippy -p loractl-core --all-targets --features flex-rayon,flex-simd -- -D warnings
+    cargo clippy -p loractl-core --all-targets --features flex-simd -- -D warnings
 
 # #132 retention-ledger validation (offline, ndarray): run both checkpointing
 # arms over the tiny-krea2 fixture with the ledger enabled, then report each.
@@ -464,12 +467,12 @@ lint-flex:
 # from a burn-autodiff fork pinned via the workspace [patch.crates-io] block,
 # removed once #132 closed. As it stands this recipe writes only loractl's own
 # PHASE markers, and scripts/ledger-report.py aggregates whatever is present.
-# TO RE-PIN: restore PR #133's [patch.crates-io] block (all 26 burn crates ->
-# laurigates/burn @ feat/retention-ledger-v0.21 = v0.21.0 + 12b0ba1e/07c099e8)
-# plus deny.toml's matching allow-git entry. Patch the WHOLE burn workspace,
-# not just burn-autodiff, or the Backend traits stop unifying. NOTE: that
-# branch is v0.21-based — after the burn 0.22 migration (#79) the two ledger
-# commits must be PORTED forward, not merely re-pinned.
+# TO BRING IT BACK: the fork branch (laurigates/burn @
+# feat/retention-ledger-v0.21) is v0.21-based and this workspace is on 0.22, so
+# its two ledger commits (12b0ba1e, 07c099e8) have to be ported first. Then
+# restore PR #133's [patch.crates-io] block for the WHOLE burn workspace, not
+# just burn-autodiff, or the Backend traits stop unifying, plus deny.toml's
+# matching allow-git entry.
 ledger-probe:
     rm -rf tmp/ledger-probe
     mkdir -p tmp/ledger-probe/dataset

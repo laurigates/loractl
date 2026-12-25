@@ -64,7 +64,7 @@ fn flow_sampling_cfg(backend: BackendKind) -> TrainConfig {
 /// velocity net has no classifier sample path, and silently skipping the
 /// samples (or writing "predicted class" reports from velocities) would
 /// violate fail-fast. The sink must never fire: the config is rejected before
-/// any `TrainEvent`, before `B::seed`, before any filesystem I/O.
+/// any `TrainEvent`, before the device is seeded, before any filesystem I/O.
 #[test]
 fn flow_task_with_validation_sampling_bails() {
     let mut events = 0usize;

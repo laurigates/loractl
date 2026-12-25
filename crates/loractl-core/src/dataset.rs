@@ -65,11 +65,10 @@
 //! ## Residency: O(batch), never O(dataset) (#175)
 //!
 //! [`PreparedDataset`] is a **plan over the on-disk cache** — a list of file
-//! paths and shapes. It holds no tensor, and it takes no `B: Backend`
-//! parameter, which is the point: a struct with no backend parameter
-//! *cannot* hold a `Tensor<B, D>`, so dataset-scale residency cannot be
-//! reintroduced without re-adding a type parameter and breaking every call
-//! site at once.
+//! paths and shapes. It holds no tensor. The type system does not enforce
+//! that: a burn 0.22 `Tensor<D>` carries no backend parameter that would show
+//! up in this struct's signature, so `tests/dataset_residency.rs` is what
+//! catches a tensor put back into it.
 //!
 //! It used to hold every example's latent + conditioning as live device
 //! tensors, so peak VRAM scaled with **dataset size** rather than batch
@@ -114,9 +113,8 @@
 //! window ahead of an otherwise unchanged serial loop ([`decode_window`]).
 //!
 //! The split is where it is because of what *cannot* move: the encode
-//! closures are `FnMut`, they are GPU-bound, and no `Tensor<B, D>` in this
-//! tree carries a `Send` bound, so nothing about `encode_image` is safe or
-//! useful to run concurrently. Decode is a pure function of
+//! closures are `FnMut` and bound by the device, so nothing about
+//! `encode_image` is useful to run concurrently. Decode is a pure function of
 //! `(file, bucket)`, so it is the entire parallelizable surface.
 //!
 //! Two invariants make that safe to have done at all, and both are pinned by
@@ -126,7 +124,7 @@
 //! observable — encoder call order, progress order, error order, cached
 //! bytes — is still scan order, independent of the machine's core count.
 //!
-//! Neither loader draws RNG or touches `B::seed`. That is load-bearing:
+//! Neither loader draws RNG or seeds the device. That is load-bearing:
 //! a draw here would shift where every lazily-initialized `Param`
 //! materializes in the seed stream (see `.claude/rules/burn-lazy-param-init.md`)
 //! and silently change frozen-base values across the suite.
@@ -152,7 +150,7 @@
 //!   tag such as `-t2`). Conditioning is 60 MiB per
 //!   example on the real model, and the empty caption is the same for all.
 //!   With the rate at `0.0` nothing is encoded and nothing is written.
-//! - **A dedicated, pure, host-side generator — never `B::seed`.**
+//! - **A dedicated, pure, host-side generator — never `Device::seed`.**
 //!   [`CaptionDropout`] hashes `(seed, global step, row)` and draws from
 //!   nothing else, so the drop pattern needs no state to checkpoint (a resumed
 //!   run, which restarts its step counter at `plan.start_step()`, reproduces it
@@ -186,11 +184,12 @@
 //! Like the rest of `loractl-core`, this module emits no output and imports
 //! no CLI.
 
+use crate::atomic_file::with_ordinary_mode;
 use crate::config::{BucketMode, DatasetConfig};
 use crate::export::{OwnedF32Tensor, to_owned_f32};
 use crate::tag_dropout::{has_droppable_tags, tag_variant};
 use anyhow::{Context, Result, bail};
-use burn::tensor::backend::Backend;
+use burn::tensor::Device;
 use burn::tensor::{Int, Tensor, TensorData};
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
@@ -700,7 +699,7 @@ pub fn decode_image_for_bucket(path: &Path, bucket: Bucket) -> Result<Vec<f32>> 
 /// Wrap a [`decode_image_for_bucket`] buffer as the `[1, 3, h, w]` tensor the
 /// image encoder takes. The upload is the only backend-touching part of the
 /// image path, which is why it is separated from the decode.
-fn image_tensor<B: Backend>(data: Vec<f32>, bucket: Bucket, device: &B::Device) -> Tensor<B, 4> {
+fn image_tensor(data: Vec<f32>, bucket: Bucket, device: &Device) -> Tensor<4> {
     let (bw, bh) = (bucket.width as usize, bucket.height as usize);
     Tensor::from_data(TensorData::new(data, [1, 3, bh, bw]), device)
 }
@@ -708,11 +707,7 @@ fn image_tensor<B: Backend>(data: Vec<f32>, bucket: Bucket, device: &B::Device) 
 /// [`decode_image_for_bucket`] uploaded to `device` as a `[1, 3, height,
 /// width]` tensor — the whole image path in one call, for callers with no
 /// reason to hold the host buffer.
-pub fn load_image_for_bucket<B: Backend>(
-    path: &Path,
-    bucket: Bucket,
-    device: &B::Device,
-) -> Result<Tensor<B, 4>> {
+pub fn load_image_for_bucket(path: &Path, bucket: Bucket, device: &Device) -> Result<Tensor<4>> {
     Ok(image_tensor(
         decode_image_for_bucket(path, bucket)?,
         bucket,
@@ -959,23 +954,20 @@ impl DatasetCache {
     /// Write one cache file **atomically**: serialize to a per-process temp
     /// name in the same directory, then `rename` into place.
     ///
-    /// `safetensors::serialize_to_file` is `File::create` + incremental
-    /// `write_all`, so writing straight to `path` truncates it in place and
-    /// grows it back over many syscalls. That leaves two windows this cache
-    /// has no other defence against: an interrupted run leaves a
-    /// short-but-present file that the next run reads as a hit (caught as a
-    /// parse error, but only after the header check that `read_cache_shapes`
-    /// does — and only because that check exists), and a *concurrent* run
-    /// over the same dataset directory can truncate a file this process has
-    /// mmapped, which is a SIGBUS rather than an error. `rename` within one
-    /// directory is atomic, so a cache file is only ever absent or complete.
+    /// Without that, an interrupted run could leave a short-but-present file
+    /// that the next run reads as a hit, and a *concurrent* run over the same
+    /// dataset directory could truncate a file this process has mmapped, which
+    /// is a SIGBUS rather than an error. `rename` within one directory is
+    /// atomic, so a cache file is only ever absent or complete.
     fn write(&self, path: &Path, tensors: Vec<(&str, OwnedF32Tensor)>) -> Result<()> {
         let views: Vec<(&str, &OwnedF32Tensor)> = tensors.iter().map(|(k, t)| (*k, t)).collect();
         // Per-process temp name: two concurrent runs must not share the
         // staging file either, or the rename would publish a torn one.
         let tmp = path.with_extension(format!("tmp{}", std::process::id()));
-        safetensors::serialize_to_file(views, None, &tmp)
-            .with_context(|| format!("writing cache file {}", tmp.display()))?;
+        with_ordinary_mode(&tmp, |tmp| {
+            Ok(safetensors::serialize_to_file(views, None, tmp)?)
+        })
+        .with_context(|| format!("writing cache file {}", tmp.display()))?;
         std::fs::rename(&tmp, path)
             .with_context(|| format!("publishing cache file {}", path.display()))
     }
@@ -986,13 +978,13 @@ impl DatasetCache {
 ///
 /// Produced on demand by [`PreparedDataset::load_item`]; nothing retains one
 /// for longer than a step. The plan-side counterpart is [`CachedItem`].
-pub struct PreparedItem<B: Backend> {
+pub struct PreparedItem {
     /// Normalized VAE latent `[1, z, h', w']`.
-    pub latent: Tensor<B, 4>,
+    pub latent: Tensor<4>,
     /// Conditioning stack `[1, s, n, d]`.
-    pub conditioning: Tensor<B, 4>,
+    pub conditioning: Tensor<4>,
     /// The conditioning key mask `[1, s]` (0/1).
-    pub mask: Tensor<B, 2, Int>,
+    pub mask: Tensor<2, Int>,
     /// Index into [`PreparedDataset::buckets`].
     pub bucket: usize,
 }
@@ -1025,9 +1017,7 @@ pub struct CachedItem {
 
 /// The prepared dataset: a **plan** over the on-disk cache.
 ///
-/// This type has no `B: Backend` parameter on purpose (#175) — see the
-/// module docs. If it ever needs one again, the O(dataset) residency
-/// regression is back.
+/// It holds no tensor on purpose (#175) — see the module docs.
 #[derive(Debug, Clone)]
 pub struct PreparedDataset {
     /// One entry per training image, in scan order.
@@ -1098,7 +1088,7 @@ pub trait ConditioningPolicy {
 /// finalizer chained over the three — so it has **no state**: nothing to
 /// advance, nothing to checkpoint, and no call order that could make a resumed
 /// run diverge. It is host-side and entirely separate from the burn backend's
-/// RNG (`B::seed`), whose stream decides where every lazily-initialized `Param`
+/// RNG (`Device::seed`), whose stream decides where every lazily-initialized `Param`
 /// materializes; drawing from that stream here would silently change
 /// frozen-base values.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1231,13 +1221,13 @@ pub struct BatchPlan {
 }
 
 /// One training batch: same-bucket examples concatenated on the batch dim.
-pub struct DatasetBatch<B: Backend> {
+pub struct DatasetBatch {
     /// Latents `[b, z, h', w']`.
-    pub latents: Tensor<B, 4>,
+    pub latents: Tensor<4>,
     /// Conditioning `[b, s, n, d]`.
-    pub conditioning: Tensor<B, 4>,
+    pub conditioning: Tensor<4>,
     /// Conditioning mask `[b, s]`.
-    pub mask: Tensor<B, 2, Int>,
+    pub mask: Tensor<2, Int>,
 }
 
 impl PreparedDataset {
@@ -1274,15 +1264,11 @@ impl PreparedDataset {
     /// recorded; both failures are hard errors naming the file (see
     /// [`read_cache_required`] and [`check_shape`]).
     ///
-    /// **Draws no RNG and never calls `B::seed`** — `Tensor::from_data` and
+    /// **Draws no RNG and never seeds the device** — `Tensor::from_data` and
     /// `.int()` draw none, which is what keeps every pinned loss trajectory
     /// bit-identical now that loading happens inside the step loop. Do not
     /// add a shuffle, a random crop, or a jitter here.
-    pub fn load_item<B: Backend>(
-        &self,
-        index: usize,
-        device: &B::Device,
-    ) -> Result<PreparedItem<B>> {
+    pub fn load_item(&self, index: usize, device: &Device) -> Result<PreparedItem> {
         let item = self.items.get(index).with_context(|| {
             format!(
                 "dataset item {index} is out of range ({} items)",
@@ -1290,9 +1276,9 @@ impl PreparedDataset {
             )
         })?;
 
-        let latent = load_latent::<B>(item, device)?;
+        let latent = load_latent(item, device)?;
         let (conditioning, mask) =
-            load_conditioning::<B>(&item.cond_path, &item.cond_shape, &item.mask_shape, device)?;
+            load_conditioning(&item.cond_path, &item.cond_shape, &item.mask_shape, device)?;
         Ok(PreparedItem {
             latent,
             conditioning,
@@ -1304,12 +1290,8 @@ impl PreparedDataset {
     /// Read one batch's items and concatenate them on the batch dim. Rows
     /// stay in the plan's order, latent paired with conditioning paired with
     /// mask. Draws no RNG — see [`Self::load_item`].
-    pub fn load_batch<B: Backend>(
-        &self,
-        plan: &BatchPlan,
-        device: &B::Device,
-    ) -> Result<DatasetBatch<B>> {
-        self.assemble_batch::<B>(plan, device, |_| ConditioningChoice::Cached)
+    pub fn load_batch(&self, plan: &BatchPlan, device: &Device) -> Result<DatasetBatch> {
+        self.assemble_batch(plan, device, |_| ConditioningChoice::Cached)
     }
 
     /// [`Self::load_batch`], with `policy` choosing each row's conditioning
@@ -1322,24 +1304,24 @@ impl PreparedDataset {
     /// Errors if the policy asks for an empty row but the dataset was planned
     /// without one — i.e. `caption_dropout_rate` was `0` at plan time.
     ///
-    /// Draws nothing from the burn RNG and never calls `B::seed`; whatever
+    /// Draws nothing from the burn RNG and never seeds the device; whatever
     /// randomness the policy has is its own.
-    pub fn load_batch_with<B: Backend>(
+    pub fn load_batch_with(
         &self,
         plan: &BatchPlan,
         step: u64,
         policy: &dyn ConditioningPolicy,
-        device: &B::Device,
-    ) -> Result<DatasetBatch<B>> {
-        self.assemble_batch::<B>(plan, device, |row| policy.choose(step, row))
+        device: &Device,
+    ) -> Result<DatasetBatch> {
+        self.assemble_batch(plan, device, |row| policy.choose(step, row))
     }
 
-    fn assemble_batch<B: Backend>(
+    fn assemble_batch(
         &self,
         plan: &BatchPlan,
-        device: &B::Device,
+        device: &Device,
         choose: impl Fn(usize) -> ConditioningChoice,
-    ) -> Result<DatasetBatch<B>> {
+    ) -> Result<DatasetBatch> {
         if plan.items.is_empty() {
             // `batches()` never emits one, but this is a `pub` entry point and
             // `Tensor::cat` panics on an empty list.
@@ -1349,7 +1331,7 @@ impl PreparedDataset {
         let mut conditioning = Vec::with_capacity(plan.items.len());
         let mut masks = Vec::with_capacity(plan.items.len());
         // Read lazily and at most once per batch.
-        let mut empty: Option<(Tensor<B, 4>, Tensor<B, 2, Int>)> = None;
+        let mut empty: Option<(Tensor<4>, Tensor<2, Int>)> = None;
         for (row, &index) in plan.items.iter().enumerate() {
             let item = self.items.get(index).with_context(|| {
                 format!(
@@ -1357,10 +1339,10 @@ impl PreparedDataset {
                     self.items.len()
                 )
             })?;
-            latents.push(load_latent::<B>(item, device)?);
+            latents.push(load_latent(item, device)?);
             match choose(row) {
                 ConditioningChoice::Cached => {
-                    let (cond, mask) = load_conditioning::<B>(
+                    let (cond, mask) = load_conditioning(
                         &item.cond_path,
                         &item.cond_shape,
                         &item.mask_shape,
@@ -1376,7 +1358,7 @@ impl PreparedDataset {
                              was planned without one (dataset.caption_dropout_rate was 0 at plan \
                              time)",
                         )?;
-                        empty = Some(load_conditioning::<B>(
+                        empty = Some(load_conditioning(
                             &planned.path,
                             &planned.cond_shape,
                             &planned.mask_shape,
@@ -1396,22 +1378,23 @@ impl PreparedDataset {
                         )
                     })?;
                     let (cond, mask) =
-                        load_conditioning::<B>(path, &item.cond_shape, &item.mask_shape, device)?;
+                        load_conditioning(path, &item.cond_shape, &item.mask_shape, device)?;
                     conditioning.push(cond);
                     masks.push(mask);
                 }
             }
         }
         Ok(DatasetBatch {
-            latents: Tensor::cat(latents, 0),
-            conditioning: Tensor::cat(conditioning, 0),
-            mask: Tensor::cat(masks, 0),
+            latents: crate::compute::cat(latents, 0),
+            conditioning: crate::compute::cat(conditioning, 0),
+            // compute::cat is float-only; the masks are 0/1, so the round trip is exact.
+            mask: crate::compute::cat(masks.into_iter().map(|m| m.float()).collect(), 0).int(),
         })
     }
 }
 
 /// Read and upload one item's latent, checking it against the plan.
-fn load_latent<B: Backend>(item: &CachedItem, device: &B::Device) -> Result<Tensor<B, 4>> {
+fn load_latent(item: &CachedItem, device: &Device) -> Result<Tensor<4>> {
     let mut cached = read_cache_required(&item.latent_path, &["latent"])?;
     let (values, shape) = cached.remove(0);
     check_shape(&item.latent_path, "latent", &item.latent_shape, &shape)?;
@@ -1423,19 +1406,19 @@ fn load_latent<B: Backend>(item: &CachedItem, device: &B::Device) -> Result<Tens
 ///
 /// The mask rides inside the conditioning file (the cache is single-dtype, so
 /// it is stored as f32 0/1 and converted back here).
-fn load_conditioning<B: Backend>(
+fn load_conditioning(
     path: &Path,
     planned_cond: &[usize; 4],
     planned_mask: &[usize; 2],
-    device: &B::Device,
-) -> Result<(Tensor<B, 4>, Tensor<B, 2, Int>)> {
+    device: &Device,
+) -> Result<(Tensor<4>, Tensor<2, Int>)> {
     let mut cached = read_cache_required(path, &["conditioning", "mask"])?;
     let (mask_values, mask_shape) = cached.remove(1);
     let (cond_values, cond_shape) = cached.remove(0);
     check_shape(path, "conditioning", planned_cond, &cond_shape)?;
     check_shape(path, "mask", planned_mask, &mask_shape)?;
     let conditioning = Tensor::from_data(TensorData::new(cond_values, cond_shape), device);
-    let mask = Tensor::<B, 2>::from_data(TensorData::new(mask_values, mask_shape), device).int();
+    let mask = Tensor::<2>::from_data(TensorData::new(mask_values, mask_shape), device).int();
     Ok((conditioning, mask))
 }
 
@@ -1792,17 +1775,17 @@ fn cached_cond_shapes(path: &Path) -> Result<Option<CondShapes>> {
 
 /// Write one encoded caption. The mask is stored as f32 0/1 (the cache is a
 /// single-dtype format) and converted back to Int on load.
-fn write_conditioning<B: Backend>(
+fn write_conditioning(
     cache: &DatasetCache,
     path: &Path,
-    (conditioning, mask): (Tensor<B, 4>, Tensor<B, 2, Int>),
+    (conditioning, mask): (Tensor<4>, Tensor<2, Int>),
 ) -> Result<CondShapes> {
     let shapes = (conditioning.dims(), mask.dims());
     cache.write(
         path,
         vec![
-            ("conditioning", to_owned_f32(conditioning)),
-            ("mask", to_owned_f32(mask.float())),
+            ("conditioning", to_owned_f32(conditioning)?),
+            ("mask", to_owned_f32(mask.float())?),
         ],
     )?;
     Ok(shapes)
@@ -1912,12 +1895,12 @@ pub fn decode_window() -> usize {
 ///   on a miss, and every buffer it produces is one the loop then encodes.
 /// - **Nothing observable depends on the window size**, so a machine's core
 ///   count cannot change a single cached byte.
-pub fn prepare_dataset<B: Backend>(
+pub fn prepare_dataset(
     config: &DatasetConfig,
     fingerprint: &str,
-    device: &B::Device,
-    mut encode_image: impl FnMut(Tensor<B, 4>) -> Result<Tensor<B, 4>>,
-    mut encode_caption: impl FnMut(&str) -> Result<(Tensor<B, 4>, Tensor<B, 2, Int>)>,
+    device: &Device,
+    mut encode_image: impl FnMut(Tensor<4>) -> Result<Tensor<4>>,
+    mut encode_caption: impl FnMut(&str) -> Result<(Tensor<4>, Tensor<2, Int>)>,
     mut progress: impl FnMut(DatasetProgress<'_>),
 ) -> Result<PreparedDataset> {
     config.validate()?;
@@ -1996,11 +1979,11 @@ pub fn prepare_dataset<B: Backend>(
             let latent_shape = match source? {
                 LatentSource::Cached(shape) => shape,
                 LatentSource::Decoded(data) => {
-                    let image = image_tensor::<B>(data, bucket, device);
+                    let image = image_tensor(data, bucket, device);
                     let latent = encode_image(image)
                         .with_context(|| format!("encoding {}", entry.image_path.display()))?;
                     let shape = latent.dims();
-                    cache.write(&paths.latent, vec![("latent", to_owned_f32(latent))])?;
+                    cache.write(&paths.latent, vec![("latent", to_owned_f32(latent)?)])?;
                     shape
                 }
             };

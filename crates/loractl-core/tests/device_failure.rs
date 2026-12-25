@@ -232,40 +232,44 @@ fn unrelated_panics_are_left_alone() {
     assert!(unwound.is_err(), "a panic without a device failure unwinds");
 }
 
-/// The same failure from a real allocation. It asks for more than any card
-/// holds, so it fails at once without taking memory from other processes.
-#[cfg(feature = "cuda")]
-#[test]
-#[ignore = "requires an NVIDIA GPU (CUDA toolkit at build time); run via `just test-cuda`"]
-fn cuda_a_failed_allocation_stops_the_run() {
-    use burn::backend::Cuda;
+/// Since cubecl 0.11 a failed allocation marks its own buffer and is reported by
+/// the reads of it, so one outside the run's graph must not end the run. It asks
+/// for more than any card holds, so it takes no memory from other processes.
+#[cfg(any(feature = "cuda", feature = "wgpu"))]
+fn a_failed_allocation_outside_the_run_leaves_it_alone(backend: loractl_core::config::BackendKind) {
     use burn::tensor::Tensor;
-    use loractl_core::config::BackendKind;
 
-    let mut case = Case::new("device-cuda", 4);
-    case.config.compute.backend = BackendKind::Cuda;
+    let mut case = Case::new("device-gpu", 4);
+    case.config.compute.backend = backend;
     case.config.compute.grad_checkpointing = true;
-    let err = DiffusionTrainer
+    let device = loractl_core::compute::resolve_device(&case.config.compute).unwrap();
+    let mut failed_reads = 0;
+    let adapter = DiffusionTrainer
         .train(&case.config, &mut |event| {
             if matches!(event, TrainEvent::Step { step: 3, .. }) {
-                let huge = Tensor::<Cuda, 2>::zeros([1 << 20, 1 << 18], &Default::default());
-                drop(huge + 1.0);
+                let huge = Tensor::<2>::zeros([1 << 22, 1 << 22], &device);
+                let read = (huge + 1.0).sum().try_into_scalar::<f32>();
+                failed_reads += u32::from(read.is_err());
             }
         })
-        .expect_err("a failed allocation must end the run");
-    let message = format!("{err:#}");
-    assert!(message.contains("the GPU ran out of memory"), "{message}");
-    assert!(message.contains("MiB in use"), "{message}");
-    assert!(message.contains("--resume"), "{message}");
-    assert_eq!(
-        safetensors_in(&case.config.output.dir)
-            .iter()
-            .filter(|name| !name.contains("optim"))
-            .count(),
-        1,
-        "only checkpoint-2 was written"
-    );
+        .expect("the run does not use the failed buffer");
+    assert_eq!(failed_reads, 1, "the read of the failed buffer must fail");
+    assert!(adapter.is_file(), "{}", adapter.display());
 
     case.config.resume.from = Some(case.file("checkpoint-2.safetensors"));
     case.train().expect("the run continues on the same device");
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "requires an NVIDIA GPU (CUDA toolkit at build time); run via `just test-cuda`"]
+fn cuda_a_failed_allocation_outside_the_run_leaves_it_alone() {
+    a_failed_allocation_outside_the_run_leaves_it_alone(loractl_core::config::BackendKind::Cuda);
+}
+
+#[cfg(feature = "wgpu")]
+#[test]
+#[ignore = "requires a GPU (Metal on Apple Silicon); run via `just test-wgpu`"]
+fn wgpu_a_failed_allocation_outside_the_run_leaves_it_alone() {
+    a_failed_allocation_outside_the_run_leaves_it_alone(loractl_core::config::BackendKind::Wgpu);
 }

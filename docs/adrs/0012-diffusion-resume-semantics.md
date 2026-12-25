@@ -386,3 +386,20 @@ run's start time, and one that differs from the adapter's
 `ss_training_started_at` is skipped and named. Files without a start time are
 compared by step count, as before. Times are whole seconds, so two runs that
 started within the same second are not told apart.
+
+## Addendum (2026-12-23): burn 0.22
+
+The sidecar format did not change, and a 0.21 run's artifacts resume (#79).
+
+- The moments no longer come from `Optimizer::Record`, whose replacement has
+  private fields. `resume.rs` reads and writes them through the record's burnpack
+  bytes, which name each entry `{param_id}.momentum.{field}`. Parameter ids are
+  still random per construction, so Decision 5's rejection of burn's own format
+  stands.
+- burn would build a loaded optimizer state on its default device, the best backend
+  compiled in. In a `cuda,wgpu` build that made a CPU resume fail on a machine
+  without CUDA. `src/adamw.rs` wraps burn's AdamW and keeps the loaded moments on
+  the host until the first step says where they belong.
+- burn still cannot save or restore its RNG state.
+- safetensors 0.8 writes through a temporary file with mode 0600. The atomic
+  writer restores the ordinary mode.

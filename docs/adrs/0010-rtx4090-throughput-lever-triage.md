@@ -289,3 +289,24 @@ External (UNVERIFIED — the source claim itself):
   and no comparison run; its PyTorch-side attributions (CuDNN autotuning, C++
   dataloaders, kohya latent caching) are plausible as PyTorch statements and were
   not independently checked, since none of them is reachable from this stack.
+
+## Addendum (2026-12-23): what burn 0.22 changes
+
+The workspace moved to burn 0.22.1 and cubecl 0.11.4 (#79). The levers and their
+order stand. Three statements above no longer hold:
+
+- **Decision 3 and "Alternatives considered": the `cuda` feature compiles without
+  nvcc.** `just lint-cuda` passes on a Linux machine without it, and CI has the
+  lane. The same build with fusion added also type-checks (tried once with a scratch
+  feature). The panic surface is still there:
+  `burn-fusion-0.22.1/src/ops/transaction.rs:21` has the same `todo!` for quantized
+  transaction reads.
+- **Decision 3: the wrapper is not a separate impl any more.** `quant.rs`
+  implements its backend trait for `burn::backend::Cube`, an alias that becomes the
+  fused backend when burn's `fusion` feature is on. The A/B is a build flag.
+- **Decision 4: a snapshot is `Send` now.** burn-store's tensors hold an
+  `Arc<dyn Fn() + Send + Sync>` provider (`burn-pack-0.22.1/src/tensor.rs:33`), so
+  the parallel dequant can stay on that API. The workspace also has rayon since
+  #178.
+
+An A/B needs a 0.22 baseline first; ADR-0005's peak was measured on 0.21.

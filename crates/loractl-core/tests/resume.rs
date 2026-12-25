@@ -904,7 +904,7 @@ fn the_synthetic_trainer_does_not_resume() {
         first, second,
         "the synthetic path restarts from scratch every run — a warm start \
          would diverge here (and `load_adapter` regenerates the frozen base \
-         from the seed, which burn 0.21's lazy Param init makes \
+         from the seed, which burn's lazy Param init makes \
          RNG-history-dependent)"
     );
 }

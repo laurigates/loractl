@@ -11,7 +11,8 @@ construction time. `Initializer::init_with` returns
 `Param::uninitialized(id, closure_that_draws_rng, device, ...)` — the actual
 `uniform_draw`/`normal_draw` call only fires on the **first** `.val()` access
 (or any other access that forces the `SyncOnceCell`), not when `init()`
-returns.
+returns. Unchanged in burn 0.22, where clones of a parameter that has not been
+drawn yet also share one draw instead of making one each.
 
 ## The trap
 
@@ -85,7 +86,7 @@ anyway.
 
 burn's own module doc names this "lazy initialization" explicitly, but it's
 easy to miss because `LinearConfig::init(device)` *looks* eager (it returns a
-fully-typed `Linear<B>` synchronously) — the deferred RNG draw is an
+fully-typed `Linear` synchronously) — the deferred RNG draw is an
 implementation detail one level down, in `Param`'s `SyncOnceCell`. Pinning it
 at construction time, once, in the one place a frozen layer's determinism
 actually matters, is cheaper than re-discovering the divergence via a

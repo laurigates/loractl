@@ -1,9 +1,9 @@
 //! CUDA portability smoke — the cuda sibling of `wgpu_smoke.rs` (M7, #18).
 //!
 //! Double-gated so it can NEVER run in CI: the whole file is `#![cfg(feature =
-//! "cuda")]` (cuda is never compiled in CI or on macOS — burn-cuda needs nvcc
-//! at build time), and the test is `#[ignore]`d. Run it explicitly on a
-//! Linux + NVIDIA host with the CUDA toolkit:
+//! "cuda")]` (CI compiles it through `just lint-cuda`, and runs nothing), and
+//! the test is `#[ignore]`d. Run it explicitly on a Linux + NVIDIA host with
+//! the CUDA toolkit:
 //!
 //! ```text
 //! just test-cuda
@@ -20,12 +20,13 @@
 
 mod common;
 
-use burn::backend::Cuda;
-use common::{run_smoke, smoke_config};
+use common::{
+    a_failed_allocation_fails_the_read, gpu_device, reload_and_sample, run_smoke, smoke_config,
+};
 use loractl_core::config::{BackendKind, ComputeConfig};
 
 #[test]
-#[ignore = "requires an NVIDIA GPU (CUDA toolkit at build time); run via `just test-cuda`"]
+#[ignore = "requires an NVIDIA GPU; run via `just test-cuda`"]
 fn cuda_training_smoke() {
     let steps = 120u64;
     let compute = ComputeConfig {
@@ -33,20 +34,20 @@ fn cuda_training_smoke() {
         grad_checkpointing: true,
         ..ComputeConfig::default()
     };
+    let device = gpu_device(&compute, "Cuda");
     let (config, out_dir) = smoke_config(compute, "cuda", steps);
-    let adapter = run_smoke(&config, steps);
-
-    // Reload the adapter on the cuda device and forward once — the same
-    // reseed -> reconstruct -> forward lazy-Param path the wgpu smoke pins
-    // (see .claude/rules/burn-lazy-param-init.md), on the cuda backend.
-    let device = Default::default();
-    let reloaded = loractl_core::adapter::load_adapter::<Cuda>(&adapter, &device)
-        .expect("reload adapter on cuda");
-    let out = loractl_core::sample::run_sample(&reloaded, 0, &device).expect("sample on cuda");
-    assert!(
-        out.logits.iter().all(|l| l.is_finite()),
-        "reloaded cuda logits should be finite"
-    );
+    let adapter = run_smoke(&config, steps, &device);
+    reload_and_sample(&adapter, &device);
 
     let _ = std::fs::remove_dir_all(&out_dir);
+}
+
+#[test]
+#[ignore = "requires an NVIDIA GPU; run via `just test-cuda`"]
+fn cuda_failed_allocation_reaches_the_read() {
+    let compute = ComputeConfig {
+        backend: BackendKind::Cuda,
+        ..ComputeConfig::default()
+    };
+    a_failed_allocation_fails_the_read(&gpu_device(&compute, "Cuda"));
 }

@@ -7,7 +7,7 @@
 //! measure *loractl* — two adapters and a work model:
 //!
 //! - [`device_fence`] / [`BurnOpBench`] — drive the harness from burn
-//!   `Tensor`/`Autodiff` ops. The fence is [`Backend::sync`], which goes
+//!   tensor ops. The fence is [`Device::sync`], which goes
 //!   through the backend's **own** compute client; nothing here constructs a
 //!   second cubecl runtime, so a measurement observes the same queues, pools
 //!   and autotune cache the training run actually uses.
@@ -69,22 +69,26 @@
 use crate::config::{BucketMode, TrainConfig};
 use crate::event::TrainEvent;
 use crate::mmdit::MmditConfig;
-use burn::tensor::backend::{Backend, ExecutionError};
+use burn::backend::ExecutionError;
+use burn::tensor::Device;
 use loractl_bench::{BenchResult, ModelLine, Sanity, plausible, time_wall_sync};
 use std::time::{Duration, Instant};
 
 /// Drain the backend's device queue — the fence every timed region needs.
 ///
-/// This is [`Backend::sync`], which dispatches to the backend's existing
+/// This is [`Device::sync`], which dispatches to the backend's existing
 /// compute client (for the cubecl backends, the very one the training run's
 /// tensors live on). Deliberately *not* a freshly initialized runtime: a
 /// second client would have its own queues, memory pool and autotune cache,
 /// and fencing it would prove nothing about the work being timed.
 ///
+/// It is not a health check: on the cubecl backends a failed launch is reported
+/// by the read of a buffer it should have written, not here.
+///
 /// On the `ndarray` backend this is burn's default no-op — CPU execution is
 /// already synchronous, so the fence is trivially satisfied.
-pub fn device_fence<B: Backend>(device: &B::Device) -> Result<(), ExecutionError> {
-    B::sync(device)
+pub fn device_fence(device: &Device) -> Result<(), ExecutionError> {
+    device.sync()
 }
 
 /// Times a repeatable burn `Tensor`/`Autodiff` op through the harness'
@@ -123,10 +127,10 @@ impl BurnOpBench {
     ///
     /// `work` must submit the op and nothing else — no host readback, which
     /// would fence inside the timed region and serialize the batch.
-    pub fn run<B: Backend>(
+    pub fn run(
         &self,
         label: impl Into<String>,
-        device: &B::Device,
+        device: &Device,
         mut work: impl FnMut(),
     ) -> Result<BenchResult, ExecutionError> {
         // Surface a fence failure instead of swallowing it: a device that
@@ -137,7 +141,7 @@ impl BurnOpBench {
 
         let avg_n = time_wall_sync(self.iters, self.warmup, &mut work, || {
             if failure.is_none()
-                && let Err(e) = device_fence::<B>(device)
+                && let Err(e) = device_fence(device)
             {
                 failure = Some(e);
             }
@@ -147,7 +151,7 @@ impl BurnOpBench {
         }
         let avg_2n = time_wall_sync(2 * self.iters, 0, &mut work, || {
             if failure.is_none()
-                && let Err(e) = device_fence::<B>(device)
+                && let Err(e) = device_fence(device)
             {
                 failure = Some(e);
             }
@@ -774,11 +778,9 @@ pub fn resident_vram_mib() -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use burn::backend::NdArray;
+    use crate::cpu_device;
     use burn::tensor::Tensor;
     use std::path::PathBuf;
-
-    type B = NdArray<f32>;
 
     /// Build a bench over a scripted event stream, sleeping `gap` between
     /// steps so the windows are real (and ordered) without being slow.
@@ -1523,14 +1525,14 @@ mod tests {
 
     #[test]
     fn burn_op_bench_times_a_real_tensor_op() {
-        let device = Default::default();
-        let a = Tensor::<B, 2>::ones([64, 64], &device);
+        let device = cpu_device();
+        let a = Tensor::<2>::ones([64, 64], &device);
         let bench = BurnOpBench {
             iters: 4,
             warmup: 1,
         };
         let result = bench
-            .run::<B>("matmul", &device, || {
+            .run("matmul", &device, || {
                 let _ = a.clone().matmul(a.clone());
             })
             .expect("ndarray sync cannot fail");
@@ -1544,6 +1546,6 @@ mod tests {
         // The ndarray backend takes burn's default no-op `sync` — CPU work is
         // already complete when the call returns. Pinned so the fence stays
         // callable on the always-compiled backend the offline suite uses.
-        assert!(device_fence::<B>(&Default::default()).is_ok());
+        assert!(device_fence(&cpu_device()).is_ok());
     }
 }

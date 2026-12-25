@@ -5,19 +5,15 @@
 //! Comparisons are numerical, not bitwise: the matmul shapes differ.
 
 mod common;
-
-use burn::backend::NdArray;
-use burn::tensor::backend::Backend;
 use burn::tensor::{Distribution, Int, Tensor, TensorData};
 use burn_store::{ModuleSnapshot, PyTorchToBurnAdapter, SafetensorsStore};
 use common::max_abs_diff;
 use loractl_core::config::{ModelConfig, ModelVariant, TargetSpec, TaskKind};
+use loractl_core::cpu_device;
 use loractl_core::mmdit::{Mmdit, MmditConfig, krea2_positions};
 use loractl_core::qwen3vl::{Qwen3VlConditioner, Qwen3VlConfig, Qwen3VlEncoder};
 use loractl_core::{DiffusionTrainer, TrainConfig, Trainer};
 use std::path::{Path, PathBuf};
-
-type B = NdArray;
 
 const BUNDLE: &str = "tests/fixtures/tiny-krea2";
 /// `TinyKrea2`'s `encoder_max_length`.
@@ -42,10 +38,10 @@ impl Drop for TempDir {
     }
 }
 
-fn conditioner(tokenizer: &Path) -> Qwen3VlConditioner<B> {
-    let mut encoder = Qwen3VlEncoder::<B>::init(Qwen3VlConfig::tiny(), &Default::default());
+fn conditioner(tokenizer: &Path) -> Qwen3VlConditioner {
+    let mut encoder = Qwen3VlEncoder::init(Qwen3VlConfig::tiny(), &cpu_device());
     let mut store = SafetensorsStore::from_file(format!("{BUNDLE}/text_encoder/model.safetensors"))
-        .with_regex(Qwen3VlEncoder::<B>::load_filter())
+        .with_regex(Qwen3VlEncoder::load_filter())
         .with_from_adapter(PyTorchToBurnAdapter)
         .allow_partial(true);
     let result = encoder.load_from(&mut store).expect("load text encoder");
@@ -53,16 +49,22 @@ fn conditioner(tokenizer: &Path) -> Qwen3VlConditioner<B> {
     Qwen3VlConditioner::new(encoder, tokenizer, MAX_LENGTH).expect("build conditioner")
 }
 
-fn bundle_conditioner() -> Qwen3VlConditioner<B> {
+fn bundle_conditioner() -> Qwen3VlConditioner {
     conditioner(Path::new(&format!("{BUNDLE}/tokenizer/tokenizer.json")))
 }
 
-fn flatten<const D: usize>(t: Tensor<B, D>) -> Vec<f32> {
-    t.into_data().convert::<f32>().into_vec::<f32>().unwrap()
+fn flatten<const D: usize>(t: Tensor<D>) -> Vec<f32> {
+    t.into_data()
+        .convert::<f32>()
+        .try_into_vec::<f32>()
+        .unwrap()
 }
 
-fn ints(t: Tensor<B, 2, Int>) -> Vec<i64> {
-    t.into_data().convert::<i64>().into_vec::<i64>().unwrap()
+fn ints(t: Tensor<2, Int>) -> Vec<i64> {
+    t.into_data()
+        .convert::<i64>()
+        .try_into_vec::<i64>()
+        .unwrap()
 }
 
 fn floats(le_bytes: &[u8]) -> Vec<f32> {
@@ -71,7 +73,7 @@ fn floats(le_bytes: &[u8]) -> Vec<f32> {
 }
 
 /// `[1, l, n, d]` conditioning at position `i`, flattened.
-fn at(cond: &Tensor<B, 4>, i: usize) -> Vec<f32> {
+fn at(cond: &Tensor<4>, i: usize) -> Vec<f32> {
     flatten(cond.clone().narrow(1, i, 1))
 }
 
@@ -93,7 +95,7 @@ fn a_nan_on_either_side_is_not_a_match() {
 #[test]
 fn live_positions_match_the_padded_encode() {
     let c = bundle_conditioner();
-    let device = Default::default();
+    let device = cpu_device();
     // The suffix takes 7 of the 16 positions under this tokenizer, so nine
     // words fill the caption budget and leave no padding.
     for (caption, live) in [
@@ -133,7 +135,7 @@ fn the_trunk_never_sees_a_pad_token() {
     std::fs::write(&path, far_pad).unwrap();
     let c = conditioner(&path);
 
-    let device = Default::default();
+    let device = cpu_device();
     c.encode_caption_packed("a red fox", &device)
         .expect("the packed encode only embeds live tokens");
     let padded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -149,22 +151,22 @@ fn the_trunk_never_sees_a_pad_token() {
 #[test]
 fn the_mmdit_ignores_conditioning_at_padded_positions() {
     let c = bundle_conditioner();
-    let device = Default::default();
-    B::seed(&device, 7);
+    let device = cpu_device();
+    device.seed(7);
     let config = MmditConfig::tiny_krea2();
-    let model = Mmdit::<B>::init(config.clone(), &device);
+    let model = Mmdit::init(config.clone(), &device);
     let (full, mask) = c.encode_captions(&["a red fox"], &device).unwrap();
     let (packed, _) = c.encode_caption_packed("a red fox", &device).unwrap();
 
     let (gh, gw) = (4, 4);
-    let img = Tensor::<B, 3>::random(
+    let img = Tensor::<3>::random(
         [1, gh * gw, config.channels * config.patch * config.patch],
         Distribution::Normal(0.0, 1.0),
         &device,
     );
     let live = ints(mask.clone());
     let mask = Tensor::cat(vec![mask.float(), Tensor::ones([1, gh * gw], &device)], 1);
-    let predict = |cond: Tensor<B, 4>| {
+    let predict = |cond: Tensor<4>| {
         flatten(model.forward(
             img.clone(),
             cond,
@@ -176,10 +178,9 @@ fn the_mmdit_ignores_conditioning_at_padded_positions() {
 
     let want = predict(full.clone());
     let [_, _, n, d] = full.dims();
-    let large = Tensor::<B, 4>::full([1, 1, n, d], 1.0e3, &device);
-    let overwrite = |cond: Tensor<B, 4>, i: usize| {
-        cond.slice_assign([0..1, i..i + 1, 0..n, 0..d], large.clone())
-    };
+    let large = Tensor::<4>::full([1, 1, n, d], 1.0e3, &device);
+    let overwrite =
+        |cond: Tensor<4>, i: usize| cond.slice_assign([0..1, i..i + 1, 0..n, 0..d], large.clone());
     let padded = live.iter().enumerate().filter(|(_, m)| **m == 0);
     let garbage = padded.fold(full.clone(), |cond, (i, _)| overwrite(cond, i));
 

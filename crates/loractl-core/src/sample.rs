@@ -6,13 +6,13 @@
 //! deterministic, seed-derived synthetic input.
 //!
 //! **Why this never touches burn's global device RNG.** [`crate::adapter::load_adapter`]
-//! reseeds the device (`B::seed`) to regenerate the frozen base
+//! reseeds the device (`Device::seed`) to regenerate the frozen base
 //! deterministically, and a live training loop has its own RNG state riding
 //! on that same global seed. Sample-input generation must never disturb
 //! either of those, so this module hand-rolls a small, dependency-free,
 //! self-contained deterministic generator instead of `Tensor::random`/
 //! `Distribution` — the seed here is purely local data, never fed through
-//! `B::seed`.
+//! `Device::seed`.
 //!
 //! `LoraMlp` is a synthetic classifier with no tokenizer (see
 //! `docs/adrs/0002-adapter-format-and-sample-semantics.md`), so "sampling"
@@ -21,8 +21,8 @@
 
 use crate::config::TaskKind;
 use crate::model::LoraMlp;
-use anyhow::{Result, ensure};
-use burn::tensor::backend::Backend;
+use anyhow::{Context, Result, ensure};
+use burn::tensor::Device;
 use burn::tensor::{Tensor, TensorData};
 use std::path::Path;
 
@@ -94,16 +94,14 @@ pub struct SampleOutput {
 /// reachable from a corrupted/hand-edited `.safetensors` adapter file, or an
 /// adapter saved after training diverged to `NaN`/`Inf` under an unstable
 /// learning rate.
-pub fn run_sample<B: Backend>(
-    model: &LoraMlp<B>,
-    seed: u64,
-    device: &B::Device,
-) -> Result<SampleOutput> {
+pub fn run_sample(model: &LoraMlp, seed: u64, device: &Device) -> Result<SampleOutput> {
     let d_in = model.fc1.weight.dims()[0];
     let data = splitmix64_vec(seed, d_in);
-    let input = Tensor::<B, 2>::from_data(TensorData::new(data, [1, d_in]), device);
+    let input = Tensor::<2>::from_data(TensorData::new(data, [1, d_in]), device);
     let logits = model.forward(input);
-    let logits: Vec<f32> = logits.into_data().convert::<f32>().into_vec().unwrap();
+    let logits = logits
+        .try_into_vec_as::<f32>()
+        .context("reading the logits from the device")?;
     ensure!(
         logits.iter().all(|l| l.is_finite()),
         "model produced non-finite logits {logits:?} — the adapter may be corrupted \
@@ -131,11 +129,7 @@ pub fn run_sample<B: Backend>(
 /// sidecar's [`task`](crate::adapter::AdapterMeta::task) is read — so every
 /// front-end inherits the refusal (fail-fast rule), rather than each renderer
 /// having to remember it.
-pub fn sample_adapter<B: Backend>(
-    path: &Path,
-    seed: u64,
-    device: &B::Device,
-) -> Result<SampleOutput> {
+pub fn sample_adapter(path: &Path, seed: u64, device: &Device) -> Result<SampleOutput> {
     let meta = crate::adapter::read_meta(path)?;
     ensure!(
         meta.task != TaskKind::FlowMatching,
@@ -143,16 +137,14 @@ pub fn sample_adapter<B: Backend>(
          classifier sampling does not apply",
         path.display()
     );
-    let model = crate::adapter::load_adapter::<B>(path, device)?;
+    let model = crate::adapter::load_adapter(path, device)?;
     run_sample(&model, seed, device)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use burn::backend::NdArray;
-
-    type TB = NdArray;
+    use crate::cpu_device;
 
     #[test]
     fn seed_from_prompt_is_deterministic() {
@@ -166,8 +158,8 @@ mod tests {
 
     #[test]
     fn run_sample_is_deterministic() {
-        let device = Default::default();
-        let model = LoraMlp::<TB>::new(8, 6, 4, 2, 8.0, 0.0, &device);
+        let device = cpu_device();
+        let model = LoraMlp::new(8, 6, 4, 2, 8.0, 0.0, &device);
 
         let a = run_sample(&model, 42, &device).expect("run_sample succeeds");
         let b = run_sample(&model, 42, &device).expect("run_sample succeeds");
@@ -177,8 +169,8 @@ mod tests {
 
     #[test]
     fn run_sample_errors_on_non_finite_logits_instead_of_panicking() {
-        let device = Default::default();
-        let mut model = LoraMlp::<TB>::new(8, 6, 4, 2, 8.0, 0.0, &device);
+        let device = cpu_device();
+        let mut model = LoraMlp::new(8, 6, 4, 2, 8.0, 0.0, &device);
 
         // Simulate either a corrupted/hand-edited `.safetensors` file on disk,
         // or an adapter saved after training diverged to NaN/Inf under an
@@ -199,8 +191,8 @@ mod tests {
 
     #[test]
     fn sample_adapter_refuses_flow_matching_adapters() {
-        let device = Default::default();
-        let model = LoraMlp::<TB>::new(8, 6, 4, 2, 8.0, 0.0, &device);
+        let device = cpu_device();
+        let model = LoraMlp::new(8, 6, 4, 2, 8.0, 0.0, &device);
 
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -214,7 +206,7 @@ mod tests {
         crate::adapter::save_adapter(&model, &path, 3, TaskKind::FlowMatching)
             .expect("save a flow-task adapter");
 
-        let err = sample_adapter::<TB>(&path, 0, &device)
+        let err = sample_adapter(&path, 0, &device)
             .expect_err("sample_adapter must refuse a flow-matching adapter");
         assert!(
             err.to_string().contains("flow"),
@@ -229,8 +221,8 @@ mod tests {
         // `run_sample_is_deterministic` proves the output is stable but not that
         // `predicted_class` actually corresponds to the logits — a bug returning
         // a constant class would pass it. Pin the relationship directly.
-        let device = Default::default();
-        let model = LoraMlp::<TB>::new(8, 6, 4, 2, 8.0, 0.0, &device);
+        let device = cpu_device();
+        let model = LoraMlp::new(8, 6, 4, 2, 8.0, 0.0, &device);
         let out = run_sample(&model, 7, &device).expect("run_sample succeeds");
 
         let expected = out

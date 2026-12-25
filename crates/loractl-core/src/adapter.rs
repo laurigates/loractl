@@ -31,7 +31,7 @@
 //!
 //! ## A JSON sidecar, not embedded safetensors metadata
 //!
-//! `burn-store` 0.21's `SafetensorsStore::metadata(key, value)` is
+//! `burn-store`'s `SafetensorsStore::metadata(key, value)` is
 //! **write-only** — there is no public method to read a safetensors file's
 //! `__metadata__` header back out after opening it for a load (the crate's
 //! own metadata getter is private; see `safetensors/store.rs`'s
@@ -45,7 +45,7 @@
 //!
 //! [`load_adapter`] never reads `fc1`/`fc2.base` from disk. Instead it
 //! reseeds burn's global RNG with the training run's original seed
-//! (`B::seed(device, meta.seed)`) *before* constructing a fresh [`LoraMlp`] —
+//! (`device.seed(meta.seed)`) *before* constructing a fresh [`LoraMlp`] —
 //! the same determinism trick [`BurnTrainer`](crate::burn_trainer::BurnTrainer)
 //! itself relies on. Because burn's RNG is deterministic given a seed,
 //! [`LoraMlp::new`]'s Kaiming-initialized `fc1` and `fc2.base` come out
@@ -56,8 +56,8 @@ use crate::atomic_file::write_atomically;
 use crate::config::TaskKind;
 use crate::model::LoraMlp;
 use anyhow::{Result, ensure};
+use burn::tensor::Device;
 use burn::tensor::Tensor;
-use burn::tensor::backend::Backend;
 use burn_store::{ModuleSnapshot, PathFilter, SafetensorsStore};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -111,7 +111,7 @@ fn sidecar_path(path: &Path) -> PathBuf {
 /// a model reconstructed from a corrupted/hand-edited `.safetensors` file —
 /// both fail with a clear error at the I/O boundary rather than deferring the
 /// failure to whatever later calls `model.forward(...)` (e.g. `run_sample`).
-fn all_finite<B: Backend, const D: usize>(tensor: &Tensor<B, D>) -> bool {
+fn all_finite<const D: usize>(tensor: &Tensor<D>) -> bool {
     tensor.to_data().iter::<f32>().all(|v: f32| v.is_finite())
 }
 
@@ -124,12 +124,7 @@ fn all_finite<B: Backend, const D: usize>(tensor: &Tensor<B, D>) -> bool {
 /// which training objective produced the adapter (see [`AdapterMeta::task`]).
 /// Creates `path`'s parent directory if it doesn't exist yet; overwrites an
 /// existing file at `path`.
-pub fn save_adapter<B: Backend>(
-    model: &LoraMlp<B>,
-    path: &Path,
-    seed: u64,
-    task: TaskKind,
-) -> Result<()> {
+pub fn save_adapter(model: &LoraMlp, path: &Path, seed: u64, task: TaskKind) -> Result<()> {
     ensure!(
         all_finite(&model.fc2.lora_a.weight.val()) && all_finite(&model.fc2.lora_b.weight.val()),
         "refusing to save adapter to {} — LoRA weights contain non-finite (NaN/Inf) \
@@ -193,7 +188,7 @@ pub(crate) fn read_meta(path: &Path) -> Result<AdapterMeta> {
 ///
 /// # Side effect: this reseeds burn's global RNG
 ///
-/// `load_adapter` calls `B::seed(device, meta.seed)`, which mutates burn's
+/// `load_adapter` calls `device.seed(meta.seed)`, which mutates burn's
 /// **process-global** per-backend RNG. That is not an accident and it is not
 /// a leak to be tidied away — **it is the mechanism** by which the frozen base
 /// is reproduced (see "Reconstructing the frozen base" in the [module
@@ -217,15 +212,15 @@ pub(crate) fn read_meta(path: &Path) -> Result<AdapterMeta> {
 ///   [`crate::adapters`], [`crate::burn_trainer`], and [`crate::sample`] — for a
 ///   problem that only bites tests, which already handle it. Reviewed and
 ///   **deliberately kept** (#49 P2).
-pub fn load_adapter<B: Backend>(path: &Path, device: &B::Device) -> Result<LoraMlp<B>> {
+pub fn load_adapter(path: &Path, device: &Device) -> Result<LoraMlp> {
     let meta = read_meta(path)?;
 
     // Reseed BEFORE constructing the model so the freshly initialized
     // `fc1`/`fc2.base` come out bit-identical to the training run that
     // produced this adapter — see the module docs' "Reconstructing the
     // frozen base" section.
-    B::seed(device, meta.seed);
-    let mut model = LoraMlp::<B>::new(
+    device.seed(meta.seed);
+    let mut model = LoraMlp::new(
         meta.d_in,
         meta.hidden,
         meta.out,

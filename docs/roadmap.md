@@ -72,7 +72,8 @@ VAE, and text encoder were all greenfield in burn.
   `metadata:` config block; everything a run knows is derived. `loractl
   inspect` prints any file's header.
 - **M7 — GPU compute backend** ([#18](https://github.com/laurigates/loractl/issues/18)).
-  The training loop is generic over `B: AutodiffBackend`; `BurnTrainer`
+  The training loop takes a burn device (generic over the backend until burn
+  0.22); `BurnTrainer`
   dispatches a config-selected backend (`compute.backend`) at run time —
   `ndarray` (CPU, always compiled, the offline/CI default), `wgpu` (GPU: Metal
   on Apple Silicon), and compile-gated `cuda`/`tch`. Selecting a backend the
@@ -192,7 +193,7 @@ VAE, and text encoder were all greenfield in burn.
   decision). `variant: krea2-turbo` defaults the denoiser filename to
   `turbo.safetensors`, and an optional `model.checkpoint` overrides it for any
   variant. The ComfyUI-style **scaled-fp8** repacks (`float8_e4m3fn` weights +
-  f32 `weight_scale` sidecars) now load: burn-store 0.21 has no fp8 dtype, so
+  f32 `weight_scale` sidecars) now load: burn-store has no fp8 dtype, so
   `src/fp8.rs` lazily dequantizes `LUT[byte] · weight_scale` to f32 (exact
   256-entry e4m3fn LUT), auto-detected from the safetensors header so bf16/f32
   checkpoints keep the proven burn-store path. Out-of-contract files fail
@@ -245,8 +246,8 @@ checkpointing** (`src/block_ckpt.rs::checkpointed_step`):
 the diffusion path runs the trunk forward graph-free storing only block inputs,
 then replays each block on its own standalone graph in backward (grads
 bit-identical to the monolithic path; incompatible with `lora.dropout > 0`; a
-nested-backward custom op is impossible on burn 0.21 — verified deadlock, now
-fixed upstream for 0.22 by burn#5194).
+nested-backward custom op was impossible on burn 0.21 — verified deadlock, fixed
+in 0.22 by burn#5194).
 
 **int4 (~10.1 GiB reclaimed resident base) + block checkpointing is the 24 GB
 training route**, measured: a zero-panic `just step-probe` (#126) at 512px int4
@@ -283,7 +284,7 @@ dispatch. It also recorded a *fit* finding the memory work had not accounted
 for — `prepare_dataset` held every example's conditioning on the device for the
 whole run, at a fixed `[1, 512, 12, 2560]` f32 = 60 MiB per example, so VRAM
 scaled with **dataset size** against ADR-0005's ~4 GB of headroom. **#175 closed
-it**: `PreparedDataset` is now a backend-parameter-free *plan* over the on-disk
+it**: `PreparedDataset` is now a *plan* over the on-disk
 cache and the step loop materializes one batch at a time, so residency is
 O(batch). The structural claim is proven offline by `tests/dataset_residency.rs`
 (a counting global allocator over the ndarray backend, where device memory is
@@ -770,6 +771,33 @@ conditioning.
   entries.
 - Proof: `tests/dataset_pipeline.rs` (in-place edits, revert, mid-encode edit,
   stale listing) and `loractl-cli`'s `tests/cache_cmd.rs`.
+
+## burn 0.22 (#79, 2026-12-23)
+
+The workspace moved from burn 0.21.0 to 0.22.1 (cubecl 0.10 to 0.11.4).
+
+- **Backends are chosen at run time.** Tensors have no backend type parameter;
+  `src/compute.rs` turns `compute.*` into a `Device`. Both trainers have one body
+  instead of one copy per backend.
+- **`candle` is gone**, because burn 0.22 has no candle backend. A config that
+  selects it gets an error naming `compute.backend: metal`, burn's native Metal
+  backend and the new home of bf16. Nothing has been trained on it.
+- **One precision per device and process.** burn fixes it at the first tensor.
+  `loractl-api` refuses a run at another precision on a used device.
+- **The minimum Rust version is 1.95.**
+- **A failed GPU allocation ends the run** at the next loss or gradient read
+  (ADR-0005 Addendum 6).
+- **The numerics did not move on the CPU.** Every golden passes without being
+  regenerated. Short synthetic, flow and tiny-krea2 runs (plain, checkpointed,
+  int8, int4) gave the same loss bits and the same adapter tensors as 0.21, and a
+  checkpoint written by 0.21 resumed to the same final adapter.
+
+What is not known yet, because it needs the RTX 4090 or a Mac: every VRAM and
+throughput figure in this file under 0.22, whether burn#5162 still corrupts wgpu
+and f16 gradients on real GPUs, and whether bf16 trains correctly on `metal`.
+
+ndarray stays the CPU backend although burn deprecates it; moving the encode to
+flex is #226. fusion stays off (#174).
 
 ## A note on the text side
 

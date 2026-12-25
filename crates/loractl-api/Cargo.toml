@@ -17,7 +17,7 @@ path = "src/main.rs"
 # default, so the stock api build stays offline/ndarray — a
 # `compute.backend: cuda|wgpu` config then reaches core's dispatch arm.
 wgpu = ["loractl-core/wgpu"]
-candle = ["loractl-core/candle"]
+metal = ["loractl-core/metal"]
 cuda = ["loractl-core/cuda"]
 tch = ["loractl-core/tch"]
 

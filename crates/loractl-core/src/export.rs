@@ -32,8 +32,7 @@ use crate::atomic_file::write_atomically;
 use crate::metadata::LoraMetadata;
 use anyhow::{Context, Result, bail};
 use burn::module::Param;
-use burn::tensor::backend::Backend;
-use burn::tensor::{Tensor, TensorData};
+use burn::tensor::{Device, Tensor, TensorData};
 use safetensors::tensor::{Dtype, View};
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
@@ -201,18 +200,24 @@ impl View for &OwnedF32Tensor {
 
 /// Materialize a burn tensor into an [`OwnedF32Tensor`] (row-major f32 bytes of
 /// its logical — i.e. post-transpose — layout).
-pub(crate) fn to_owned_f32<B: Backend, const D: usize>(t: Tensor<B, D>) -> OwnedF32Tensor {
-    let shape = t.dims().to_vec();
-    let values: Vec<f32> = t
-        .into_data()
-        .convert::<f32>()
-        .into_vec::<f32>()
-        .expect("f32 tensor data");
-    let mut bytes = Vec::with_capacity(values.len() * 4);
-    for v in values {
-        bytes.extend_from_slice(&v.to_le_bytes());
+///
+/// An error the device recorded for this tensor comes back from the read, so a
+/// tensor that was never computed is not written to a file.
+pub(crate) fn to_owned_f32<const D: usize>(t: Tensor<D>) -> Result<OwnedF32Tensor> {
+    OwnedF32Tensor::from_data(
+        t.try_into_data()
+            .context("reading a tensor from the device")?,
+    )
+}
+
+impl OwnedF32Tensor {
+    /// Row-major f32 bytes of `data`, converting from its float dtype.
+    pub(crate) fn from_data(data: TensorData) -> Result<Self> {
+        let shape = data.shape().to_vec();
+        let values: Vec<f32> = data.try_cast_as::<f32>()?.try_into_vec()?;
+        let bytes = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+        Ok(Self { shape, bytes })
     }
-    OwnedF32Tensor { shape, bytes }
 }
 
 /// A single f32 `[1]` scalar tensor (the kohya `.alpha`).
@@ -313,8 +318,8 @@ fn sd_webui_hashes(bytes: &[u8]) -> (String, String) {
 ///
 /// A non-finite weight is refused before the file is opened, so a diverged run
 /// leaves whatever was at `path` in place.
-pub fn export_adapters<B: Backend>(
-    set: &LoraAdapters<B>,
+pub fn export_adapters(
+    set: &LoraAdapters,
     fmt: ExportFormat,
     metadata: Option<&LoraMetadata>,
     path: &Path,
@@ -325,8 +330,8 @@ pub fn export_adapters<B: Backend>(
 /// [`export_adapters`] with a last check: `before_write` runs after the weights
 /// are read back from the device and before `path` is touched, and its error
 /// ends the export.
-pub(crate) fn export_adapters_checked<B: Backend>(
-    set: &LoraAdapters<B>,
+pub(crate) fn export_adapters_checked(
+    set: &LoraAdapters,
     fmt: ExportFormat,
     metadata: Option<&LoraMetadata>,
     path: &Path,
@@ -352,8 +357,10 @@ pub(crate) fn export_adapters_checked<B: Backend>(
         let rank = delta.lora_a.weight.dims()[1];
         let alpha = (delta.scaling * rank as f64) as f32;
 
-        tensors.push((mapper.down_key(target), to_owned_f32(down)));
-        tensors.push((mapper.up_key(target), to_owned_f32(up)));
+        for (key, factor) in [(mapper.down_key(target), down), (mapper.up_key(target), up)] {
+            let factor = to_owned_f32(factor).with_context(|| format!("exporting {key}"))?;
+            tensors.push((key, factor));
+        }
         tensors.push((mapper.alpha_key(target), scalar_f32(alpha)));
     }
     before_write()?;
@@ -440,11 +447,7 @@ pub(crate) fn site_mismatch<'a>(
 /// the file must hold no LoRA site beyond them: the next export writes only
 /// `set`, so an extra site would be dropped from the adapter. Tensors that are
 /// not LoRA factors are ignored.
-pub fn import_adapters<B: Backend>(
-    set: &mut LoraAdapters<B>,
-    fmt: ExportFormat,
-    path: &Path,
-) -> Result<usize> {
+pub fn import_adapters(set: &mut LoraAdapters, fmt: ExportFormat, path: &Path) -> Result<usize> {
     let mapper = fmt.mapper();
     let bytes = std::fs::read(path)
         .with_context(|| format!("reading adapter export {}", path.display()))?;
@@ -461,7 +464,7 @@ pub fn import_adapters<B: Backend>(
         );
     }
 
-    let read_matrix = |key: &str| -> Result<Tensor<B, 2>> {
+    let read_matrix = |key: &str, device: &Device| -> Result<Tensor<2>> {
         let view = st
             .tensor(key)
             .with_context(|| format!("adapter export is missing tensor {key}"))?;
@@ -493,15 +496,16 @@ pub fn import_adapters<B: Backend>(
         // `from_data` converts to the backend's working float dtype.
         Ok(Tensor::from_data(
             TensorData::new(vals, [shape[0], shape[1]]),
-            &Default::default(),
+            device,
         ))
     };
 
     for (delta, target) in set.deltas.iter_mut().zip(&set.targets) {
         // File layout is the export's: down `[rank, d_in]`, up `[d_out, rank]`
         // — transpose back to burn's `A: [d_in, rank]`, `B: [rank, d_out]`.
-        let a = read_matrix(&mapper.down_key(target))?.transpose();
-        let b = read_matrix(&mapper.up_key(target))?.transpose();
+        let device = delta.lora_a.weight.lazy_device();
+        let a = read_matrix(&mapper.down_key(target), &device)?.transpose();
+        let b = read_matrix(&mapper.up_key(target), &device)?.transpose();
         if a.dims() != delta.lora_a.weight.dims() || b.dims() != delta.lora_b.weight.dims() {
             bail!(
                 "resume shape mismatch at {target}: file A {:?} / B {:?} vs \

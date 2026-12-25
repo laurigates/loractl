@@ -56,6 +56,18 @@ survives, which is what a failing smoke is read for, and codegen is untouched.
 consecutive failures. `--release` builds were never affected, which is why the
 bench compiled cleanly throughout.
 
+**Test binaries are larger on burn 0.22** (2026-12-23, `line-tables-only`): about
+500 MB each with `cuda`, and the crate has over 70, so building all of them takes
+tens of GB. `just test-cuda` and `just test-wgpu` build only the files that hold
+GPU tests; the five cuda ones leave a 5.3 GB target directory. Do not run
+`cargo test --features cuda` without `--test` on this box.
+
+Since burn 0.22 the `cuda` build also downloads a prebuilt LLVM into
+`~/.local/share/tracel` (320 MB, once per LLVM version) and keeps the 45 MB
+archive in `~/.cache/tracel`. Both are outside the target directory, so clearing
+that does not free them, and it needs network access to
+tracel-ai's GitHub releases.
+
 ## 2. `non-finite loss (NaN) at step 1` usually means a CONTENDED GPU
 
 On an f32 GPU config the message says to check contention first, then the
@@ -85,6 +97,12 @@ Per ADR-0005 that is OOM fallout, not a reclaim race — a failed allocation
 leaves its handle at the uninitialized `{pool:0,page:0}` default. cubecl
 swallows these (`WARN Task failed`), so the NaN is the only thing that surfaces.
 An exit code of **139** (SIGSEGV) is a second tell.
+
+**That log is from burn 0.21.** Since burn 0.22 a failed allocation should end the
+run with the same message at the next read, followed by `the loss could not be read
+at step N: the device reported an error` (ADR-0005, Addendum 6; not yet seen on this
+card). A panic that is only
+logged reads `task panicked on device runner thread`.
 
 **Check contention before believing any VRAM number:**
 

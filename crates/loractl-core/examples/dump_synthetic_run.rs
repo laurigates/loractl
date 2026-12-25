@@ -25,12 +25,12 @@
 //! dump is a throwaway under a temp dir, only the tiny loss golden lands in
 //! git).
 
-use burn::backend::{Autodiff, NdArray};
 use burn::tensor::{Int, Tensor};
 use loractl_core::burn_trainer::synthetic_run_inputs;
 use loractl_core::config::{
     BucketMode, DatasetConfig, LoraConfig, OptimConfig, OutputConfig, TaskKind,
 };
+use loractl_core::cpu_device;
 use loractl_core::{LoraMlp, TrainConfig};
 use std::path::{Path, PathBuf};
 
@@ -49,8 +49,6 @@ const LR: f64 = 0.01;
 /// chosen so the two trajectories separate by ~5e-2 (far above the golden's
 /// 1e-3 tolerance) instead of vanishing into the noise floor.
 const WEIGHT_DECAYS: [f64; 2] = [0.0, 1.0];
-
-type B = Autodiff<NdArray>;
 
 fn config(out_dir: &Path) -> TrainConfig {
     TrainConfig {
@@ -90,24 +88,24 @@ fn config(out_dir: &Path) -> TrainConfig {
     }
 }
 
-fn write_f32<const D: usize>(dir: &Path, name: &str, tensor: Tensor<B, D>) -> Vec<usize> {
+fn write_f32<const D: usize>(dir: &Path, name: &str, tensor: Tensor<D>) -> Vec<usize> {
     let dims = tensor.dims().to_vec();
     let values: Vec<f32> = tensor
         .into_data()
         .convert::<f32>()
-        .into_vec()
+        .try_into_vec()
         .expect("tensor converts to f32");
     let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
     std::fs::write(dir.join(format!("{name}.f32.bin")), bytes).expect("write tensor");
     dims
 }
 
-fn write_i64(dir: &Path, name: &str, tensor: Tensor<B, 1, Int>) -> Vec<usize> {
+fn write_i64(dir: &Path, name: &str, tensor: Tensor<1, Int>) -> Vec<usize> {
     let dims = tensor.dims().to_vec();
     let values: Vec<i64> = tensor
         .into_data()
         .convert::<i64>()
-        .into_vec()
+        .try_into_vec()
         .expect("tensor converts to i64");
     let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
     std::fs::write(dir.join(format!("{name}.i64.bin")), bytes).expect("write tensor");
@@ -122,9 +120,9 @@ fn main() {
     );
     std::fs::create_dir_all(&out).expect("create the dump dir");
 
-    let device = Default::default();
+    let device = cpu_device();
     let config = config(&out);
-    let (model, batches): (LoraMlp<B>, _) = synthetic_run_inputs::<B>(&config, &device);
+    let (model, batches): (LoraMlp, _) = synthetic_run_inputs(&config, &device);
 
     let mut shapes = serde_json::Map::new();
     let mut record = |name: &str, dims: Vec<usize>| {

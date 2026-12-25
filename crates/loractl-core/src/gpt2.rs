@@ -43,8 +43,8 @@ use burn::module::Module;
 use burn::nn::{
     Embedding, EmbeddingConfig, Gelu, LayerNorm, LayerNormConfig, Linear, LinearConfig,
 };
+use burn::tensor::Device;
 use burn::tensor::activation::softmax;
-use burn::tensor::backend::Backend;
 use burn::tensor::{Int, Tensor, TensorData};
 
 /// Static architecture of a GPT-2 variant.
@@ -109,15 +109,15 @@ impl Gpt2Config {
 /// Both are HF `Conv1D`s loaded verbatim into burn [`Linear`]s. `c_attn` is
 /// `[n_embd, 3·n_embd]` with bias; `c_proj` is `[n_embd, n_embd]` with bias.
 #[derive(Module, Debug)]
-pub struct Attention<B: Backend> {
+pub struct Attention {
     /// Fused query/key/value projection `n_embd -> 3·n_embd`.
-    pub c_attn: Linear<B>,
+    pub c_attn: Linear,
     /// Output projection `n_embd -> n_embd`.
-    pub c_proj: Linear<B>,
+    pub c_proj: Linear,
 }
 
-impl<B: Backend> Attention<B> {
-    fn init(config: &Gpt2Config, device: &B::Device) -> Self {
+impl Attention {
+    fn init(config: &Gpt2Config, device: &Device) -> Self {
         Self {
             c_attn: LinearConfig::new(config.n_embd, 3 * config.n_embd).init(device),
             c_proj: LinearConfig::new(config.n_embd, config.n_embd).init(device),
@@ -129,12 +129,12 @@ impl<B: Backend> Attention<B> {
     /// and apply `c_proj` (through any injected adapter at `{prefix}.attn.c_proj`).
     fn attend(
         &self,
-        qkv: Tensor<B, 3>,
-        mask: Tensor<B, 4>,
+        qkv: Tensor<3>,
+        mask: Tensor<4>,
         n_head: usize,
-        adapters: Option<&LoraAdapters<B>>,
+        adapters: Option<&LoraAdapters>,
         prefix: &str,
-    ) -> Tensor<B, 3> {
+    ) -> Tensor<3> {
         let [b, s, e3] = qkv.dims();
         let e = e3 / 3;
         let hd = e / n_head;
@@ -146,7 +146,7 @@ impl<B: Backend> Attention<B> {
         let v = qkv.narrow(2, 2 * e, e);
 
         // [b, s, e] -> [b, n_head, s, head_dim].
-        let split = |t: Tensor<B, 3>| t.reshape([b, s, n_head, hd]).swap_dims(1, 2);
+        let split = |t: Tensor<3>| t.reshape([b, s, n_head, hd]).swap_dims(1, 2);
         let q = split(q);
         let k = split(k);
         let v = split(v);
@@ -170,12 +170,12 @@ impl<B: Backend> Attention<B> {
     /// injected LoRA deltas registered for `{prefix}.attn.{c_attn,c_proj}`.
     fn forward(
         &self,
-        x: Tensor<B, 3>,
-        mask: Tensor<B, 4>,
+        x: Tensor<3>,
+        mask: Tensor<4>,
         n_head: usize,
-        adapters: Option<&LoraAdapters<B>>,
+        adapters: Option<&LoraAdapters>,
         prefix: &str,
-    ) -> Tensor<B, 3> {
+    ) -> Tensor<3> {
         let qkv = site(adapters, &format!("{prefix}.attn.c_attn"), &self.c_attn, x);
         self.attend(qkv, mask, n_head, adapters, prefix)
     }
@@ -184,15 +184,15 @@ impl<B: Backend> Attention<B> {
 /// GPT-2's per-block feed-forward network: `c_fc` up-projection, `gelu_new`
 /// activation, `c_proj` down-projection.
 #[derive(Module, Debug)]
-pub struct Mlp<B: Backend> {
+pub struct Mlp {
     /// Up-projection `n_embd -> n_inner`.
-    pub c_fc: Linear<B>,
+    pub c_fc: Linear,
     /// Down-projection `n_inner -> n_embd`.
-    pub c_proj: Linear<B>,
+    pub c_proj: Linear,
 }
 
-impl<B: Backend> Mlp<B> {
-    fn init(config: &Gpt2Config, device: &B::Device) -> Self {
+impl Mlp {
+    fn init(config: &Gpt2Config, device: &Device) -> Self {
         Self {
             c_fc: LinearConfig::new(config.n_embd, config.n_inner).init(device),
             c_proj: LinearConfig::new(config.n_inner, config.n_embd).init(device),
@@ -201,12 +201,7 @@ impl<B: Backend> Mlp<B> {
 
     /// `adapters`/`prefix` route `c_fc`/`c_proj` through any injected LoRA deltas
     /// registered for `{prefix}.mlp.{c_fc,c_proj}`.
-    fn forward(
-        &self,
-        x: Tensor<B, 3>,
-        adapters: Option<&LoraAdapters<B>>,
-        prefix: &str,
-    ) -> Tensor<B, 3> {
+    fn forward(&self, x: Tensor<3>, adapters: Option<&LoraAdapters>, prefix: &str) -> Tensor<3> {
         // `gelu_new` = tanh-approximate GELU = burn's `Gelu::new_approximate`.
         let up = site(adapters, &format!("{prefix}.mlp.c_fc"), &self.c_fc, x);
         let h = Gelu::new_approximate().forward(up);
@@ -217,19 +212,19 @@ impl<B: Backend> Mlp<B> {
 /// One pre-LayerNorm GPT-2 transformer block: `h + attn(ln_1(h))` then
 /// `h + mlp(ln_2(h))`.
 #[derive(Module, Debug)]
-pub struct Block<B: Backend> {
+pub struct Block {
     /// Pre-attention LayerNorm.
-    pub ln_1: LayerNorm<B>,
+    pub ln_1: LayerNorm,
     /// Multi-head self-attention.
-    pub attn: Attention<B>,
+    pub attn: Attention,
     /// Pre-MLP LayerNorm.
-    pub ln_2: LayerNorm<B>,
+    pub ln_2: LayerNorm,
     /// Feed-forward network.
-    pub mlp: Mlp<B>,
+    pub mlp: Mlp,
 }
 
-impl<B: Backend> Block<B> {
-    fn init(config: &Gpt2Config, device: &B::Device) -> Self {
+impl Block {
+    fn init(config: &Gpt2Config, device: &Device) -> Self {
         let ln = || {
             LayerNormConfig::new(config.n_embd)
                 .with_epsilon(config.layer_norm_epsilon)
@@ -248,12 +243,12 @@ impl<B: Backend> Block<B> {
     /// four injectable projections; `None` runs the plain loaded forward.
     fn forward(
         &self,
-        h: Tensor<B, 3>,
-        mask: Tensor<B, 4>,
+        h: Tensor<3>,
+        mask: Tensor<4>,
         n_head: usize,
-        adapters: Option<&LoraAdapters<B>>,
+        adapters: Option<&LoraAdapters>,
         prefix: &str,
-    ) -> Tensor<B, 3> {
+    ) -> Tensor<3> {
         let normed = self.ln_1.forward(h.clone());
         let attn_out = self.attn.forward(normed, mask, n_head, adapters, prefix);
         let h = h + attn_out;
@@ -267,30 +262,30 @@ impl<B: Backend> Block<B> {
 /// The transformer trunk: token + position embeddings, the block stack, and the
 /// final LayerNorm. Field names mirror HF (`wte`, `wpe`, `h`, `ln_f`).
 #[derive(Module, Debug)]
-pub struct Transformer<B: Backend> {
+pub struct Transformer {
     /// Token embedding `[vocab, n_embd]`.
-    pub wte: Embedding<B>,
+    pub wte: Embedding,
     /// Position embedding `[n_positions, n_embd]`.
-    pub wpe: Embedding<B>,
+    pub wpe: Embedding,
     /// The transformer blocks. As a `Vec` field named `h`, burn names its
     /// children `h.0`, `h.1`, … — matching the HF `transformer.h.{i}` keys.
-    pub h: Vec<Block<B>>,
+    pub h: Vec<Block>,
     /// Final LayerNorm before the (tied) output head.
-    pub ln_f: LayerNorm<B>,
+    pub ln_f: LayerNorm,
 }
 
 /// Intermediate activations captured during a forward pass, for parity
 /// localization: the parity test asserts each stage against the PyTorch golden
 /// so a mismatch pinpoints the faulty stage rather than only the final logits.
-pub struct Gpt2Trace<B: Backend> {
+pub struct Gpt2Trace {
     /// Hidden state right after `wte + wpe` (before block 0).
-    pub after_embed: Tensor<B, 3>,
+    pub after_embed: Tensor<3>,
     /// Hidden state after block 0 (HF `hidden_states[1]`).
-    pub after_block0: Tensor<B, 3>,
+    pub after_block0: Tensor<3>,
     /// Hidden state after the final `ln_f` (pre-head normed features).
-    pub after_lnf: Tensor<B, 3>,
+    pub after_lnf: Tensor<3>,
     /// Output logits `[batch, seq, vocab]` from the tied head.
-    pub logits: Tensor<B, 3>,
+    pub logits: Tensor<3>,
 }
 
 /// A hand-built GPT-2 that loads real HF safetensors weights.
@@ -302,19 +297,19 @@ pub struct Gpt2Trace<B: Backend> {
 ///
 /// [`ModuleSnapshot::load_from`]: burn_store::ModuleSnapshot::load_from
 #[derive(Module, Debug)]
-pub struct Gpt2<B: Backend> {
+pub struct Gpt2 {
     /// The transformer trunk. The single top-level field named `transformer`
     /// makes every parameter path begin `transformer.…`, matching HF.
-    pub transformer: Transformer<B>,
+    pub transformer: Transformer,
     /// The architecture — drives the forward, not a loadable parameter.
     #[module(skip)]
     pub config: Gpt2Config,
 }
 
-impl<B: Backend> Gpt2<B> {
+impl Gpt2 {
     /// Build a GPT-2 with freshly initialized weights of the right shapes,
     /// ready to be overwritten by [`load_from`](burn_store::ModuleSnapshot::load_from).
-    pub fn init(config: Gpt2Config, device: &B::Device) -> Self {
+    pub fn init(config: Gpt2Config, device: &Device) -> Self {
         let transformer = Transformer {
             wte: EmbeddingConfig::new(config.vocab_size, config.n_embd).init(device),
             wpe: EmbeddingConfig::new(config.n_positions, config.n_embd).init(device),
@@ -349,11 +344,7 @@ impl<B: Backend> Gpt2<B> {
     /// `Some`, injects the name-keyed LoRA set at every matching site across all
     /// blocks (the generalized M6 attach path); `None` is the plain loaded
     /// forward.
-    fn forward_inner(
-        &self,
-        ids: Tensor<B, 2, Int>,
-        adapters: Option<&LoraAdapters<B>>,
-    ) -> Gpt2Trace<B> {
+    fn forward_inner(&self, ids: Tensor<2, Int>, adapters: Option<&LoraAdapters>) -> Gpt2Trace {
         let [batch, seq] = ids.dims();
         let device = ids.device();
         let n_head = self.config.n_head;
@@ -362,7 +353,7 @@ impl<B: Backend> Gpt2<B> {
         // Position ids [batch, seq] = 0..seq per row.
         let pos_data: Vec<i64> = (0..batch).flat_map(|_| 0..seq as i64).collect();
         let positions =
-            Tensor::<B, 2, Int>::from_data(TensorData::new(pos_data, [batch, seq]), &device);
+            Tensor::<2, Int>::from_data(TensorData::new(pos_data, [batch, seq]), &device);
 
         // Embeddings: h = wte(ids) + wpe(positions), both [batch, seq, n_embd].
         let mut h = t.wte.forward(ids) + t.wpe.forward(positions);
@@ -370,7 +361,7 @@ impl<B: Backend> Gpt2<B> {
 
         // Additive causal mask [1, 1, seq, seq]: 0 on/below the diagonal,
         // large-negative above it, broadcast over batch and heads.
-        let mask = causal_mask::<B>(seq, &device);
+        let mask = causal_mask(seq, &device);
 
         let mut after_block0 = after_embed.clone();
         for (i, block) in t.h.iter().enumerate() {
@@ -396,7 +387,7 @@ impl<B: Backend> Gpt2<B> {
     /// Project final hidden states through the tied output head:
     /// `logits = h · wteᵀ`. GPT-2 has no separate `lm_head` weight — the token
     /// embedding *is* the head — so the tie is implemented here explicitly.
-    fn tied_logits(&self, h: Tensor<B, 3>) -> Tensor<B, 3> {
+    fn tied_logits(&self, h: Tensor<3>) -> Tensor<3> {
         let [batch, seq, n_embd] = h.dims();
         let wte = self.transformer.wte.weight.val(); // [vocab, n_embd]
         let vocab = wte.dims()[0];
@@ -405,13 +396,13 @@ impl<B: Backend> Gpt2<B> {
     }
 
     /// Forward pass returning only the logits `[batch, seq, vocab]`.
-    pub fn forward(&self, ids: Tensor<B, 2, Int>) -> Tensor<B, 3> {
+    pub fn forward(&self, ids: Tensor<2, Int>) -> Tensor<3> {
         self.forward_inner(ids, None).logits
     }
 
     /// Forward pass returning the logits plus localizing intermediate
     /// activations (see [`Gpt2Trace`]). Used by the parity harness.
-    pub fn forward_trace(&self, ids: Tensor<B, 2, Int>) -> Gpt2Trace<B> {
+    pub fn forward_trace(&self, ids: Tensor<2, Int>) -> Gpt2Trace {
         self.forward_inner(ids, None)
     }
 
@@ -461,11 +452,7 @@ impl<B: Backend> Gpt2<B> {
     /// the result is bit-identical to [`forward`](Self::forward) until training
     /// moves the deltas off zero, giving a free attach-integrity check at every
     /// site.
-    pub fn forward_with_adapters(
-        &self,
-        ids: Tensor<B, 2, Int>,
-        adapters: &LoraAdapters<B>,
-    ) -> Tensor<B, 3> {
+    pub fn forward_with_adapters(&self, ids: Tensor<2, Int>, adapters: &LoraAdapters) -> Tensor<3> {
         self.forward_inner(ids, Some(adapters)).logits
     }
 }
@@ -479,12 +466,12 @@ impl<B: Backend> Gpt2<B> {
 /// None` this is exactly `lin.forward(x)`, so the plain forward pays nothing.
 /// The input is cloned only when an adapter is present (the delta needs the same
 /// input the base saw).
-fn site<B: Backend, const D: usize>(
-    adapters: Option<&LoraAdapters<B>>,
+fn site<const D: usize>(
+    adapters: Option<&LoraAdapters>,
     path: &str,
-    lin: &Linear<B>,
-    x: Tensor<B, D>,
-) -> Tensor<B, D> {
+    lin: &Linear,
+    x: Tensor<D>,
+) -> Tensor<D> {
     match adapters {
         Some(a) => a.apply(path, x.clone(), lin.forward(x)),
         None => lin.forward(x),
@@ -495,12 +482,12 @@ fn site<B: Backend, const D: usize>(
 /// below the diagonal, a large negative above it so masked positions vanish
 /// under softmax. A finite sentinel (`f32::MIN`) rather than `-inf` keeps
 /// autodiff well-defined for the LoRA training step.
-fn causal_mask<B: Backend>(seq: usize, device: &B::Device) -> Tensor<B, 4> {
+fn causal_mask(seq: usize, device: &Device) -> Tensor<4> {
     let mut data = vec![0.0f32; seq * seq];
     for i in 0..seq {
         for j in (i + 1)..seq {
             data[i * seq + j] = f32::MIN;
         }
     }
-    Tensor::<B, 2>::from_data(TensorData::new(data, [seq, seq]), device).reshape([1, 1, seq, seq])
+    Tensor::<2>::from_data(TensorData::new(data, [seq, seq]), device).reshape([1, 1, seq, seq])
 }

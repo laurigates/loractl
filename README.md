@@ -9,7 +9,7 @@
 
 [![CI](https://github.com/laurigates/loractl/actions/workflows/ci.yml/badge.svg)](https://github.com/laurigates/loractl/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![Rust](https://img.shields.io/badge/rust-1.92%2B-orange.svg)](Cargo.toml)
+[![Rust](https://img.shields.io/badge/rust-1.95%2B-orange.svg)](Cargo.toml)
 
 </div>
 
@@ -107,13 +107,15 @@ hardware:
 |---|---|---|
 | Any (CPU only) | — | `cargo install --path crates/loractl-cli` |
 | macOS / Apple Silicon | `wgpu` (Metal) | `cargo install --path crates/loractl-cli --features wgpu` |
+| macOS / Apple Silicon, for bf16 (untested) | `metal` | `cargo install --path crates/loractl-cli --features metal` |
 | Linux + NVIDIA, CUDA toolkit (`nvcc`) | `cuda,wgpu` | `cargo install --path crates/loractl-cli --features cuda,wgpu` |
 | Linux without the CUDA toolkit | `wgpu` (Vulkan) | `cargo install --path crates/loractl-cli --features wgpu` |
 
 `just install` runs this detection for you and prints what it picked; override
 with `just install <features>` or `just install cpu`. On a Linux/NVIDIA host
 that lacks the CUDA toolkit, `just install-cuda` installs it from NVIDIA's
-official apt repo (toolkit only, never the driver).
+official apt repo (toolkit only, never the driver). The first `cuda` build also
+downloads a prebuilt LLVM (45 MB, 320 MB unpacked in `~/.local/share/tracel`).
 
 When `~/.zfunc` exists, `just install` also rewrites `~/.zfunc/_loractl` from the
 new binary, so zsh completions match it. A plain `cargo install` does not.
@@ -582,9 +584,9 @@ An optional `compute:` block selects the backend and device at run time:
 
 ```yaml
 compute:
-  backend: ndarray          # ndarray (default, CPU) | wgpu (GPU) | cuda | tch
+  backend: ndarray          # ndarray (default, CPU) | wgpu (GPU) | metal | cuda | tch
   device: 0                 # GPU ordinal; ignored by ndarray
-  precision: f32            # f32 (default) | f16 (wgpu only — halves weight memory; f16 autodiff is broken on every GPU backend, burn#5162)
+  precision: f32            # f32 (default) | f16 (wgpu only) | bf16 (metal only); both halve weight memory, see below
   grad_checkpointing: false # recompute activations during backward (numerically identical)
   quant: none               # none (default) | int8 | int4 (frozen-base quant; ndarray/cuda + f32 only)
 ```
@@ -596,38 +598,48 @@ compute:
   (`just test-wgpu` — an end-to-end training smoke on the small synthetic
   model; burn#5162 needs the MMDiT graph to fire, which this smoke never
   builds — see `.claude/rules/burn-wgpu-metal-numerics.md`).
-- **`cuda`** (needs the CUDA toolkit at build time) is wired into both
-  trainers, **f32-only** — burn's non-f32 autodiff produces exactly-zero
-  adapter gradients on cuda
-  ([burn#5162](https://github.com/tracel-ai/burn/issues/5162)). cuda f32 is
-  the first fully-clean GPU configuration: the wgpu f32 path matches CPU
+- **`metal`** (macOS) uses burn's native Metal shaders and is the one backend
+  with bf16, the dtype the Krea 2 checkpoint ships in. It replaces the `candle`
+  backend, which burn 0.22 no longer has. **No training run has been made on it
+  yet.**
+- **`cuda`** (needs the NVIDIA driver and CUDA toolkit to run) is wired into both
+  trainers, **f32-only** — under burn 0.21 the non-f32 autodiff produced
+  exactly-zero adapter gradients on cuda
+  ([burn#5162](https://github.com/tracel-ai/burn/issues/5162)). cuda f32 was
+  the first fully-clean GPU configuration: the wgpu f32 path matched CPU
   bit-identically only with the input-tracking workaround, and every f16 path
-  is broken on both backends. `tch` (libtorch) remains compile-gated.
+  was broken on both backends. These GPU results are from burn 0.21 and have not
+  been repeated on 0.22. `tch` (libtorch) remains compile-gated.
 
 Selecting a GPU backend in a binary built **without** its feature fails loudly
 (never a silent CPU fallback). The GPU backend is a **portability** target (the
 loop runs, loss decreases), not a bit-exact numerics one — the numerics-golden
 tests stay on ndarray, since GPU float-reduction order differs.
 
+A device keeps the float precision of the first run that uses it. `loractl-api`
+therefore refuses a later run at another precision on the same device; restart it
+to change precision.
+
 ### Memory knobs — precision, checkpointing, quantization
 
 Fitting the ~12.8B Krea 2 base on a single GPU is a memory problem, addressed
 by three orthogonal knobs above: `precision: f16` (wgpu, ~24.6 GB on a 48 GiB
-host — **the wgpu f16 route is currently blocked by
-[burn#5162](https://github.com/tracel-ai/burn/issues/5162); cuda f32 + int4 is
-the working 24 GB route**), `grad_checkpointing`, and frozen-base `quant:
+host — **[burn#5162](https://github.com/tracel-ai/burn/issues/5162) blocked the
+wgpu f16 route under burn 0.21, and it has not been retried on a GPU since; cuda
+f32 + int4 is the 24 GB route, measured on 0.21**), `grad_checkpointing`, and frozen-base `quant:
 int8`/`int4` (the QLoRA pattern — quantized frozen base, f32 adapters;
 `ndarray`/`cuda` + f32 only).
 The monolithic training step is **VRAM-bound** on a 24 GB card at *any* LoRA
 target set — a single trained site peaks like all 196, because retention is
 topology-driven; **int4 + block-level gradient checkpointing is the route that fixes
-it**, measured at 19.4 GB peak (512px, 196/196 sites). The full analysis is
+it**, measured at 19.4 GB peak (512px, 196/196 sites; burn 0.21, not
+re-measured on 0.22). The full analysis is
 [ADR-0005](docs/adrs/0005-int4-training-vram-bound.md); the precision-accuracy
 trade-off is [ADR-0006](docs/adrs/0006-reduced-precision-accuracy-gate.md).
 
 What that route costs in time: on an **RTX 4090**, Krea 2 at 512px with
 `quant: int4` and `grad_checkpointing: true` trains at **~4.5 s/step with a
-19.7 GB peak** (batch 1, cuda + f32). Measured, single run — see
+19.7 GB peak** (batch 1, cuda + f32). Measured on burn 0.21, single run — see
 [the roadmap](docs/roadmap.md#first-measured-throughput-on-the-4090-110-2026-08-05)
 for the configuration it holds for and what it does not license. It is **not**
 comparable to other trainers' published `s/it`: a step time belongs to the
@@ -696,7 +708,7 @@ Milestones are tracked as GitHub issues; the detailed history lives in
       conditions Krea-2-Turbo generation in ComfyUI
       (`config/examples/krea2-dog.yaml`). The 24 GB training route — cuda +
       int4 + block-level gradient checkpointing ([#134](https://github.com/laurigates/loractl/issues/134)) —
-      measures 19.4 GB peak; the VRAM investigation is
+      measured 19.4 GB peak on burn 0.21; the VRAM investigation is
       [ADR-0005](docs/adrs/0005-int4-training-vram-bound.md).
 - [x] **M15 — Train on Krea-2-Turbo** ([#82](https://github.com/laurigates/loractl/issues/82)). `variant: krea2-turbo` +
       scaled-fp8 checkpoint loading; resolution-based timestep shift

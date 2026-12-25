@@ -16,8 +16,6 @@
 //! identity test is what pins them, on top of the golden-pinned helpers the
 //! trainer routes through (`flow_reference.rs`).
 
-use burn::backend::NdArray;
-use burn::tensor::backend::Backend;
 use burn::tensor::{Tensor, TensorData};
 use loractl_core::adapter::{AdapterMeta, load_adapter};
 use loractl_core::burn_trainer::flow_batches;
@@ -25,6 +23,7 @@ use loractl_core::config::{
     BucketMode, ComputeConfig, DatasetConfig, FlowConfig, LoraConfig, OptimConfig, OutputConfig,
     TaskKind,
 };
+use loractl_core::cpu_device;
 use loractl_core::sample::sample_adapter;
 use loractl_core::{BurnTrainer, TrainConfig, TrainEvent, Trainer};
 use std::path::PathBuf;
@@ -34,11 +33,6 @@ use std::sync::Mutex;
 /// tests that seed it and rely on what gets drawn afterward serialize against
 /// each other.
 static RNG_LOCK: Mutex<()> = Mutex::new(());
-
-/// Plain CPU backend — reload/forward and the batch identity checks are
-/// inference-only (the alias also lets `TB::seed` resolve NdArray's default
-/// generics).
-type TB = NdArray;
 
 /// A unique temp output dir so concurrent test runs don't collide or litter the
 /// repo. Removed on drop — same convention as `convergence.rs`.
@@ -204,13 +198,13 @@ fn flow_training_converges() {
     assert_eq!(meta.out, 16, "velocity-net output width = latent dim");
 
     // The adapter reloads through the standard path and forwards finitely.
-    let device = Default::default();
-    let reloaded = load_adapter::<TB>(&adapter, &device).expect("flow adapter reloads");
+    let device = cpu_device();
+    let reloaded = load_adapter(&adapter, &device).expect("flow adapter reloads");
     let d_in = reloaded.fc1.weight.dims()[0];
-    let probe = Tensor::<TB, 2>::from_data(TensorData::new(vec![0.1f32; d_in], [1, d_in]), &device);
+    let probe = Tensor::<2>::from_data(TensorData::new(vec![0.1f32; d_in], [1, d_in]), &device);
     let v = reloaded.forward(probe);
     assert_eq!(v.dims(), [1, 16], "predicted velocity is [1, LATENT_DIM]");
-    let v: Vec<f32> = v.into_data().convert::<f32>().into_vec().unwrap();
+    let v: Vec<f32> = v.into_data().convert::<f32>().try_into_vec().unwrap();
     assert!(
         v.iter().all(|x| x.is_finite()),
         "reloaded velocity output must be finite, got {v:?}"
@@ -218,7 +212,7 @@ fn flow_training_converges() {
 
     // Fail-fast: classifier sampling must REFUSE the flow adapter instead of
     // printing a confidently-wrong "predicted class" from a velocity net.
-    let err = sample_adapter::<TB>(&adapter, 0, &device)
+    let err = sample_adapter(&adapter, 0, &device)
         .expect_err("classifier sampling must refuse a flow-matching adapter");
     assert!(
         err.to_string().contains("flow"),
@@ -244,10 +238,10 @@ fn flow_training_converges() {
 #[test]
 fn flow_batches_routes_through_the_pinned_conventions() {
     let _guard = RNG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let device = Default::default();
-    TB::seed(&device, 7);
+    let device = cpu_device();
+    device.seed(7);
 
-    let batches = flow_batches::<TB>(1, 8, FlowConfig::default(), &device);
+    let batches = flow_batches(1, 8, FlowConfig::default(), &device);
     assert_eq!(batches.len(), 1);
     let (input, target) = &batches[0];
 
@@ -257,8 +251,8 @@ fn flow_batches_routes_through_the_pinned_conventions() {
     assert_eq!(latent, 16, "MUST match burn_trainer.rs FLOW_LATENT_DIM");
     assert_eq!(target.dims(), [batch, latent]);
 
-    let input: Vec<f32> = input.to_data().convert::<f32>().into_vec().unwrap();
-    let target: Vec<f32> = target.to_data().convert::<f32>().into_vec().unwrap();
+    let input: Vec<f32> = input.to_data().convert::<f32>().try_into_vec().unwrap();
+    let target: Vec<f32> = target.to_data().convert::<f32>().try_into_vec().unwrap();
 
     // The fixed point-mass data constant: c[j] = ±1.5 alternating. MUST match
     // burn_trainer.rs's `flow_batches`.
