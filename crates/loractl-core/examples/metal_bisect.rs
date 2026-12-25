@@ -267,7 +267,7 @@ mod run {
             .require_grad();
             let t = Tensor::<1>::from_data(TensorData::new(vec![0.5f32; b], [b]), device)
                 .require_grad();
-            let pos = krea2_positions(16, gh, gw, b, device);
+            let pos = krea2_positions(16, gh, gw, b);
             let mask = Tensor::ones([b, 16 + gh * gw], device);
 
             let trace = mmdit.forward_trace(img.clone(), context.clone(), t.clone(), pos, mask);

@@ -27,7 +27,7 @@ use burn_store::{
 };
 use loractl_core::cpu_device;
 use loractl_core::fp8::load_fp8_snapshots;
-use loractl_core::mmdit::{Mmdit, MmditConfig};
+use loractl_core::mmdit::{Mmdit, MmditConfig, Positions};
 use std::path::Path;
 
 /// Trunk depth of the truncated proof (mirrors `mmdit_real.rs`).
@@ -125,8 +125,7 @@ fn turbo_fp8_real_truncated_load_and_forward() {
     for i in 0..imglen {
         pos.extend([0.0, (i / 2) as f32, (i % 2) as f32]);
     }
-    let pos = Tensor::<1>::from_data(TensorData::new(pos, [(txtlen + imglen) * 3]), &device)
-        .reshape([1, txtlen + imglen, 3]);
+    let pos = Positions::new(pos, [1, txtlen + imglen]);
     let mask = Tensor::<2>::ones([1, txtlen + imglen], &device);
 
     let out = model.forward(img, context, t, pos, mask);

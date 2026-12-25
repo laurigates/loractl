@@ -11,7 +11,7 @@
 
 use burn::tensor::{Tensor, TensorData};
 use loractl_core::cpu_device;
-use loractl_core::mmdit::{krea2_positions, patchify};
+use loractl_core::mmdit::{Mmdit, MmditConfig, Positions, krea2_positions, patchify};
 
 /// `patchify` must be `sampling.py`'s
 /// `rearrange("b c (h ph) (w pw) -> b (h w) (c ph pw)")`: tokens in row-major
@@ -73,12 +73,11 @@ fn patchify_matches_the_channel_major_rearrange() {
 /// patch-grid order, identical across the batch.
 #[test]
 fn krea2_positions_match_the_prepare_grid() {
-    let device = cpu_device();
     let (txt_len, gh, gw, batch) = (3usize, 2usize, 3usize, 2usize);
 
-    let pos = krea2_positions(txt_len, gh, gw, batch, &device);
+    let pos = krea2_positions(txt_len, gh, gw, batch);
     assert_eq!(pos.dims(), [batch, txt_len + gh * gw, 3]);
-    let pos: Vec<f32> = pos.into_data().convert::<f32>().try_into_vec().unwrap();
+    let pos = pos.values();
 
     #[rustfmt::skip]
     let one_batch = [
@@ -90,4 +89,60 @@ fn krea2_positions_match_the_prepare_grid() {
     ];
     assert_eq!(&pos[..one_batch.len()], &one_batch[..], "batch 0");
     assert_eq!(&pos[one_batch.len()..], &one_batch[..], "batch 1 identical");
+}
+
+/// The forward pads the sequence to a multiple of 256 with tokens at the
+/// origin. A second batch row must keep its own positions behind the first
+/// row's padding: each row of a batch gives what it gives alone.
+#[test]
+fn padded_positions_stay_with_their_batch_row() {
+    let device = cpu_device();
+    let cfg = MmditConfig::tiny();
+    let model = Mmdit::init(cfg.clone(), &device);
+    let (txt_len, gh, gw) = (3usize, 2usize, 2usize);
+    let len = txt_len + gh * gw;
+    let ramp = |n: usize, phase: f32| -> Vec<f32> {
+        (0..n).map(|i| (i as f32 * 0.7 + phase).sin()).collect()
+    };
+    let img_shape = [1, gh * gw, cfg.channels * cfg.patch * cfg.patch];
+    let ctx_shape = [1, txt_len, cfg.txtlayers, cfg.txtdim];
+    let img = Tensor::<3>::from_data(
+        TensorData::new(ramp(img_shape.iter().product(), 0.1), img_shape),
+        &device,
+    );
+    let ctx = Tensor::<4>::from_data(
+        TensorData::new(ramp(ctx_shape.iter().product(), 0.4), ctx_shape),
+        &device,
+    );
+
+    // Same tokens in both rows, on different grids: only the positions differ.
+    let row0 = krea2_positions(txt_len, gh, gw, 1);
+    let row1 = Positions::new(row0.values().iter().map(|p| p * 3.0).collect(), [1, len]);
+    let both = Positions::new([row0.values(), row1.values()].concat(), [2, len]);
+
+    let run = |b: usize, pos: Positions| -> Vec<f32> {
+        model
+            .forward(
+                img.clone().repeat_dim(0, b),
+                ctx.clone().repeat_dim(0, b),
+                Tensor::<1>::full([b], 0.5, &device),
+                pos,
+                Tensor::<2>::ones([b, len], &device),
+            )
+            .into_data()
+            .convert::<f32>()
+            .try_into_vec()
+            .unwrap()
+    };
+    let (alone0, alone1) = (run(1, row0), run(1, row1));
+    let batched = run(2, both);
+    let max_diff = |a: &[f32], b: &[f32]| {
+        a.iter()
+            .zip(b)
+            .fold(0.0f32, |m, (x, y)| m.max((x - y).abs()))
+    };
+    assert!(max_diff(&alone0, &alone1) > 1e-3, "the rows must differ");
+    let (b0, b1) = batched.split_at(alone0.len());
+    assert!(max_diff(b0, &alone0) < 1e-5, "row 0");
+    assert!(max_diff(b1, &alone1) < 1e-5, "row 1");
 }

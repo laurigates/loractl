@@ -24,7 +24,7 @@ use burn::tensor::{Tensor, TensorData};
 use common::{assert_stage, cosine};
 use loractl_core::cpu_device;
 use loractl_core::diffusion_trainer::load_fp8_module;
-use loractl_core::mmdit::{Mmdit, MmditConfig};
+use loractl_core::mmdit::{Mmdit, MmditConfig, Positions};
 use serde::Deserialize;
 use std::path::Path;
 
@@ -98,7 +98,7 @@ fn zero_masked(stage: &mut [f32], mask: &[f32], d: usize) {
 fn golden_inputs(
     golden: &Golden,
     device: &Device,
-) -> (Tensor<3>, Tensor<4>, Tensor<1>, Tensor<3>, Tensor<2>) {
+) -> (Tensor<3>, Tensor<4>, Tensor<1>, Positions, Tensor<2>) {
     let s = &golden.img_tokens_shape;
     let img = Tensor::<1>::from_data(
         TensorData::new(golden.img_tokens.clone(), [golden.img_tokens.len()]),
@@ -113,11 +113,7 @@ fn golden_inputs(
     .reshape([c[0], c[1], c[2], c[3]]);
     let t = Tensor::<1>::from_data(TensorData::new(golden.t.clone(), [golden.t.len()]), device);
     let p = &golden.pos_shape;
-    let pos = Tensor::<1>::from_data(
-        TensorData::new(golden.pos.clone(), [golden.pos.len()]),
-        device,
-    )
-    .reshape([p[0], p[1], p[2]]);
+    let pos = Positions::new(golden.pos.clone(), [p[0], p[1]]);
     // Combined 0/1 key mask: the golden's text mask + all-ones image tokens.
     let mut mask: Vec<f32> = golden.txtmask.iter().map(|&m| m as f32).collect();
     mask.extend(std::iter::repeat_n(1.0f32, s[1]));

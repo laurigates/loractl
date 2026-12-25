@@ -65,14 +65,14 @@ use crate::event::TrainEvent;
 use crate::flow;
 use crate::model::LoraMlp;
 use crate::sample;
-use crate::train::Trainer;
+use crate::stop::{RunOutcome, StopSignal};
+use crate::train::{Trainer, stopped};
 use anyhow::{Context, Result};
 use burn::module::Module;
 use burn::nn::loss::CrossEntropyLossConfig;
 use burn::optim::{AdamWConfig, GradientsParams};
 use burn::tensor::Device;
 use burn::tensor::{Distribution, Int, Tensor, TensorData};
-use std::path::PathBuf;
 
 /// One training batch: features `[batch, 784]` and integer class labels
 /// `[batch]`, on the run's device.
@@ -180,7 +180,12 @@ impl Trainer for BurnTrainer {
         Ok(())
     }
 
-    fn train(&mut self, config: &TrainConfig, sink: &mut dyn FnMut(TrainEvent)) -> Result<PathBuf> {
+    fn run(
+        &mut self,
+        config: &TrainConfig,
+        stop: &StopSignal,
+        sink: &mut dyn FnMut(TrainEvent),
+    ) -> Result<RunOutcome> {
         // Config validation FIRST, so that an invalid combination fails
         // identically on every backend: before the device is resolved or
         // seeded, before any TrainEvent reaches the sink, before any
@@ -204,9 +209,9 @@ impl Trainer for BurnTrainer {
                           lower memory, slower steps, identical numerics"
                     .into(),
             });
-            run_training(config, device.gradient_checkpointing(), sink)
+            run_training(config, device.gradient_checkpointing(), stop, sink)
         } else {
-            run_training(config, device, sink)
+            run_training(config, device, stop, sink)
         }
     }
 }
@@ -223,8 +228,9 @@ impl Trainer for BurnTrainer {
 fn run_training(
     config: &TrainConfig,
     device: Device,
+    stop: &StopSignal,
     sink: &mut dyn FnMut(TrainEvent),
-) -> Result<PathBuf> {
+) -> Result<RunOutcome> {
     // Seed FIRST — before the model's Kaiming init of `lora_a` and before any
     // synthetic data is drawn — so a run is fully reproducible.
     device.seed(config.seed);
@@ -238,8 +244,8 @@ fn run_training(
         .with_context(|| format!("creating output dir {}", config.output.dir.display()))?;
 
     match config.task {
-        TaskKind::Classification => run_classification(config, device, sink),
-        TaskKind::FlowMatching => run_flow_matching(config, device, sink),
+        TaskKind::Classification => run_classification(config, device, stop, sink),
+        TaskKind::FlowMatching => run_flow_matching(config, device, stop, sink),
     }
 }
 
@@ -296,8 +302,9 @@ pub fn synthetic_run_inputs(config: &TrainConfig, device: &Device) -> (LoraMlp, 
 fn run_classification(
     config: &TrainConfig,
     device: Device,
+    stop: &StopSignal,
     sink: &mut dyn FnMut(TrainEvent),
-) -> Result<PathBuf> {
+) -> Result<RunOutcome> {
     let total = config.steps.max(1);
     let rank = config.lora.rank.max(1) as usize;
     let mut model = LoraMlp::new(
@@ -363,7 +370,8 @@ fn run_classification(
         // `step` consumes the module and returns a new one — must reassign.
         model = optim.step(lr, model, grads);
 
-        let want_checkpoint = checkpoint_every > 0 && step % checkpoint_every == 0;
+        let stopping = step < total && stop.is_requested();
+        let want_checkpoint = stopping || (checkpoint_every > 0 && step % checkpoint_every == 0);
         let want_sample = sample_every > 0 && step % sample_every == 0;
         if want_checkpoint || want_sample {
             // Compute the eval-mode snapshot once and reuse it for both
@@ -398,6 +406,14 @@ fn run_classification(
                     path: sample_path,
                 });
             }
+
+            if stopping {
+                let path = config
+                    .output
+                    .dir
+                    .join(format!("checkpoint-{step}.safetensors"));
+                return Ok(stopped(step, Some(path), sink));
+            }
         }
     }
 
@@ -412,7 +428,7 @@ fn run_classification(
     sink(TrainEvent::Finished {
         adapter_path: adapter_path.clone(),
     });
-    Ok(adapter_path)
+    Ok(RunOutcome::Finished(adapter_path))
 }
 
 /// Train the LoRA readout of a [`LoraMlp`] *velocity net* on the synthetic
@@ -432,8 +448,9 @@ fn run_classification(
 fn run_flow_matching(
     config: &TrainConfig,
     device: Device,
+    stop: &StopSignal,
     sink: &mut dyn FnMut(TrainEvent),
-) -> Result<PathBuf> {
+) -> Result<RunOutcome> {
     sink(TrainEvent::Warning {
         message: "M8 flow-matching trains a synthetic latent-velocity toy (rectified-flow \
                   v-prediction); model.base and dataset.path are unused — real image-latent \
@@ -491,14 +508,21 @@ fn run_flow_matching(
         // `step` consumes the module and returns a new one — must reassign.
         model = optim.step(lr, model, grads);
 
-        if checkpoint_every > 0 && step % checkpoint_every == 0 {
+        let stopping = step < total && stop.is_requested();
+        if stopping || (checkpoint_every > 0 && step % checkpoint_every == 0) {
             let path = config
                 .output
                 .dir
                 .join(format!("checkpoint-{step}.safetensors"));
             adapter::save_adapter(&model.valid(), &path, config.seed, config.task)
                 .with_context(|| format!("writing checkpoint at step {step}"))?;
-            sink(TrainEvent::Checkpoint { step, path });
+            sink(TrainEvent::Checkpoint {
+                step,
+                path: path.clone(),
+            });
+            if stopping {
+                return Ok(stopped(step, Some(path), sink));
+            }
         }
     }
 
@@ -513,7 +537,7 @@ fn run_flow_matching(
     sink(TrainEvent::Finished {
         adapter_path: adapter_path.clone(),
     });
-    Ok(adapter_path)
+    Ok(RunOutcome::Finished(adapter_path))
 }
 
 /// Build the synthetic rectified-flow training set (M8, #19).

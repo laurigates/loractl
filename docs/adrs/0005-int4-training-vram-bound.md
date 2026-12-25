@@ -527,6 +527,8 @@ path, a run finished and exported an adapter. `compute::cat` carries the failure
 over, and the model uses it wherever it joins tensors. The loss, the gradient check and the adapter export read
 fallibly, so such a run ends with the device's reason and writes no adapter. The
 optimizer sidecar goes through burn's record, whose read panics on the same error.
+The forward itself reads nothing back: the RoPE tables are computed from host
+positions (`mmdit::Positions`, #311).
 Tested by asking for a 64 TiB tensor
 (`a_failed_allocation_fails_the_read` in `tests/common/mod.rs`): it holds on wgpu
 under Mesa's software Vulkan driver, and `just test-cuda` runs the same test.

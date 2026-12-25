@@ -1,13 +1,14 @@
-//! The two HTTP endpoints (M5 scope): `POST /runs` and `GET /runs/{id}/events`.
+//! The HTTP endpoints: `POST /runs`, `DELETE /runs/{id}` and
+//! `GET /runs/{id}/events`.
 
-use crate::state::{self, AppState, RegisterError};
+use crate::state::{self, AppState, RegisterError, StopRequest};
 use axum::Router;
 use axum::extract::{Path, Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Json, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use futures_core::Stream;
 use loractl_core::TrainConfig;
 use serde::Serialize;
@@ -18,6 +19,7 @@ use subtle::ConstantTimeEq;
 pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/runs", post(create_run))
+        .route("/runs/{id}", delete(stop_run))
         .route("/runs/{id}/events", get(run_events))
         // The auth gate wraps EVERY route (#62): a future endpoint added above
         // is authenticated by default, never open by omission.
@@ -175,6 +177,19 @@ async fn create_run(
         }),
     )
         .into_response()
+}
+
+/// Asks a run to stop after its current step (`202`). The answer does not wait
+/// for that: the run's event stream reports it with a `stopped` event, or with
+/// `finished` if the last step was already running.
+async fn stop_run(State(state): State<Arc<AppState>>, Path(id): Path<u64>) -> Response {
+    match state.stop_run(id) {
+        StopRequest::Accepted => StatusCode::ACCEPTED.into_response(),
+        StopRequest::AlreadyEnded => {
+            error_response(StatusCode::CONFLICT, format!("run {id} has already ended"))
+        }
+        StopRequest::Unknown => error_response(StatusCode::NOT_FOUND, "unknown run id"),
+    }
 }
 
 /// SSE stream: full replay from event 0, then live tail. Frames carry
