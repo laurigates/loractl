@@ -1502,8 +1502,8 @@ fn grid_bucketing_reduces_worst_case_crop_loss() {
     }
 
     // Honest about the trade: for the seven ratios the fixed list was
-    // hand-picked for, the 16px grid step is slightly WORSE. Documented in the
-    // README and in `BucketMode::Grid`'s doc — pinned here so the docs cannot
+    // hand-picked for, the 16px grid step is slightly WORSE. Documented in
+    // docs/configuration.md and in `BucketMode::Grid`'s doc — pinned here so the docs cannot
     // quietly become a one-sided sales pitch.
     assert!(
         crop_loss(&grid, 1024.0, 768.0) > crop_loss(&aspects, 1024.0, 768.0),

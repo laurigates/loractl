@@ -31,7 +31,7 @@ dataset:
   #                            # (kohya-style 2-D grid: ~4% worst case over
   #                            # the whole aspect range, and MANY more
   #                            # buckets — batches never mix buckets, so
-  #                            # expect more size-1 batches. See the README.)
+  #                            # expect more size-1 batches. See docs/configuration.md.)
   # min_bucket_resolution: 256 # grid only; shortest bucket side, multiple of
   #                            # 16. Defaults to resolution / 2.
   # Caption dropout (#219; kohya's --caption_dropout_rate):
