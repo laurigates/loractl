@@ -1701,7 +1701,7 @@ fn run_diffusion(
             chunk_bytes,
             &base_device,
         );
-        load_quant_module(
+        let loaded = load_quant_module(
             skeleton,
             &denoiser,
             &Mmdit::key_remap(),
@@ -1710,8 +1710,14 @@ fn run_diffusion(
             chunk_bytes,
             &base_device,
             sink,
-        )?
-        .no_grad()
+        )?;
+        // The allocator keeps the buffers of the f32 tensors quantized above.
+        // On a 24 GB card they leave too little room for the first step, whose
+        // allocations then fail and are retried.
+        check_device(watch, &base_device, "loading the quantized MMDiT")?;
+        base_device.memory_cleanup();
+        check_device(watch, &base_device, "loading the quantized MMDiT")?;
+        loaded.no_grad()
     } else {
         let init = Mmdit::init(mmdit_cfg, &base_device);
         // Scaled-fp8 repacks are auto-detected from the file header, never from
