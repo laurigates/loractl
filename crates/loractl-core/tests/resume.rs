@@ -19,8 +19,8 @@ use loractl_core::config::{
     TaskKind,
 };
 use loractl_core::{
-    BurnTrainer, DiffusionTrainer, RunRecord, TrainConfig, TrainEvent, Trainer, optim_sidecar_path,
-    read_history, read_metadata,
+    BurnTrainer, DiffusionTrainer, PhaseName, RunOutcome, RunRecord, StopSignal, TrainConfig,
+    TrainEvent, Trainer, optim_sidecar_path, read_history, read_metadata,
 };
 use std::path::{Path, PathBuf};
 
@@ -803,7 +803,162 @@ fn a_run_resumed_twice_matches_the_uninterrupted_run() {
     );
 }
 
-/// The other half of the test above, which a trainer that drew the same values
+/// Runs `trainer` and raises the stop signal from the event `when` picks.
+fn run_stopping(
+    trainer: &mut dyn Trainer,
+    config: &TrainConfig,
+    when: impl Fn(&TrainEvent) -> bool,
+) -> (RunOutcome, Vec<TrainEvent>) {
+    let stop = StopSignal::new();
+    let mut events = Vec::new();
+    let outcome = trainer
+        .run(config, &stop, &mut |event| {
+            if when(&event) {
+                stop.request();
+            }
+            events.push(event);
+        })
+        .expect("a stop is not a failure");
+    (outcome, events)
+}
+
+fn at_step(n: u64) -> impl Fn(&TrainEvent) -> bool {
+    move |event| matches!(event, TrainEvent::Step { step, .. } if *step == n)
+}
+
+fn step_losses(events: &[TrainEvent]) -> Vec<(u64, f32)> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            TrainEvent::Step { step, loss, .. } => Some((*step, *loss)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Stopping loses nothing: the run writes a checkpoint for the step it reached,
+/// and resuming from it gives the losses and weights of a run left alone.
+#[test]
+fn a_stopped_run_resumes_to_the_uninterrupted_result() {
+    let _lock = TRAIN_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let out = TempDir::new("stop-resume");
+    let dataset = staged_dataset(&out);
+    let never = |_: &TrainEvent| false;
+
+    let whole_cfg = config(out.0.join("whole"), dataset.clone(), 5);
+    let (whole, whole_events) = run_stopping(&mut DiffusionTrainer, &whole_cfg, never);
+    let RunOutcome::Finished(whole_adapter) = whole else {
+        panic!("nobody asked this run to stop: {whole:?}");
+    };
+
+    let dir = out.0.join("stopped");
+    let mut cfg = config(dir.clone(), dataset, 5);
+    let (outcome, first) = run_stopping(&mut DiffusionTrainer, &cfg, at_step(2));
+    let checkpoint = dir.join("checkpoint-2.safetensors");
+    assert_eq!(
+        outcome,
+        RunOutcome::Stopped {
+            step: 2,
+            checkpoint: Some(checkpoint.clone()),
+        }
+    );
+    assert!(
+        matches!(first.last(), Some(TrainEvent::Stopped { step: 2, checkpoint: Some(c) }) if *c == checkpoint),
+        "{:?}",
+        first.last()
+    );
+    assert!(checkpoint.is_file() && optim_sidecar_path(&checkpoint).is_file());
+    assert!(!dir.join("krea2-lora.safetensors").exists());
+
+    cfg.resume.from = Some(checkpoint);
+    let (outcome, second) = run_stopping(&mut DiffusionTrainer, &cfg, never);
+    let RunOutcome::Finished(adapter) = outcome else {
+        panic!("the resumed run finishes: {outcome:?}");
+    };
+    assert_eq!(
+        [step_losses(&first), step_losses(&second)].concat(),
+        step_losses(&whole_events)
+    );
+    assert_eq!(
+        tensor_f32(&adapter, PROBE),
+        tensor_f32(&whole_adapter, PROBE)
+    );
+}
+
+/// The dataset encode can take minutes, so a stop must not wait for step 1.
+#[test]
+fn a_stop_during_setup_ends_the_run_before_it_trains() {
+    let _lock = TRAIN_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let out = TempDir::new("stop-setup");
+    let dataset = staged_dataset(&out);
+    let cfg = config(out.0.join("out"), dataset, 3);
+    for phase in [PhaseName::Encode, PhaseName::Inject] {
+        let (outcome, events) = run_stopping(
+            &mut DiffusionTrainer,
+            &cfg,
+            |event| matches!(event, TrainEvent::Phase { name, .. } if *name == phase),
+        );
+        assert_eq!(
+            outcome,
+            RunOutcome::Stopped {
+                step: 0,
+                checkpoint: None,
+            },
+            "{phase:?}"
+        );
+        assert!(step_losses(&events).is_empty(), "{phase:?}");
+        assert!(matches!(events.last(), Some(TrainEvent::Stopped { .. })));
+    }
+    // It left nothing that blocks a plain rerun.
+    assert_eq!(run(&cfg).0, vec![1, 2, 3]);
+}
+
+/// A request that arrives during the last step changes nothing: the work is
+/// done, so the run finishes.
+#[test]
+fn a_stop_during_the_last_step_still_finishes() {
+    let _lock = TRAIN_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let out = TempDir::new("stop-last");
+    let dataset = staged_dataset(&out);
+    let cfg = config(out.0.join("out"), dataset, 2);
+    let (outcome, events) = run_stopping(&mut DiffusionTrainer, &cfg, at_step(2));
+    assert!(matches!(outcome, RunOutcome::Finished(_)), "{outcome:?}");
+    assert!(matches!(events.last(), Some(TrainEvent::Finished { .. })));
+}
+
+#[test]
+fn the_demo_trainer_stops_with_a_checkpoint() {
+    let _lock = TRAIN_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let out = TempDir::new("stop-demo");
+    for task in [TaskKind::Classification, TaskKind::FlowMatching] {
+        let dir = out.0.join(format!("{task:?}"));
+        let mut cfg = config(dir.clone(), out.0.clone(), 5);
+        cfg.model.base = "synthetic".into();
+        cfg.task = task;
+        let (outcome, _) = run_stopping(&mut BurnTrainer, &cfg, at_step(2));
+        let checkpoint = dir.join("checkpoint-2.safetensors");
+        assert!(checkpoint.is_file(), "{task:?}");
+        assert_eq!(
+            outcome,
+            RunOutcome::Stopped {
+                step: 2,
+                checkpoint: Some(checkpoint),
+            },
+            "{task:?}"
+        );
+    }
+}
+
+/// The other half of `a_run_resumed_twice_matches_the_uninterrupted_run`, which
+/// a trainer that drew the same values
 /// at every step would also pass. A learning rate too small to move the weights
 /// leaves the draws as the only difference between two steps on one batch.
 #[test]

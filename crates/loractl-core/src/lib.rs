@@ -98,6 +98,7 @@ pub mod qwen_vae;
 pub mod resume;
 pub mod sample;
 pub mod schedule;
+pub mod stop;
 pub mod tag_dropout;
 pub mod train;
 pub mod training_adapter;
@@ -121,6 +122,7 @@ pub use model::LoraMlp;
 pub use qwen_vae::{QwenVae, QwenVaeConfig};
 pub use qwen3vl::{Qwen3VlConditioner, Qwen3VlConfig, Qwen3VlEncoder};
 pub use resume::{ResumePlan, ResumeProvenance, optim_sidecar_path, plan_resume};
+pub use stop::{RunOutcome, StopSignal};
 pub use train::{MockTrainer, Trainer, is_builtin_demo_base, select_trainer};
 
 // Re-exported so `loractl-cli` can name the inference device

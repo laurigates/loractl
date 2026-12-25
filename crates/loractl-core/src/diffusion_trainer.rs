@@ -90,8 +90,9 @@ use crate::mmdit::{BaseLinear, Mmdit, MmditConfig, krea2_positions, patchify};
 use crate::quant::{quant_value, quantize_linear_weight_chunked};
 use crate::qwen_vae::{QwenVae, QwenVaeConfig};
 use crate::qwen3vl::{Qwen3VlConditioner, Qwen3VlConfig, Qwen3VlEncoder};
+use crate::stop::{RunOutcome, StopSignal, StoppedInSetup};
 use crate::tag_dropout::CaptionPolicy;
-use crate::train::Trainer;
+use crate::train::{Trainer, stopped};
 use anyhow::{Context, Result, anyhow, bail};
 use burn::module::{Module, Param};
 use burn::optim::GradientsParams;
@@ -412,13 +413,18 @@ impl Trainer for DiffusionTrainer {
         Ok(())
     }
 
-    fn train(&mut self, config: &TrainConfig, sink: &mut dyn FnMut(TrainEvent)) -> Result<PathBuf> {
+    fn run(
+        &mut self,
+        config: &TrainConfig,
+        stop: &StopSignal,
+        sink: &mut dyn FnMut(TrainEvent),
+    ) -> Result<RunOutcome> {
         let watch = DeviceWatch::start();
         let mut last_checkpoint = None;
         // A device panic inside a blocking read also panics this thread, so the
         // unwind is caught here to report it like any other device failure.
         let outcome = catch_unwind(AssertUnwindSafe(|| {
-            self.run(config, &watch, &mut |event| {
+            self.run_job(config, stop, &watch, &mut |event| {
                 if let TrainEvent::Checkpoint { path, .. } = &event {
                     last_checkpoint = Some(path.clone());
                 }
@@ -434,7 +440,7 @@ impl Trainer for DiffusionTrainer {
         match (outcome, failure) {
             // Every file was written after a device check, so a failure seen
             // after the last check reached none of them.
-            (Ok(Ok(adapter)), _) => Ok(adapter),
+            (Ok(Ok(outcome)), _) => Ok(outcome),
             (Ok(Err(err)), Some(failure)) => {
                 Err(err.context(explain(&failure, config, last_checkpoint.as_deref())))
             }
@@ -450,12 +456,13 @@ impl Trainer for DiffusionTrainer {
 }
 
 impl DiffusionTrainer {
-    fn run(
+    fn run_job(
         &mut self,
         config: &TrainConfig,
+        stop: &StopSignal,
         watch: &DeviceWatch,
         sink: &mut dyn FnMut(TrainEvent),
-    ) -> Result<PathBuf> {
+    ) -> Result<RunOutcome> {
         // Validate before any backend work, identically on every backend.
         self.validate(config)?;
 
@@ -523,12 +530,20 @@ impl DiffusionTrainer {
         // kernels corrupted sequential encoder outputs progressively (clean
         // → ~1e32 magnitudes → NaN across identical calls). The cache makes
         // this a one-time cost per dataset.
-        encode_phase(config, crate::compute::cpu_device(), sink)?;
+        let encoded = encode_phase(config, crate::compute::cpu_device(), stop, sink)
+            .and_then(|()| stop.check_setup());
+        if let Err(err) = encoded {
+            if err.is::<StoppedInSetup>() {
+                let step = plan.as_ref().map_or(0, |plan| plan.start_step() - 1);
+                return Ok(stopped(step, None, sink));
+            }
+            return Err(err);
+        }
 
         // Again, because another run in this process may have used the device
         // at another precision during the encode.
         let device = crate::compute::resolve_device(&config.compute)?;
-        dispatch_checkpointing(config, watch, device.autodiff(), sink)
+        dispatch_checkpointing(config, stop, watch, device.autodiff(), sink)
     }
 }
 
@@ -544,6 +559,7 @@ impl DiffusionTrainer {
 fn encode_phase(
     config: &TrainConfig,
     device: Device,
+    stop: &StopSignal,
     sink: &mut dyn FnMut(TrainEvent),
 ) -> Result<()> {
     let base = PathBuf::from(&config.model.base);
@@ -615,6 +631,7 @@ fn encode_phase(
         &fingerprint,
         &device,
         |image| {
+            stop.check_setup()?;
             if vae.is_none() {
                 // Before the VAE load below — see `ensure_tokenizer`.
                 ensure_tokenizer()?;
@@ -649,6 +666,7 @@ fn encode_phase(
             Ok(vae.as_ref().expect("just initialized").encode(image))
         },
         |caption| {
+            stop.check_setup()?;
             if conditioner.is_none() {
                 // Before the encoder load below — see `ensure_tokenizer`.
                 let tokenizer_path = ensure_tokenizer()?;
@@ -851,10 +869,11 @@ fn emit_counted(
 /// models fit either way.)
 fn dispatch_checkpointing(
     config: &TrainConfig,
+    stop: &StopSignal,
     watch: &DeviceWatch,
     device: Device,
     sink: &mut dyn FnMut(TrainEvent),
-) -> Result<PathBuf> {
+) -> Result<RunOutcome> {
     if config.compute.grad_checkpointing {
         sink(TrainEvent::Warning {
             message: "block-level gradient checkpointing enabled: block inputs stored, \
@@ -862,7 +881,7 @@ fn dispatch_checkpointing(
                 .into(),
         });
     }
-    run_diffusion(config, watch, device, sink)
+    run_diffusion(config, stop, watch, device, sink)
 }
 
 /// The adapter that gives every loaded param the device's working float dtype.
@@ -1580,10 +1599,11 @@ fn tag_dropout_note(config: &crate::config::DatasetConfig) -> String {
 /// [`encode_phase`] populated, load the MMDiT, and train the injected LoRA.
 fn run_diffusion(
     config: &TrainConfig,
+    stop: &StopSignal,
     watch: &DeviceWatch,
     device: Device,
     sink: &mut dyn FnMut(TrainEvent),
-) -> Result<PathBuf> {
+) -> Result<RunOutcome> {
     // Seeds the adapter init and LoRA dropout. Timesteps and noise come from
     // `crate::draws`, which is keyed by the step.
     device.seed(config.seed);
@@ -1887,6 +1907,10 @@ fn run_diffusion(
 
     check_device(watch, &device, "loading the model")?;
 
+    if start_step <= total && stop.is_requested() {
+        return Ok(stopped(start_step - 1, None, sink));
+    }
+
     for step in start_step..=total {
         // #212: the scheduled rate for this GLOBAL step. Pure in `(step, total)`,
         // so a resumed run (which starts at `plan.start_step()`) is already on
@@ -2074,7 +2098,12 @@ fn run_diffusion(
         watch.inject_update_failure(step);
         crate::probe::phase("STEP_END", step);
 
-        if checkpoint_every > 0 && step % checkpoint_every == 0 && step != total {
+        // The final step is written after the loop, stop or no stop. A run that
+        // skipped every update has no progress to keep.
+        let stopping = step < total && stop.is_requested();
+        let scheduled = checkpoint_every > 0 && step % checkpoint_every == 0 && step != total;
+        let mut written = None;
+        if scheduled || (stopping && updates_applied > 0) {
             check_device(watch, &device, &format!("step {step}"))?;
             check_optimizer_state(&optim, &set, step, &config.compute)?;
             let path = config
@@ -2096,7 +2125,15 @@ fn run_diffusion(
                 &device,
             )
             .with_context(|| format!("writing checkpoint at step {step}"))?;
-            sink(TrainEvent::Checkpoint { step, path });
+            sink(TrainEvent::Checkpoint {
+                step,
+                path: path.clone(),
+            });
+            written = Some(path);
+        }
+        if stopping {
+            let checkpoint = written.filter(|_| updates_applied > 0);
+            return Ok(stopped(step, checkpoint, sink));
         }
     }
 
@@ -2159,7 +2196,7 @@ fn run_diffusion(
     sink(TrainEvent::Finished {
         adapter_path: adapter_path.clone(),
     });
-    Ok(adapter_path)
+    Ok(RunOutcome::Finished(adapter_path))
 }
 
 #[cfg(test)]
@@ -2372,7 +2409,8 @@ mod tests {
             },
             ..Default::default()
         };
-        encode_phase(&config, cpu_device(), &mut |_| {}).expect("the tiny fixture encodes offline");
+        encode_phase(&config, cpu_device(), &StopSignal::new(), &mut |_| {})
+            .expect("the tiny fixture encodes offline");
 
         // The pre-#163 shape: the template's two leading positions still in
         // the stack. Rank 4, right dtype, wrong length.
@@ -2396,7 +2434,7 @@ mod tests {
         )
         .unwrap();
 
-        let err = encode_phase(&config, cpu_device(), &mut |_| {})
+        let err = encode_phase(&config, cpu_device(), &StopSignal::new(), &mut |_| {})
             .expect_err("a 18-position stack cannot serve a 16-position run");
         let msg = format!("{err:#}");
         assert!(msg.contains("18 positions"), "{msg}");
@@ -2464,8 +2502,10 @@ mod tests {
         };
 
         let mut events: Vec<TrainEvent> = Vec::new();
-        let err = encode_phase(&config, cpu_device(), &mut |e| events.push(e))
-            .expect_err("there is no model to encode with");
+        let err = encode_phase(&config, cpu_device(), &StopSignal::new(), &mut |e| {
+            events.push(e)
+        })
+        .expect_err("there is no model to encode with");
         // Named so a future refactor that makes this Ok(()) — and quietly stops
         // exercising the callers' assertions — fails here instead.
         assert!(

@@ -24,7 +24,9 @@ anchors:
       wire as sibling fields rather than a nested object — the bundling exists to make a
       `total` without a `done` unrepresentable in Rust, not to change the JSON. Trainers
       report by calling a sink with these values and must not render or write to
-      stdout/stderr themselves.
+      stdout/stderr themselves. `Trainer::run` also takes a `StopSignal`, which it reads
+      between steps: a stopped run writes a checkpoint and ends with `Stopped` instead of
+      `Finished`. `train` is `run` for a caller that never stops it.
     at:
       - crates/loractl-core/src/event.rs > TrainEvent
       - crates/loractl-core/src/train.rs > Trainer
@@ -43,7 +45,7 @@ the CLI as an `indicatif` progress bar, `loractl-api` as JSON/SSE. This is what 
 "a GUI can be built separately" real.
 
 `Trainer::validate` answers whether a trainer would refuse a config, from the config
-alone. `train` calls it first, and the API calls it to reply `400` before a run exists.
+alone. `run` calls it first, and the API calls it to reply `400` before a run exists.
 
 Adding a trainer means a new `impl Trainer` in core plus an arm in `select_trainer` —
 nothing in the CLI or the API changes. If a new trainer forces front-end edits beyond

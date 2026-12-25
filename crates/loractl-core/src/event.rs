@@ -96,6 +96,18 @@ pub enum TrainEvent {
         message: String,
     },
 
+    /// Emitted once, instead of [`Finished`](TrainEvent::Finished), when the
+    /// run ended early because it was asked to
+    /// ([`StopSignal`](crate::StopSignal)).
+    Stopped {
+        /// The last completed step, counted over the whole training. 0 when
+        /// none has run.
+        step: u64,
+        /// The checkpoint that holds this run's progress, or `None` (`null` on
+        /// the wire) when the run applied no update.
+        checkpoint: Option<PathBuf>,
+    },
+
     /// Emitted once when the run completes; carries the final adapter path.
     Finished {
         /// Path of the final trained adapter written to disk.

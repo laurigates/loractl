@@ -9,18 +9,18 @@ use crate::burn_trainer::BurnTrainer;
 use crate::config::TrainConfig;
 use crate::diffusion_trainer::DiffusionTrainer;
 use crate::event::TrainEvent;
-use anyhow::Result;
+use crate::stop::{RunOutcome, StopSignal};
+use anyhow::{Result, bail};
 use std::path::PathBuf;
 
 /// A training backend.
 ///
 /// Implementors run the job described by `config` and report progress by
 /// calling `sink` with [`TrainEvent`]s. They must not render progress or
-/// write to stdout/stderr themselves — that's the caller's job. The returned
-/// path is the final adapter written to disk.
+/// write to stdout/stderr themselves — that's the caller's job.
 pub trait Trainer {
     /// Reject a `config` this trainer would refuse, from the config alone:
-    /// no file is opened and no event is emitted. [`train`](Self::train) makes
+    /// no file is opened and no event is emitted. [`run`](Self::run) makes
     /// the same check first; a front-end calls it to answer a bad config
     /// before it starts a run. The default checks the numeric values
     /// ([`TrainConfig::validate`]).
@@ -29,10 +29,30 @@ pub trait Trainer {
     }
 
     /// Runs the job described by `config`, reporting progress by calling
-    /// `sink` with [`TrainEvent`]s, and returns the path of the final adapter
-    /// written to disk. Implementors must not render or write to
+    /// `sink` with [`TrainEvent`]s. Implementors must not render or write to
     /// stdout/stderr — surfacing events is the caller's responsibility.
-    fn train(&mut self, config: &TrainConfig, sink: &mut dyn FnMut(TrainEvent)) -> Result<PathBuf>;
+    ///
+    /// Once `stop` is raised, the run ends after the step in progress: it
+    /// writes a checkpoint, emits [`TrainEvent::Stopped`] and returns
+    /// [`RunOutcome::Stopped`]. A request that arrives during the last step
+    /// changes nothing, and the run finishes.
+    fn run(
+        &mut self,
+        config: &TrainConfig,
+        stop: &StopSignal,
+        sink: &mut dyn FnMut(TrainEvent),
+    ) -> Result<RunOutcome>;
+
+    /// [`run`](Self::run) for a caller that never stops the run. Returns the
+    /// path of the final adapter.
+    fn train(&mut self, config: &TrainConfig, sink: &mut dyn FnMut(TrainEvent)) -> Result<PathBuf> {
+        match self.run(config, &StopSignal::new(), sink)? {
+            RunOutcome::Finished(adapter_path) => Ok(adapter_path),
+            RunOutcome::Stopped { step, .. } => {
+                bail!("the trainer stopped after step {step} without being asked to")
+            }
+        }
+    }
 }
 
 /// Picks the concrete trainer for a run from `model.base` — the single
@@ -70,6 +90,19 @@ pub fn is_builtin_demo_base(base: &str) -> bool {
     matches!(base, "synthetic" | "mnist")
 }
 
+/// Report an early stop: the event and the matching outcome.
+pub(crate) fn stopped(
+    step: u64,
+    checkpoint: Option<PathBuf>,
+    sink: &mut dyn FnMut(TrainEvent),
+) -> RunOutcome {
+    sink(TrainEvent::Stopped {
+        step,
+        checkpoint: checkpoint.clone(),
+    });
+    RunOutcome::Stopped { step, checkpoint }
+}
+
 /// A stand-in trainer that exercises the event pipeline without any ML.
 ///
 /// It runs the configured number of steps, emits a smoothly decaying
@@ -79,7 +112,12 @@ pub fn is_builtin_demo_base(base: &str) -> bool {
 pub struct MockTrainer;
 
 impl Trainer for MockTrainer {
-    fn train(&mut self, config: &TrainConfig, sink: &mut dyn FnMut(TrainEvent)) -> Result<PathBuf> {
+    fn run(
+        &mut self,
+        config: &TrainConfig,
+        stop: &StopSignal,
+        sink: &mut dyn FnMut(TrainEvent),
+    ) -> Result<RunOutcome> {
         self.validate(config)?;
         let total = config.steps.max(1);
         sink(TrainEvent::Started { total_steps: total });
@@ -96,12 +134,19 @@ impl Trainer for MockTrainer {
                 lr: config.optim.lr_at(step, total),
             });
 
-            if checkpoint_every > 0 && step % checkpoint_every == 0 {
+            let stopping = step < total && stop.is_requested();
+            if stopping || (checkpoint_every > 0 && step % checkpoint_every == 0) {
                 let path = config
                     .output
                     .dir
                     .join(format!("checkpoint-{step}.safetensors"));
-                sink(TrainEvent::Checkpoint { step, path });
+                sink(TrainEvent::Checkpoint {
+                    step,
+                    path: path.clone(),
+                });
+                if stopping {
+                    return Ok(stopped(step, Some(path), sink));
+                }
             }
         }
 
@@ -112,6 +157,6 @@ impl Trainer for MockTrainer {
         sink(TrainEvent::Finished {
             adapter_path: adapter_path.clone(),
         });
-        Ok(adapter_path)
+        Ok(RunOutcome::Finished(adapter_path))
     }
 }
