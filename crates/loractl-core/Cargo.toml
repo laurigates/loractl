@@ -63,7 +63,7 @@ serde_json.workspace = true
 # a 0.x crate would add a second copy to the tree. Move it together with burn.
 # `regex` is a 1.x range burn-store accepts, so it tracks latest without a
 # duplicate.
-regex = "=1.13.1"
+regex = "=1.13.2"
 safetensors = "=0.8.0"
 # Qwen3-VL caption conditioning (M10, #21): loads the HF `tokenizer.json`
 # shipped with Krea-2-Raw so `Qwen3VlConditioner` can tokenize captions
@@ -96,7 +96,7 @@ rayon.workspace = true
 # contains sha2 0.10, so nothing holds this pin at 0.10.x any more.
 # The fetch is lazy — a run with a local tokenizer never touches the network,
 # so offline CI is unaffected.
-ureq = { version = "=3.4.2", default-features = false, features = ["rustls"] }
+ureq = { version = "=3.6.0", default-features = false, features = ["rustls"] }
 sha2 = "=0.10.9"
 # Not used directly: holds cubecl-cuda's LLVM binding. pliron-llvm 0.19 (under
 # cubecl 0.11) does not compile against llvm-sys 231.0.6, which hides functions

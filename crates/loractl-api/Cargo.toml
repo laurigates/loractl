@@ -36,7 +36,7 @@ futures-core = "=0.3.34"
 # Constant-time token compare for the bearer-auth gate (#62) — already in the
 # resolved tree (and in deny.toml's license allow-list) via burn's deps.
 subtle = "=2.6.1"
-tracing-subscriber = { version = "=0.3.23", features = ["env-filter"] }
+tracing-subscriber = { version = "=0.3.24", features = ["env-filter"] }
 
 [dev-dependencies]
 tower = { version = "=0.5.3", features = ["util"] }
