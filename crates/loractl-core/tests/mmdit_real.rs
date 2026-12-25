@@ -23,7 +23,7 @@ mod common;
 use burn::tensor::{Tensor, TensorData};
 use common::{cosine, max_abs_diff};
 use loractl_core::cpu_device;
-use loractl_core::mmdit::{Mmdit, MmditConfig};
+use loractl_core::mmdit::{Mmdit, MmditConfig, Positions};
 use serde::Deserialize;
 use std::path::Path;
 
@@ -124,11 +124,7 @@ fn real_mmdit_truncated_forward_matches_krea2_golden() {
     .reshape([c[0], c[1], c[2], c[3]]);
     let t = Tensor::<1>::from_data(TensorData::new(golden.t.clone(), [golden.t.len()]), &device);
     let p = &golden.pos_shape;
-    let pos = Tensor::<1>::from_data(
-        TensorData::new(golden.pos.clone(), [golden.pos.len()]),
-        &device,
-    )
-    .reshape([p[0], p[1], p[2]]);
+    let pos = Positions::new(golden.pos.clone(), [p[0], p[1]]);
     let mut mask: Vec<f32> = golden.txtmask.iter().map(|&m| m as f32).collect();
     let txtmask: Vec<f32> = mask.clone();
     mask.extend(std::iter::repeat_n(1.0f32, s[1]));

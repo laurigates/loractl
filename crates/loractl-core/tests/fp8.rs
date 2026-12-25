@@ -16,7 +16,7 @@ use burn_store::burn_pack::Tensor as PackTensor;
 use loractl_core::cpu_device;
 use loractl_core::diffusion_trainer::load_fp8_module;
 use loractl_core::fp8::{e4m3fn_lut, is_fp8_checkpoint, load_fp8_snapshots};
-use loractl_core::mmdit::{Mmdit, MmditConfig};
+use loractl_core::mmdit::{Mmdit, MmditConfig, Positions};
 use safetensors::SafeTensors;
 use safetensors::tensor::{Dtype, View};
 use serde::Deserialize;
@@ -779,8 +779,7 @@ fn fp8_and_dequant_twin_paths_agree() {
     for i in 0..imglen {
         pos.extend([0.0, (i / 2) as f32, (i % 2) as f32]);
     }
-    let pos = Tensor::<1>::from_data(TensorData::new(pos, [(txtlen + imglen) * 3]), &device)
-        .reshape([1, txtlen + imglen, 3]);
+    let pos = Positions::new(pos, [1, txtlen + imglen]);
     let mask = Tensor::<2>::ones([1, txtlen + imglen], &device);
 
     let out_fp8 = fp8_model.forward(

@@ -57,7 +57,7 @@ use burn::optim::GradientsParams;
 use burn::tensor::{Tensor, TensorReadError};
 
 use crate::adapters::LoraAdapters;
-use crate::mmdit::{Mmdit, RopeTables};
+use crate::mmdit::{Mmdit, Positions, RopeTables};
 
 /// One block-checkpointed training step: forward capture + head loss +
 /// reverse per-block sweep. Returns the (unscaled) loss value and the
@@ -82,7 +82,7 @@ pub fn checkpointed_step(
     img: Tensor<3>,
     context: Tensor<4>,
     t: Tensor<1>,
-    pos: Tensor<3>,
+    pos: Positions,
     mask: Tensor<2>,
     target: Tensor<3>,
     loss_scale: f32,

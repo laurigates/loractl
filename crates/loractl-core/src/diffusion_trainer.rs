@@ -84,6 +84,7 @@ use crate::event::{PhaseCounters, PhaseName, TrainEvent};
 use crate::export::{ExportFormat, export_adapters_checked, import_adapters};
 use crate::flow::{interpolate, resolve_shift, velocity_target};
 use crate::fp8::WeightFile;
+use crate::loss_scale::LossScale;
 use crate::metadata::LoraMetadata;
 use crate::mmdit::{BaseLinear, Mmdit, MmditConfig, krea2_positions, patchify};
 use crate::quant::{quant_value, quantize_linear_weight_chunked};
@@ -264,26 +265,6 @@ fn resolve_tokenizer(model: &ModelConfig, base: &Path) -> Result<PathBuf> {
          base) and fetching the Qwen3-VL tokenizer failed",
     )
 }
-
-/// Dynamic loss scaling (see the optimizer step). The initial factor lifts
-/// f16 gradients out of underflow across the 28-block backward; on
-/// non-finite gradients the step is skipped and the scale halves, and after
-/// [`SCALE_GROWTH_INTERVAL`] consecutive clean steps it doubles again —
-/// the standard mixed-precision sawtooth. Both directions were observed on
-/// the real model: at S=1 gradients underflow to exactly zero (adapters
-/// never train), and a static S=16384 overflowed around step 13 as the
-/// growing LoRA path amplified early-layer gradients past f16's max.
-const INITIAL_LOSS_SCALE: f32 = 16384.0;
-/// Ceiling/floor for the dynamic scale.
-const MAX_LOSS_SCALE: f32 = 65536.0;
-/// See [`INITIAL_LOSS_SCALE`].
-const MIN_LOSS_SCALE: f32 = 1.0;
-/// Consecutive skipped updates at [`MIN_LOSS_SCALE`] that end the run. Above the
-/// floor a skip lowers the scale and may cure the next step; at the floor there
-/// is nothing left to lower.
-const MAX_SKIPS_AT_MIN_SCALE: u32 = 10;
-/// Clean steps before the scale doubles.
-const SCALE_GROWTH_INTERVAL: u32 = 50;
 
 /// The cache fingerprint for a variant's encoder outputs. The `enc32`
 /// marker records that the encode phase ran in f32 — caches produced by the
@@ -1858,9 +1839,7 @@ fn run_diffusion(
     };
 
     let mut optim = lora_adamw(config.optim.weight_decay as f32);
-    let mut loss_scale = INITIAL_LOSS_SCALE;
-    let mut clean_streak = 0u32;
-    let mut skips_at_min_scale = 0u32;
+    let mut loss_scale = LossScale::new();
     let mut updates_applied = 0u64;
     let checkpoint_every = config.output.checkpoint_every;
 
@@ -1875,8 +1854,7 @@ fn run_diffusion(
                         format!("restoring optimizer state from {}", sidecar.display())
                     })?;
                 optim = next;
-                loss_scale = restored.loss_scale;
-                clean_streak = restored.clean_streak;
+                loss_scale = LossScale::resumed(restored.loss_scale, restored.clean_streak);
                 Some(restored)
             }
             None => None,
@@ -1960,7 +1938,7 @@ fn run_diffusion(
         // Token layout: text first, image tokens on the patch grid.
         let img_tokens = patchify(xt, patch);
         let txt_len = batch.conditioning.dims()[1];
-        let pos = krea2_positions(txt_len, gh, gw, b, &device);
+        let pos = krea2_positions(txt_len, gh, gw, b);
         let mask = crate::compute::cat(
             vec![
                 batch.mask.clone().float(),
@@ -1984,10 +1962,10 @@ fn run_diffusion(
                 img_tokens.inner(),
                 batch.conditioning.clone().inner(),
                 t.inner(),
-                pos.inner(),
+                pos,
                 mask.inner(),
                 target.inner(),
-                loss_scale,
+                loss_scale.scale(),
             );
             watch.check().with_context(|| format!("step {step}"))?;
             let (loss_value, grads) = checked_read(stepped, "the loss", step)?;
@@ -2035,7 +2013,7 @@ fn run_diffusion(
             // update is scale-invariant (m̂ and √v̂ both carry S, which cancels),
             // so scaling needs no un-scaling step and is a numeric no-op on f32
             // backends — it purely keeps f16 gradients representable.
-            let scaled = loss * loss_scale;
+            let scaled = loss * loss_scale.scale();
             crate::probe::phase("BACKWARD_START", step);
             let raw_grads = scaled.backward();
             crate::probe::phase("BACKWARD_END", step);
@@ -2075,26 +2053,18 @@ fn run_diffusion(
         if grads_finite {
             set = optim.step(lr, set, grads);
             updates_applied += 1;
-            skips_at_min_scale = 0;
-            clean_streak += 1;
-            if clean_streak >= SCALE_GROWTH_INTERVAL && loss_scale < MAX_LOSS_SCALE {
-                loss_scale = (loss_scale * 2.0).min(MAX_LOSS_SCALE);
-                clean_streak = 0;
-            }
+            loss_scale.applied();
         } else {
-            clean_streak = 0;
-            if loss_scale <= MIN_LOSS_SCALE {
-                skips_at_min_scale += 1;
-            }
-            loss_scale = (loss_scale / 2.0).max(MIN_LOSS_SCALE);
+            loss_scale.skipped();
             sink(TrainEvent::Warning {
-                message: skipped_update_message(step, loss_scale, &config.compute),
+                message: skipped_update_message(step, loss_scale.scale(), &config.compute),
             });
-            if skips_at_min_scale >= MAX_SKIPS_AT_MIN_SCALE {
+            if let Some(skips) = loss_scale.exhausted() {
                 bail!(
-                    "step {step}: the last {skips_at_min_scale} updates were skipped for \
+                    "step {step}: the last {skips} updates were skipped for \
                      non-finite gradients with the loss scale already at its minimum \
-                     ({MIN_LOSS_SCALE}), so the run cannot recover. {}",
+                     ({}), so the run cannot recover. {}",
+                    crate::loss_scale::MIN,
                     non_finite_advice(&config.compute)
                 );
             }
@@ -2117,8 +2087,8 @@ fn run_diffusion(
                 &metadata_for(step, false),
                 crate::resume::OptimProgress {
                     steps_done: step,
-                    loss_scale,
-                    clean_streak,
+                    loss_scale: loss_scale.scale(),
+                    clean_streak: loss_scale.clean_streak(),
                     started_at,
                 },
                 &path,
@@ -2156,8 +2126,8 @@ fn run_diffusion(
             &final_metadata,
             crate::resume::OptimProgress {
                 steps_done,
-                loss_scale,
-                clean_streak,
+                loss_scale: loss_scale.scale(),
+                clean_streak: loss_scale.clean_streak(),
                 started_at,
             },
             path,

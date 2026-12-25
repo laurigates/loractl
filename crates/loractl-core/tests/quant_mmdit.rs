@@ -29,7 +29,7 @@ use common::cosine;
 use loractl_core::adapters::LoraAdapters;
 use loractl_core::cpu_device;
 use loractl_core::lora::LoraDelta;
-use loractl_core::mmdit::{Mmdit, MmditConfig, krea2_positions};
+use loractl_core::mmdit::{Mmdit, MmditConfig, Positions, krea2_positions};
 
 /// Max abs deviation of the quantized forward from the plain one, normalized
 /// by the plain output's peak magnitude. A correct int8 forward drifts a few
@@ -74,7 +74,7 @@ fn flatten<const D: usize>(t: Tensor<D>) -> Vec<f32> {
 fn inputs(
     cfg: &MmditConfig,
     device: &Device,
-) -> (Tensor<3>, Tensor<4>, Tensor<1>, Tensor<3>, Tensor<2>) {
+) -> (Tensor<3>, Tensor<4>, Tensor<1>, Positions, Tensor<2>) {
     let b = 1;
     let txtlen = 3;
     let (gh, gw) = (2, 2);
@@ -84,7 +84,7 @@ fn inputs(
     let img = seq::<3>([b, img_tokens, img_dim], 0.1, device);
     let context = seq::<4>([b, txtlen, cfg.txtlayers, cfg.txtdim], 0.7, device);
     let t = seq::<1>([b], 0.3, device);
-    let pos = krea2_positions(txtlen, gh, gw, b, device);
+    let pos = krea2_positions(txtlen, gh, gw, b);
     let mask = Tensor::<2>::ones([b, txtlen + img_tokens], device);
     (img, context, t, pos, mask)
 }

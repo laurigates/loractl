@@ -171,7 +171,7 @@ fn the_mmdit_ignores_conditioning_at_padded_positions() {
             img.clone(),
             cond,
             Tensor::from_data(TensorData::from([0.5f32]), &device),
-            krea2_positions(MAX_LENGTH, gh, gw, 1, &device),
+            krea2_positions(MAX_LENGTH, gh, gw, 1),
             mask.clone(),
         ))
     };

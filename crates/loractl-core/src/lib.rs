@@ -87,6 +87,7 @@ pub mod gpt2;
 pub mod hf;
 pub mod history;
 pub mod lora;
+mod loss_scale;
 pub mod metadata;
 pub mod mmdit;
 pub mod model;
