@@ -30,10 +30,10 @@ anchors:
     at:
       - crates/loractl-core/src/event.rs > TrainEvent
       - crates/loractl-core/src/train.rs > Trainer
-    hash: 2:4c212d251c4c
+    hash: 2:4abfc4eee787
     id: c_18c63b4af5b5f2480007
-    verified_at: 2026-12-22T17:13:08Z
-    verified_commit: 6129ed1bdc15492f498d58c4a6275b6826bb3c58
+    verified_at: 2026-12-25T18:48:11Z
+    verified_commit: 5a4b18f3cec6938faa579a19174bc13e8e1d52fe
 refs: []
 ---
 
