@@ -349,17 +349,62 @@ pub struct RopeTables {
     pub sin: Tensor<3>,
 }
 
-/// Build [`RopeTables`] from positions `[b, l, 3]` for a head dim split
-/// across [`MmditConfig::rope_axes`].
-pub fn rope_tables(pos: Tensor<3>, head_dim: usize, theta: f64, device: &Device) -> RopeTables {
-    let [b, l, three] = pos.dims();
-    assert_eq!(three, 3, "positions carry 3 axes");
+/// The 3-axis token positions `[b, l, 3]` of a combined text+image sequence.
+///
+/// They stay in host memory: [`rope_tables`] is their only consumer and
+/// computes on the host, so a device tensor would have to be read back in every
+/// forward, where a failed allocation could only panic (#311).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Positions {
+    values: Vec<f32>,
+    batch: usize,
+    len: usize,
+}
+
+impl Positions {
+    /// Wrap row-major `[batch, len, 3]` values.
+    ///
+    /// # Panics
+    ///
+    /// If `values` does not hold `batch * len * 3` elements.
+    pub fn new(values: Vec<f32>, [batch, len]: [usize; 2]) -> Self {
+        assert_eq!(
+            values.len(),
+            batch * len * 3,
+            "positions for [{batch}, {len}, 3]"
+        );
+        Self { values, batch, len }
+    }
+
+    /// `[batch, len, 3]`.
+    pub fn dims(&self) -> [usize; 3] {
+        [self.batch, self.len, 3]
+    }
+
+    /// The row-major values.
+    pub fn values(&self) -> &[f32] {
+        &self.values
+    }
+
+    /// Append `extra` tokens at the origin to every row.
+    fn pad(self, extra: usize) -> Self {
+        let len = self.len + extra;
+        let mut values = Vec::with_capacity(self.batch * len * 3);
+        for row in 0..self.batch {
+            let start = row * self.len * 3;
+            values.extend_from_slice(&self.values[start..start + self.len * 3]);
+            values.resize((row + 1) * len * 3, 0.0);
+        }
+        Self::new(values, [self.batch, len])
+    }
+}
+
+/// Build [`RopeTables`] from `pos` for a head dim split across
+/// [`MmditConfig::rope_axes`].
+pub fn rope_tables(pos: &Positions, head_dim: usize, theta: f64, device: &Device) -> RopeTables {
+    let [b, l, _] = pos.dims();
     let axes = MmditConfig::rope_axes(head_dim);
-    let pos: Vec<f32> = pos
-        .into_data()
-        .convert::<f32>()
-        .try_into_vec::<f32>()
-        .unwrap();
+    let pos = pos.values();
 
     let half = head_dim / 2;
     let mut cos = Vec::with_capacity(b * l * half);
@@ -1291,7 +1336,7 @@ impl Mmdit {
         img: Tensor<3>,
         context: Tensor<4>,
         t: Tensor<1>,
-        pos: Tensor<3>,
+        pos: Positions,
         mask: Tensor<2>,
     ) -> Tensor<3> {
         self.forward_inner(img, context, t, pos, mask, None).output
@@ -1305,7 +1350,7 @@ impl Mmdit {
         img: Tensor<3>,
         context: Tensor<4>,
         t: Tensor<1>,
-        pos: Tensor<3>,
+        pos: Positions,
         mask: Tensor<2>,
         adapters: &LoraAdapters,
     ) -> Tensor<3> {
@@ -1319,7 +1364,7 @@ impl Mmdit {
         img: Tensor<3>,
         context: Tensor<4>,
         t: Tensor<1>,
-        pos: Tensor<3>,
+        pos: Positions,
         mask: Tensor<2>,
     ) -> MmditTrace {
         self.forward_inner(img, context, t, pos, mask, None)
@@ -1333,7 +1378,7 @@ impl Mmdit {
         img: Tensor<3>,
         context: Tensor<4>,
         t: Tensor<1>,
-        pos: Tensor<3>,
+        pos: Positions,
         mask: Tensor<2>,
     ) -> PreTrunk {
         let device = img.device();
@@ -1371,16 +1416,17 @@ impl Mmdit {
         let mut mask = mask;
         let mut pos = pos;
         let fulllen = combined.dims()[1];
+        assert_eq!(pos.dims(), [b, fulllen, 3], "one position per token");
         let padlen = fulllen.div_ceil(SEQUENCE_PAD) * SEQUENCE_PAD - fulllen;
         if padlen > 0 {
             let f = self.config.features;
             combined = cat(vec![combined, Tensor::zeros([b, padlen, f], &device)], 1);
             mask = cat(vec![mask, Tensor::zeros([b, padlen], &device)], 1);
-            pos = cat(vec![pos, Tensor::zeros([b, padlen, 3], &device)], 1);
+            pos = pos.pad(padlen);
         }
 
         let mask4 = additive_mask(mask, &device);
-        let rope = rope_tables(pos, self.config.head_dim(), self.config.theta, &device);
+        let rope = rope_tables(&pos, self.config.head_dim(), self.config.theta, &device);
 
         PreTrunk {
             combined,
@@ -1401,7 +1447,7 @@ impl Mmdit {
         img: Tensor<3>,
         context: Tensor<4>,
         t: Tensor<1>,
-        pos: Tensor<3>,
+        pos: Positions,
         mask: Tensor<2>,
         adapters: Option<&LoraAdapters>,
     ) -> MmditTrace {
@@ -1449,7 +1495,7 @@ impl Mmdit {
         img: Tensor<3>,
         context: Tensor<4>,
         t: Tensor<1>,
-        pos: Tensor<3>,
+        pos: Positions,
         mask: Tensor<2>,
         adapters: Option<&LoraAdapters>,
     ) -> TrunkCapture {
@@ -1573,13 +1619,7 @@ pub fn patchify(latent: Tensor<4>, patch: usize) -> Tensor<3> {
 /// (`sampling.py`'s `prepare()`): text tokens all at the origin `(0, 0, 0)`,
 /// image tokens at `(0, row, col)` on the `gh × gw` patch grid. Returns
 /// `[batch, txt_len + gh·gw, 3]`.
-pub fn krea2_positions(
-    txt_len: usize,
-    gh: usize,
-    gw: usize,
-    batch: usize,
-    device: &Device,
-) -> Tensor<3> {
+pub fn krea2_positions(txt_len: usize, gh: usize, gw: usize, batch: usize) -> Positions {
     let len = txt_len + gh * gw;
     let mut pos = vec![0.0f32; len * 3];
     for row in 0..gh {
@@ -1589,6 +1629,5 @@ pub fn krea2_positions(
             pos[token * 3 + 2] = col as f32;
         }
     }
-    let one = Tensor::<2>::from_data(TensorData::new(pos, [len, 3]), device);
-    cat(vec![one.unsqueeze_dim::<3>(0); batch], 0)
+    Positions::new(pos.repeat(batch), [batch, len])
 }
