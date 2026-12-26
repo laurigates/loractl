@@ -447,8 +447,8 @@ struct SampleCmd {
 
     /// Optional text that deterministically seeds the sample's synthetic
     /// input (the same prompt always reproduces the same output). `LoraMlp`
-    /// has no tokenizer, so this is not text generation — see `sample --help`
-    /// output / README for the honest framing.
+    /// has no tokenizer, so this is not text generation — see
+    /// `docs/usage.md` for the honest framing.
     #[arg(short, long)]
     prompt: Option<String>,
 }
