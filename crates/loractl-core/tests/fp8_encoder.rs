@@ -267,6 +267,50 @@ fn comfyui_fp8_encoder_loads_filters_and_forwards() {
     );
 }
 
+/// The same file with the whole model nested under `model.`
+/// (`model.language_model.*`, `model.visual.*`), the layout of ComfyUI's bf16
+/// encoder, loads the same values.
+#[test]
+fn an_fp8_encoder_nested_under_model_loads_the_same_values() {
+    let dir = TempDir::new("fp8-encoder-nested");
+    let config = tiny_one_layer();
+    let (path, in_ln) = write_fixture(&dir, &config);
+
+    let bytes = std::fs::read(&path).unwrap();
+    let file = safetensors::SafeTensors::deserialize(&bytes).unwrap();
+    let tensors: Vec<_> = file
+        .tensors()
+        .into_iter()
+        .map(|(key, view)| {
+            let key = match key.strip_prefix("model.") {
+                Some(text) => format!("model.language_model.{text}"),
+                None => format!("model.{key}"),
+            };
+            (key, view)
+        })
+        .collect();
+    let nested = dir.0.join("nested.safetensors");
+    safetensors::serialize_to_file(tensors, None, &nested).unwrap();
+
+    let device = cpu_device();
+    let encoder = load_fp8_encoder(
+        Qwen3VlEncoder::init(config, &device),
+        &nested,
+        "text encoder",
+        &device,
+    )
+    .expect("the nested layout loads");
+    let loaded: Vec<f32> = encoder.language_model.layers[0]
+        .input_layernorm
+        .weight
+        .val()
+        .into_data()
+        .convert::<f32>()
+        .try_into_vec()
+        .unwrap();
+    assert_eq!(loaded, in_ln);
+}
+
 /// The remap + filter + fp8-drop composition, at the snapshot level: after
 /// `load_fp8_snapshots` (which drops `.comfy_quant` and consumes
 /// `weight_scale`) and the `model.` → `language_model.` remap, the
@@ -297,7 +341,7 @@ fn comfyui_fp8_encoder_remap_and_filter_select_language_model() {
 
     // The trainer's remap + pre-filter.
     let remapper =
-        KeyRemapper::from_patterns(vec![(r"^model\.", "language_model.")]).expect("valid remap");
+        KeyRemapper::from_patterns(Qwen3VlEncoder::key_remap().to_vec()).expect("valid remap");
     let (remapped, _) = remapper.remap(snaps);
     let filter = Regex::new(Qwen3VlEncoder::load_filter()).expect("valid filter regex");
     let kept: Vec<String> = remapped

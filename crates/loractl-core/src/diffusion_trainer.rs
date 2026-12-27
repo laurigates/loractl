@@ -671,12 +671,10 @@ fn encode_phase(
             if conditioner.is_none() {
                 // Before the encoder load below — see `ensure_tokenizer`.
                 let tokenizer_path = ensure_tokenizer()?;
-                // A ComfyUI text-encoder repack (F8_E4M3 text weights, `model.*`
-                // keys, a bundled vision tower) is auto-detected from the file
-                // header and routed through the fp8 snapshot loader with the
-                // model.→language_model. remap + vision-tower filter; a stock HF
-                // `text_encoder/model.safetensors` (bf16/f32, `language_model.*`
-                // keys) still takes the unchanged burn-store path.
+                // A ComfyUI fp8 text encoder (F8_E4M3 text weights) is
+                // auto-detected from the file header and goes through the fp8
+                // snapshot loader; a bf16/f32 file takes the burn-store path.
+                // Both rename the keys and drop the vision tower.
                 let enc_path = text_encoder_path(&config.model, &base);
                 emit(
                     PhaseName::Load,
@@ -694,7 +692,7 @@ fn encode_phase(
                     load_module(
                         Qwen3VlEncoder::init(enc_cfg.clone(), &device),
                         &enc_path,
-                        &[],
+                        &Qwen3VlEncoder::key_remap(),
                         true,
                         Some(Qwen3VlEncoder::load_filter()),
                         false,
@@ -1061,12 +1059,6 @@ pub fn load_fp8_module<M: ModuleSnapshot>(
     Ok(module)
 }
 
-/// The ComfyUI-repack key remap for the Qwen3-VL text encoder: HF-Qwen naming
-/// (`model.*`) → loractl's `language_model.*` module tree. `visual.*` keys do
-/// not start with `model.`, so this leaves them untouched — the load filter
-/// then drops them.
-const COMFY_ENCODER_REMAP: [(&str, &str); 1] = [(r"^model\.", "language_model.")];
-
 /// Load a **ComfyUI-fp8-packed** Qwen3-VL text encoder — the fp8 twin of
 /// [`load_module`]'s filtered encoder arm (the ComfyUI-scattered-file arc,
 /// Phase 3). A scattered ComfyUI
@@ -1076,9 +1068,8 @@ const COMFY_ENCODER_REMAP: [(&str, &str); 1] = [(r"^model\.", "language_model.")
 ///
 /// 1. **Key prefix.** ComfyUI ships HF-Qwen naming (`model.layers.N.…`,
 ///    `model.embed_tokens.weight`, `model.norm.weight`) where loractl's tree
-///    is keyed `language_model.*`; [`COMFY_ENCODER_REMAP`] rewrites the
-///    prefix. (The stock Krea-2-Raw checkpoint is already `language_model.*`,
-///    so the non-fp8 path needs no remap.)
+///    is keyed `language_model.*`; [`Qwen3VlEncoder::key_remap`] rewrites the
+///    prefix, on the non-fp8 path too.
 /// 2. **fp8 dtype.** The text projections are `F8_E4M3` + `weight_scale`
 ///    sidecars, which burn-store cannot load (it errors on the dtype
 ///    before any adapter runs). So the snapshots come from
@@ -1108,7 +1099,7 @@ pub fn load_fp8_encoder(
 ) -> Result<Qwen3VlEncoder> {
     let snapshots = crate::fp8::load_fp8_snapshots_of(path, WeightFile::TextEncoder)
         .with_context(|| format!("loading {what} (scaled fp8) from {}", path.display()))?;
-    let remapper = KeyRemapper::from_patterns(COMFY_ENCODER_REMAP.to_vec())
+    let remapper = KeyRemapper::from_patterns(Qwen3VlEncoder::key_remap().to_vec())
         .unwrap_or_else(|e| panic!("invalid {what} remap patterns: {e}"));
     let (snapshots, _) = remapper.remap(snapshots);
     // Pre-filter to the text trunk BEFORE the applier: drop every `visual.*`

@@ -34,13 +34,15 @@
 //! ## Weight loading
 //!
 //! The module tree mirrors Krea-2-Raw's shipped `text_encoder/` checkpoint (a
-//! bare `Qwen3VLModel`: keys `language_model.*` + `visual.*`). The vision
-//! tower is never used for conditioning, so loading applies a
+//! bare `Qwen3VLModel`: keys `language_model.*` + `visual.*`). ComfyUI's files
+//! name the same tensors differently; [`Qwen3VlEncoder::key_remap`] maps those
+//! names back. The vision tower is never used for conditioning, so loading
+//! applies a
 //! `^language_model\.` filter that **drops every `visual.*` tensor**, and the
 //! projections are genuine PyTorch `nn.Linear`s (`[out, in]`), so — unlike
 //! GPT-2's `Conv1D`s and the M9 VAE's convs — this load *does* attach
 //! burn-store's `PyTorchToBurnAdapter` transpose. The custom [`RmsNorm`]
-//! holds its parameter as `weight`, matching the checkpoint with no rename.
+//! holds its parameter as `weight`, matching the checkpoint.
 //!
 //! Like the rest of `loractl-core`, this module emits no output and imports
 //! no CLI. Parity: `tests/qwen3vl_parity.rs` (tiny fixture, offline,
@@ -387,6 +389,20 @@ impl Qwen3VlEncoder {
             language_model,
             config,
         }
+    }
+
+    /// The regex → replacement rename pairs for the key layouts the encoder is
+    /// published in, applied in order:
+    ///
+    /// - `language_model.*` + `visual.*` (Krea-2-Raw's `text_encoder/`): no change;
+    /// - `model.language_model.*` + `model.visual.*` (ComfyUI's bf16 file);
+    /// - `model.*` + `visual.*` (ComfyUI's fp8 repacks).
+    pub fn key_remap() -> [(&'static str, &'static str); 3] {
+        [
+            (r"^model\.language_model\.", "language_model."),
+            (r"^model\.visual\.", "visual."),
+            (r"^model\.", "language_model."),
+        ]
     }
 
     /// The load-time key filter: keep only the text trunk. Drops every

@@ -554,6 +554,56 @@ fn tiny_krea2_fp8_checkpoint_override_trains_e2e() {
     );
 }
 
+/// Copy the bundle's text encoder to `path` with every key passed through `rename`.
+fn write_renamed_encoder(path: &Path, rename: impl Fn(&str) -> String) {
+    let bytes = std::fs::read(Path::new(BUNDLE).join("text_encoder/model.safetensors")).unwrap();
+    let file = safetensors::SafeTensors::deserialize(&bytes).unwrap();
+    let tensors: Vec<_> = file
+        .tensors()
+        .into_iter()
+        .map(|(key, view)| (rename(&key), view))
+        .collect();
+    safetensors::serialize_to_file(tensors, None, path).unwrap();
+}
+
+/// A full-precision text encoder loads under each of the key layouts it is
+/// published in, and trains exactly like the bundle's own file. ComfyUI's
+/// `krea2-qwen3vl-4b-bf16.safetensors` uses `model.language_model.*`.
+#[test]
+fn a_full_precision_text_encoder_loads_under_every_key_layout() {
+    let _rng = TRAIN_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let losses = |encoder: Option<fn(&str) -> String>| {
+        // A dataset of its own, so no run reads another one's encoder cache.
+        let out = TempDir::new("diffusion-encoder-keys");
+        let mut config = config(&out, staged_dataset(&out));
+        config.steps = 2;
+        if let Some(rename) = encoder {
+            let path = out.0.join("encoder.safetensors");
+            write_renamed_encoder(&path, rename);
+            config.model.text_encoder = Some(path);
+        }
+        let mut losses = Vec::new();
+        DiffusionTrainer
+            .train(&config, &mut |event| {
+                if let TrainEvent::Step { loss, .. } = event {
+                    losses.push(loss);
+                }
+            })
+            .map(|_| losses)
+    };
+    let expected = losses(None).expect("the bundle's own encoder loads");
+
+    // The whole model under `model.`, the vision tower included.
+    let nested = losses(Some(|key| format!("model.{key}")));
+    assert_eq!(nested.expect("model.language_model.* loads"), expected);
+
+    // The text model alone under `model.`, as in ComfyUI's fp8 repacks.
+    let flat = losses(Some(|key| key.replacen("language_model.", "model.", 1)));
+    assert_eq!(flat.expect("model.* loads"), expected);
+}
+
 /// #84: `flow.shift_mode: resolution` (the ai-toolkit Krea 2 parity mode —
 /// per-batch shift `exp(μ(gh·gw))`) is actually WIRED into the training
 /// loop. A completes-with-finite-losses smoke cannot see the wiring (the
