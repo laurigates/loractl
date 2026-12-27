@@ -37,8 +37,9 @@
 //!                           at S=64 vs S=16384 — dropped values, not f16
 //!                           range overflow.)
 //!
-//! The observations are from burn 0.21; none of the modes has been run on 0.22
-//! yet. Arms that would mix precisions, and every `no-load` arm, run in their
+//! The observations are from burn 0.21. On 0.22 every mode is clean at f32 on
+//! Metal, and f16 still gives NaN gradients; the results are in
+//! `.claude/rules/burn-wgpu-metal-numerics.md`. Arms that would mix precisions, and every `no-load` arm, run in their
 //! own process (see `support/mod.rs`).
 //!
 //! Run: cargo run --release -p loractl-core --features wgpu \

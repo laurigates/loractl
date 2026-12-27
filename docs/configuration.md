@@ -232,8 +232,8 @@ compute:
   trainers, **f32-only**. `tch` (libtorch) remains compile-gated.
 
 On burn 0.22, f32 gradients match the CPU on every GPU backend tested: cuda and
-wgpu on an RTX 4090, wgpu and metal on an M4 Pro. **f16 gradients are NaN on all
-of them** ([burn#5162](https://github.com/tracel-ai/burn/issues/5162)), so
+wgpu on an RTX 4090, wgpu and metal on an M4 Pro. **f16 gradients are NaN on both
+cuda and wgpu** ([burn#5162](https://github.com/tracel-ai/burn/issues/5162)), so
 `precision: f16` is not usable for training Krea 2.
 
 Selecting a GPU backend in a binary built **without** its feature fails loudly

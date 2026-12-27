@@ -4,9 +4,9 @@ paths:
 ---
 # wgpu/Metal Numerics Were Broken on burn 0.21 — Suspect the Backend Before Your Math
 
-**The workspace is on burn 0.22.1 and the tables below are from 0.21.** On Vulkan and
-cuda, 0.22 clears f32 and still breaks f16. Metal has not been re-run, so treat #5162 as
-open there until the ladder at the end says otherwise.
+**The workspace is on burn 0.22.1; the two truth tables further down are from 0.21.** On
+Vulkan, cuda and Metal, 0.22 clears f32 and still breaks f16, so treat #5162 as open for
+f16.
 
 `grad_compare` on burn 0.22 (popos, RTX 4090, driver 595.104.02, 2026-12-23), loaded
 weights, params-only:
@@ -19,7 +19,25 @@ weights, params-only:
 | wgpu-Vulkan f16 | 0.801758 | **all NaN** |
 | cuda f16 | 0.801758 | **all NaN** (on 0.21: a wrong loss and exact zeros) |
 
-The synthetic smokes of `just test-wgpu` ran on both versions, on the same card and day:
+The same comparison on an M4 Pro (48 GB, macOS 26.7.5, 2026-12-27, `fc11a06`). The first
+two GPU rows are from the `wgpu` build, the last two from the `metal` build:
+
+| arm | loss | LoRA B-grads |
+|---|---|---|
+| ndarray f32 | 0.802559 | ground truth |
+| wgpu f32 | 0.802559 | ratio 1.000, all 14 sites |
+| wgpu f16 | 0.801758 | **all NaN** |
+| metal f32 | 0.802559 | ratio 1.000, all 14 sites |
+| metal bf16 | 0.804688 | finite, ratio 0.939–1.009 |
+
+`metal_bisect` there agrees: 92 of 92 tensors load exactly, and f32 has no NaN gradient in
+any mode, `no-load` included (28 of 28 on 0.21). f16 gradients are NaN in `no-load` and
+`workaround`, and also in `stages` for `after_txtfusion`, `after_txtmlp` and `output`,
+which was finite on 0.21. `just test-wgpu` passes 4 of 4, `wgpu_f16_checkpointing_smoke`
+included. That smoke never builds the MMDiT graph, so its pass does not clear f16.
+
+The synthetic smokes of `just test-wgpu` ran on both versions on the RTX 4090, on the
+same day:
 
 | smoke | burn 0.21 (`b43ace6`) | burn 0.22 (`c89ffdf`) |
 |---|---|---|
@@ -106,7 +124,7 @@ Consequences:
 
 - **Load path is clean**: 92/92 tensors byte-identical after a wgpu
   `SafetensorsStore` load (`metal_bisect verify-load`).
-- **Base-model backward is clean**: per-stage backward to the inputs is
+- **Base-model backward is clean on 0.21** (not for f16 on Metal with 0.22): per-stage backward to the inputs is
   finite everywhere (`stages`). Only the params-only pruned backward breaks.
 - **Process-warm healing, same dtype only**: a prior full backward in the
   same process makes a later params-only run come back clean (random init).
@@ -115,11 +133,12 @@ Consequences:
 - **Not distillable to plain burn**: six standalone attempts (generic
   transformer block, expand-GQA, pad-row masks, broadcast-matmul micro)
   all pass — the trigger needs the MMDiT graph.
-- **bf16 on Metal has no tested route.** burn 0.21's candle backend trained
+- **bf16 on Metal is tested on the tiny model only.** burn 0.21's candle backend trained
   correctly in bf16 (one 12B 512px step, 35.6 GB peak, with two candle patches:
   huggingface/candle#4134 and #3851). burn 0.22 has no candle backend. Its
   replacement here is `compute.backend: metal`, burn's native Metal shaders, which
-  has bf16 and has not been run.
+  has bf16; its gradients are in the 0.22 table above. No step on the real weights has
+  been run.
 - f32 weights (~49 GB) do not fit the 48 GB Mac, so wgpu f32 is no real-model route
   there. The pure-Rust real run closed on the Linux RTX 4090 instead (#25,
   2026-07-23): cuda f32 + `quant: int4` + `grad_checkpointing: true` (ADR-0005
@@ -136,7 +155,8 @@ Consequences:
    second time with `--features metal` for the metal f32 and bf16 arms. That does
    not replace the first run: with `metal` compiled in, cubecl also gives the
    `wgpu` arms the MSL compiler, so they say nothing about the WGSL build
-   burn#5162 was measured on (read from cubecl-wgpu 0.11.4, not run)
+   burn#5162 was measured on (read from cubecl-wgpu 0.11.4; on 2026-12-27 both builds
+   gave the same `wgpu` rows)
 4. `just test-wgpu`, then a 2-step real-model probe, then the #25 real run.
 
 ## Watch / status
@@ -147,7 +167,7 @@ Consequences:
   cuda-f32 clean) belongs on #5162 — it moves the bug from "Metal compiler"
   to "cubecl/burn autodiff path".
 - burn 0.22 reworked graph capture, fusion and memory in exactly this
-  neighborhood. Running the ladder on it is the open item from #79.
+  neighborhood. The ladder has been run on it except for the real-model step on Metal.
 
 [tracel-ai/burn#5162]: https://github.com/tracel-ai/burn/issues/5162
 [tracel-ai/cubecl#1375]: https://github.com/tracel-ai/cubecl/issues/1375
