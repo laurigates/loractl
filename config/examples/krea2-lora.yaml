@@ -57,7 +57,7 @@ dataset:
   #                            # (kohya-style 2-D grid: caps worst-case crop at
   #                            # ~4% across 0.25–4.0, slightly worse than the
   #                            # fixed list at 4:3, and MANY more buckets — so
-  #                            # more size-1 batches. See the README table.)
+  #                            # more size-1 batches. See docs/configuration.md.)
   # min_bucket_resolution: 256 # grid only; shortest bucket side, multiple of
   #                            # 16. Defaults to resolution / 2.
   # caption_dropout_rate: 0.05 # (#219) per-example probability, per step, that
@@ -69,7 +69,7 @@ dataset:
   # caption_tag_dropout_rate: 0.2   # (#220) probability that each comma-separated
   #                                 # tag is missing. Default 0 (off).
   # caption_tag_dropout_variants: 4 # subsets cached per caption, up to 60 MiB
-  #                                 # each; see the README for the cost
+  #                                 # each; see docs/configuration.md for the cost
   # caption_keep_tags: 1            # leading tags that never drop (the trigger)
 
 lora:

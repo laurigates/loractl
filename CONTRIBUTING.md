@@ -26,7 +26,7 @@ Run the same checks CI runs:
 just fmt-check && just lint && just test
 ```
 
-- `just lint` is `cargo clippy --all-targets -- -D warnings` (warnings are
+- `just lint` is `just fmt-check` plus `cargo clippy --all-targets -- -D warnings` (warnings are
   errors) over the default, offline feature set.
 - `just test` runs the offline suite — numerics vs. the PyTorch golden plus
   synthetic convergence; no network, no GPU.

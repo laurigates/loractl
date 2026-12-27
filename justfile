@@ -8,6 +8,7 @@ default:
     @just --list
 
 # Build the whole workspace.
+[group('dev')]
 build:
     cargo build
 
@@ -18,6 +19,7 @@ build:
 # Runtime backend selection stays in config (`compute.backend`) — the feature
 # only compiles the backend in. Feature matrix: README § Install.
 # Also rewrites ~/.zfunc/_loractl from the new binary when ~/.zfunc exists.
+[group('dev')]
 install features="detect":
     #!/usr/bin/env bash
     set -euo pipefail
@@ -50,6 +52,7 @@ install features="detect":
 # own repo is no alternative, system76-cuda-latest is stuck at 11.2 < sm_89).
 # Ends by symlinking nvcc into /usr/local/bin so `command -v nvcc` (and
 # `just install`'s detection) sees it without shell-profile surgery.
+[group('dev')]
 install-cuda version="detect":
     #!/usr/bin/env bash
     set -euo pipefail
@@ -83,10 +86,12 @@ install-cuda version="detect":
     echo "install-cuda: done — 'just install' will now detect the cuda feature"
 
 # Clean build artifacts.
+[group('dev')]
 clean:
     cargo clean
 
 # Run the CLI with arbitrary args, e.g. `just run train config/examples/lora.yaml`.
+[group('dev')]
 run *ARGS:
     cargo run -p loractl-cli -- {{ARGS}}
 
@@ -94,72 +99,87 @@ run *ARGS:
 # file, e.g. `just init krea2 > config/my.yaml`. Presets: synthetic (default),
 # wgpu, flow, krea2. To write directly with an overwrite guard, call the binary:
 # `loractl init --preset krea2 -o config/my.yaml`.
+[group('dev')]
 init preset="synthetic":
     cargo run -q -p loractl-cli -- init --preset {{preset}}
 
 # Train from a config with the real BurnTrainer (synthetic LoRA-MLP demo by default).
+[group('dev')]
 train config="config/examples/lora.yaml":
     cargo run -p loractl-cli -- train {{config}}
 
 # Serve the HTTP/SSE API (bind addr via LORACTL_API_ADDR, default 127.0.0.1:3000).
 # Try: curl -sX POST localhost:3000/runs -H 'content-type: application/json' -d @run.json
 # then: curl -N localhost:3000/runs/1/events
+[group('dev')]
 serve:
     cargo run -p loractl-api
 
 # Print shell completions, e.g. `just completions fish`.
+[group('dev')]
 completions shell="zsh":
     cargo run -p loractl-cli -- completions {{shell}}
 
 # Lint with clippy, warnings-as-errors. DEFAULT features only — the `mnist`
 # feature pulls the burn-dataset HTTP downloader (reqwest/tokio), so keeping it
 # out of the default gate preserves an offline, fast `just lint`. The mnist code
-# path is linted on demand via `just lint-mnist`.
-lint:
+# path is linted on demand via `just lint-mnist`. Checks formatting first.
+[group('quality')]
+lint: fmt-check
     cargo clippy --all-targets -- -D warnings
 
 # Lint the opt-in mnist feature path (compiles burn-vision/reqwest/tokio; no network).
+[group('quality')]
 lint-mnist:
     cargo clippy -p loractl-core --all-targets --features mnist -- -D warnings
 
 # Lint the opt-in gpt2-real feature path (compiles the ignored real-gpt2 test).
+[group('quality')]
 lint-gpt2-real:
     cargo clippy -p loractl-core --all-targets --features gpt2-real -- -D warnings
 
 # Lint the opt-in qwen-vae-real feature path (compiles the ignored real-VAE test).
+[group('quality')]
 lint-vae-real:
     cargo clippy -p loractl-core --all-targets --features qwen-vae-real -- -D warnings
 
 # Lint the opt-in qwen3vl-real feature path (compiles the ignored real-encoder test).
+[group('quality')]
 lint-qwen3vl-real:
     cargo clippy -p loractl-core --all-targets --features qwen3vl-real -- -D warnings
 
 # Lint the opt-in mmdit-real feature path (compiles the ignored real-MMDiT test).
+[group('quality')]
 lint-mmdit-real:
     cargo clippy -p loractl-core --all-targets --features mmdit-real -- -D warnings
 
 # Lint the opt-in `plot` feature path (#215): the loss/LR curve PNG renderer in
 # loractl-cli. Pure-Rust (plotters + ab_glyph), offline, small.
+[group('quality')]
 lint-plot:
     cargo clippy -p loractl-cli --all-targets --features plot -- -D warnings
 
 # Static check of .github/workflows/** (#248; CI parity: actionlint.yml). Needs
 # `actionlint` on PATH (and `shellcheck` to check `run:` blocks).
+[group('quality')]
 lint-actions:
     actionlint
 
 # Print the runner labels a release needs (#282; release-runners.yml starts each).
+[group('maintenance')]
 release-runners:
     python3 scripts/release_runner_labels.py
 
 # Lint the opt-in wgpu GPU-backend path (M7). Compiles the cubecl/wgpu/naga
 # subtree + the gated wgpu smoke test; no GPU is needed to COMPILE and nothing
 # runs. Kept out of the default `just lint` so that stays offline and fast.
+[group('quality')]
 lint-wgpu:
     cargo clippy -p loractl-core --all-targets --features wgpu -- -D warnings
 
 # Lint the opt-in metal GPU-backend path (native Metal shaders, bf16). Compiles
 # on Linux too; running needs macOS.
+[group('quality')]
 lint-metal:
     cargo clippy -p loractl-core --all-targets --features metal -- -D warnings
 
@@ -167,16 +187,19 @@ lint-metal:
 # GPU is needed to COMPILE (the CUDA libraries are loaded at run time; the first
 # build downloads a prebuilt LLVM, 320 MB in ~/.local/share/tracel) and nothing
 # runs; `just test-cuda` runs the smokes on a real GPU.
+[group('quality')]
 lint-cuda:
     cargo clippy -p loractl-core --all-targets --features cuda -- -D warnings
 
 # NOTE: tch has no lint recipe: burn-tch needs a linked libtorch.
 
 # Format the workspace.
+[group('quality')]
 fmt:
     cargo fmt --all
 
 # Check formatting without writing (CI parity).
+[group('quality')]
 fmt-check:
     cargo fmt --all -- --check
 
@@ -189,6 +212,7 @@ fmt-check:
 # flag contracts CI dispatches depend on, so their tests have to actually run — the same
 # examples-are-a-blind-spot problem `.claude/rules/cargo-gate-coverage.md`
 # documents for `cargo build`. Keep in sync with ci.yml's test job.
+[group('test')]
 test:
     cargo test
     cargo test --examples
@@ -196,6 +220,7 @@ test:
 # Run the opt-in `plot` feature's offline tests (#215): the curve PNG renderer.
 # Not covered by `just test` (the feature is off by default); CI's test job runs
 # this too — keep them in sync.
+[group('test')]
 test-plot:
     cargo test -p loractl-cli --features plot
 
@@ -218,6 +243,7 @@ test-plot:
 #   clippy::needless_pass_by_value  10 hits — all in the trainer entry points
 #                              a future decomposition will rewrite anyway.
 # Needs cargo-machete (`cargo install cargo-machete`); skipped if absent.
+[group('quality')]
 dead-code:
     @./scripts/pub-census.sh
     @echo
@@ -228,12 +254,14 @@ dead-code:
 # Test-coverage summary via cargo-llvm-cov (default/offline features). Prints a
 # per-file table to stdout; local only, no thresholds or CI upload. For a
 # browsable report add `--html --open`; for CI add `--lcov --output-path …`.
+[group('quality')]
 coverage:
     cargo llvm-cov
 
 # RustSec advisory scan of Cargo.lock (CI parity with
 # .github/workflows/security-audit.yml). Accepted advisories are documented in
 # .cargo/audit.toml; needs cargo-audit (`cargo install cargo-audit`).
+[group('quality')]
 audit:
     cargo audit
 
@@ -241,6 +269,7 @@ audit:
 # deny.toml (CI parity with the `deny` job in .github/workflows/ci.yml). Default
 # features only, matching the committed Cargo.lock; advisories live in
 # .cargo/audit.toml (see `just audit`), not deny.toml. Needs cargo-deny.
+[group('quality')]
 deny:
     cargo deny check licenses bans sources
 
@@ -249,36 +278,43 @@ deny:
 # Needs `surf` on PATH: https://github.com/Connorrmcd6/surface (see CONTRIBUTING).
 # On a divergence, re-read the printed claim and fix the prose, THEN `surf verify`.
 # Docs↔code drift gate (CI parity with .github/workflows/docs-drift.yml).
+[group('quality')]
 surf:
     surf lint
     surf check
 
 # Run the (network + heavy) MNIST LoRA convergence proof — not part of `just test`.
+[group('test')]
 test-mnist:
     cargo test -p loractl-core --features mnist -- --ignored mnist_lora_converges
 
 # Run the opt-in real-GPT-2 forward-parity test (needs `just gpt2-reference` first).
+[group('test')]
 test-gpt2-real:
     cargo test -p loractl-core --features gpt2-real -- --ignored real_gpt2_forward_matches_pytorch_golden
 
 # Run the opt-in real Qwen-Image VAE parity test (needs `just vae-real-reference`
 # first). --release: the real decoder is tens of GMACs; debug ndarray crawls.
+[group('test')]
 test-vae-real:
     cargo test --release -p loractl-core --features qwen-vae-real -- --ignored real_qwen_vae_encode_decode_matches_diffusers_golden
 
 # Run the opt-in real Krea-2-Raw text-encoder parity test (needs
 # `just qwen3vl-real-reference` first). --release: a 4B-parameter forward.
+[group('test')]
 test-qwen3vl-real:
     cargo test --release -p loractl-core --features qwen3vl-real -- --ignored real_qwen3vl_conditioning_matches_transformers_golden
 
 # Run the opt-in real Krea-2-Raw MMDiT staged-parity test (needs
 # `just mmdit-real-reference` first). Depth-truncated real widths — see the test docs.
+[group('test')]
 test-mmdit-real:
     cargo test --release -p loractl-core --features mmdit-real -- --ignored real_mmdit_truncated_forward_matches_krea2_golden
 
 # Run the opt-in real scaled-fp8 turbo proof (M15; depth-truncated like
 # test-mmdit-real). Pass the path to a ComfyUI-style scaled-fp8 checkpoint,
 # e.g. the local krea2_turbo_fp8_scaled.safetensors (13.1 GB).
+[group('test')]
 test-turbo-real fp8_path:
     LORACTL_TURBO_FP8={{fp8_path}} cargo test --release -p loractl-core --features mmdit-real -- --ignored turbo_fp8_real
 
@@ -290,6 +326,7 @@ test-turbo-real fp8_path:
 # each test binary is ~400-500 MB, and the crate has over 70.
 # `tests/gpu_recipes.rs` keeps the lists complete.
 # `--no-fail-fast`: a failing file must not hide the results of the others.
+[group('test')]
 test-wgpu:
     cargo test --no-fail-fast -p loractl-core --features wgpu --test wgpu_smoke --test wgpu_f16_smoke --test device_failure -- --ignored wgpu
 
@@ -297,11 +334,13 @@ test-wgpu:
 # the tiny-krea2 diffusion e2e) on a real NVIDIA GPU (Linux). The ONLY way the
 # double-gated `#[ignore]`d cuda tests run; `just lint-cuda` compiles them.
 # Builds only the listed test files, for the reason given above `test-wgpu`.
+[group('test')]
 test-cuda:
     cargo test --no-fail-fast -p loractl-core --features cuda --test cuda_smoke --test device_failure --test block_ckpt --test diffusion_trainer --test quant_mmdit --test quant_trainer -- --ignored cuda
 
 # Train on an NVIDIA GPU through the real CLI, backend selected purely from
 # config/flags. f32-only (burn#5162 broke non-f32 autodiff on cuda under 0.21).
+[group('dev')]
 run-cuda config="config/examples/lora.yaml":
     cargo run --release -p loractl-cli --features cuda -- train {{config}} --backend cuda
 
@@ -310,6 +349,7 @@ run-cuda config="config/examples/lora.yaml":
 # VRAM (int8 ≈ 13–15 GB, int4 ≈ 8 GB), and real-weight dequant error.
 # Linux+NVIDIA + a 24 GB GPU; needs the multi-GB checkpoint. int4: `just
 # quant-probe <denoiser> int4`.
+[group('probe')]
 quant-probe denoiser quant="int8":
     cargo run --release -p loractl-core --features cuda --example quant_probe -- {{denoiser}} --quant {{quant}}
 
@@ -327,6 +367,7 @@ quant-probe denoiser quant="int8":
 # quoted regex like 'attn\.(wq|wv)$' or 'blocks\.\d+\.attn\.' reaches the probe
 # byte-intact — a bare {{args}} interpolation would strip the quoting and
 # corrupt the pattern (0 sites matched → bogus fit verdict).
+[group('probe')]
 step-probe *args:
     cargo run --release -p loractl-core --features cuda --example step_probe -- "$@"
 
@@ -344,6 +385,7 @@ step-probe *args:
 # nothing trustworthy to time until burn#5162 is fixed — timing a numerically
 # corrupt run would produce a real number for work nobody wants. Build with
 # --features wgpu by hand if that changes.
+[group('probe')]
 bench *args:
     cargo run --release -p loractl-core --features cuda --example bench_step -- "$@"
 
@@ -359,6 +401,7 @@ bench *args:
 #   just decode-probe tmp/datasets/tuxemon-56 --images 32 --bucket 512x512
 # --release matters: a debug build times an unoptimized `image` crate. Args
 # forward through "$@" like the other probes.
+[group('probe')]
 decode-probe *args:
     cargo run --release -p loractl-core --example decode_probe -- "$@"
 
@@ -367,6 +410,7 @@ decode-probe *args:
 # harness itself runnable and honest on any host. Stages a dataset copy under
 # tmp/ so the checked-in fixture never grows a .loractl-cache, exactly as
 # ledger-probe does.
+[group('probe')]
 bench-offline *args:
     rm -rf tmp/bench
     mkdir -p tmp/bench/dataset
@@ -385,6 +429,7 @@ bench-offline *args:
 #
 # Set HF_HOME to a roomy disk first; the default cache lands on the root disk,
 # which is the one that fills (see .claude/rules/gpu-runner-failure-signatures.md).
+[group('maintenance')]
 dataset-fetch key="" out="" n="0":
     #!/usr/bin/env bash
     set -euo pipefail
@@ -416,6 +461,7 @@ dataset-fetch key="" out="" n="0":
 # confirm a scheduled window will actually work.
 #
 # e.g. just residency-matrix --models-root ~/ComfyUI/models --free-endpoint http://127.0.0.1:8188
+[group('probe')]
 residency-matrix *args:
     ./scripts/residency-matrix.sh "$@"
 
@@ -440,6 +486,7 @@ residency-matrix *args:
 # a debug-profile GEMM measures rustc, not the backend.
 #
 # e.g. `just flex-probe --seq 512 --hidden 2560 --iters 20`
+[group('probe')]
 flex-probe *args:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -455,6 +502,7 @@ flex-probe *args:
     cargo run --release -p loractl-core --features flex-simd --example cpu_backend_probe -- "$@"
 
 # Lint the opt-in flex probe path (compiles burn-flex + the probe; nothing runs).
+[group('quality')]
 lint-flex:
     cargo clippy -p loractl-core --all-targets --features flex-simd -- -D warnings
 
@@ -473,6 +521,7 @@ lint-flex:
 # restore PR #133's [patch.crates-io] block for the WHOLE burn workspace, not
 # just burn-autodiff, or the Backend traits stop unifying, plus deny.toml's
 # matching allow-git entry.
+[group('probe')]
 ledger-probe:
     rm -rf tmp/ledger-probe
     mkdir -p tmp/ledger-probe/dataset
@@ -484,18 +533,22 @@ ledger-probe:
 
 # End-to-end acceptance #1: train on the GPU through the real CLI, backend
 # selected purely from config (`compute.backend: wgpu`). Metal on this Mac.
+[group('dev')]
 run-wgpu config="config/examples/lora-wgpu.yaml":
     cargo run -p loractl-cli --features wgpu -- train {{config}}
 
 # Regenerate the PyTorch golden fixture for the numerics test (needs torch via uv).
+[group('maintenance')]
 reference:
     uv run reference/lora_reference.py > crates/loractl-core/tests/golden/lora_toy.json
 
 # Regenerate the per-block int8 quantization golden (#96; torch via uv, no network).
+[group('maintenance')]
 quant-reference:
     uv run reference/quant_reference.py
 
 # Regenerate the per-block int4 (Q4S) quantization golden (#96; torch via uv, no network).
+[group('maintenance')]
 quant-int4-reference:
     uv run reference/quant_int4_reference.py
 
@@ -507,6 +560,7 @@ quant-int4-reference:
 # Stage 1 dumps burn's actual init + batches (~5 MB, throwaway); stage 2 replays
 # the same training loop in torch over that dump and emits the small loss golden,
 # which is the only artifact that lands in git.
+[group('maintenance')]
 burn-trainer-reference:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -517,6 +571,7 @@ burn-trainer-reference:
     mv "$dump/golden.json" crates/loractl-core/tests/golden/burn_trainer_steps.json
 
 # Regenerate the kohya-ss export golden fixture (numpy only, no torch/network).
+[group('maintenance')]
 export-reference:
     uv run reference/lora_export_reference.py > crates/loractl-core/tests/golden/lora_export.json
 
@@ -524,75 +579,90 @@ export-reference:
 # comfy/utils.py + comfy/lora.py at a pinned commit; no torch. Fails loudly if
 # upstream drops an alias the export depends on — bump COMFY_COMMIT in the
 # script deliberately, and re-read the Krea2 branch when you do.
+[group('maintenance')]
 krea2-lora-keys-reference:
     uv run reference/krea2_lora_keys_reference.py --out crates/loractl-core/tests/golden
 
 # Regenerate the optim.schedule golden from diffusers' own schedule code at a
 # pinned tag (#247). Pure-Python AST extraction; no torch.
+[group('maintenance')]
 lr-schedule-reference:
     uv run reference/lr_schedule_reference.py > crates/loractl-core/tests/golden/lr_schedule.json
 
 # Regenerate the training-adapter merge-at-load golden (#83; numpy only, no
 # torch/network). Pins the `W += (alpha/rank)·B·A` merge math + layout convention.
+[group('maintenance')]
 training-adapter-merge-reference:
     uv run reference/training_adapter_merge_reference.py > crates/loractl-core/tests/golden/training_adapter_merge.json
 
 # Regenerate the flow-matching golden fixture for the M8 numerics test (needs torch via uv).
+[group('maintenance')]
 flow-reference:
     uv run reference/flow_reference.py > crates/loractl-core/tests/golden/flow_toy.json
 
 # Regenerate the checked-in tiny-GPT-2 parity fixture (weights + golden; torch via uv).
+[group('maintenance')]
 gpt2-tiny-reference:
     uv run reference/gpt2_tiny_reference.py --out crates/loractl-core/tests/fixtures
 
 # Download real gpt2 + generate its (uncommitted) golden for the opt-in parity test.
+[group('maintenance')]
 gpt2-reference:
     uv run reference/gpt2_reference.py --out crates/loractl-core/tests/fixtures
 
 # Regenerate the checked-in tiny Qwen-Image VAE parity fixture (weights + golden;
 # torch + diffusers via uv, no network — the tiny VAE is constructed locally).
+[group('maintenance')]
 vae-reference:
     uv run reference/qwen_vae_reference.py --out crates/loractl-core/tests/fixtures
 
 # Download the real Qwen/Qwen-Image VAE (the checkpoint Krea 2 wraps) + generate
 # its (uncommitted) f32 safetensors + golden for the opt-in parity test.
+[group('maintenance')]
 vae-real-reference:
     uv run reference/qwen_vae_reference.py --real --out crates/loractl-core/tests/fixtures
 
 # Regenerate the checked-in ComfyUI-native (Qwen/WAN) keyed tiny VAE fixture by
 # re-keying the tiny diffusers fixture (numpy + safetensors only, no torch/
 # network); self-verifies the rename against diffusers' own converter.
+[group('maintenance')]
 vae-native-reference:
     uv run reference/qwen_vae_native_reference.py --out crates/loractl-core/tests/fixtures
 
 # Regenerate the checked-in tiny Qwen3-VL parity fixture (weights + golden;
 # torch + transformers via uv, no network — the tiny model is constructed locally).
+[group('maintenance')]
 qwen3vl-reference:
     uv run reference/qwen3vl_reference.py --out crates/loractl-core/tests/fixtures
 
 # Download krea/Krea-2-Raw's text_encoder + tokenizer (~8.9 GB bf16, re-saved
 # f32 ~18 GB) + generate its (uncommitted) goldens for the opt-in parity test.
+[group('maintenance')]
 qwen3vl-real-reference:
     uv run reference/qwen3vl_reference.py --real --out crates/loractl-core/tests/fixtures
 
 # Regenerate the checked-in tiny MMDiT parity fixture (weights + golden;
 # downloads krea-ai/krea-2's mmdit.py at a pinned commit; torch via uv).
+[group('maintenance')]
 mmdit-reference:
     uv run reference/mmdit_reference.py --out crates/loractl-core/tests/fixtures
 
 # Download krea/Krea-2-Raw's raw.safetensors (26.3 GB, kept for M14) +
 # generate the (uncommitted) depth-truncated real-width fixture + golden.
+[group('maintenance')]
 mmdit-real-reference:
     uv run reference/mmdit_reference.py --real --out crates/loractl-core/tests/fixtures
 
 # Regenerate the checked-in tiny-krea2 composed bundle + tiny dataset (M14;
 # torch/diffusers/transformers via uv, no network).
+[group('maintenance')]
 krea2-reference:
     uv run reference/krea2_reference.py
 
 # Regenerate the checked-in fp8 goldens + fp8 tiny fixtures (M15: LUT, dequant
 # cases, fp8 tiny-mmdit + golden, tiny-krea2 turbo_fp8 twins). Downloads the
 # pinned mmdit.py at regen time only; torch/transformers/diffusers via uv.
+[group('maintenance')]
 fp8-reference:
     uv run reference/fp8_reference.py --out crates/loractl-core/tests/fixtures
 
@@ -600,5 +670,6 @@ fp8-reference:
 # keys AUTOMATIC1111's Lora extension reads, extracted from PINNED upstream
 # source (tag v1.10.1) rather than transcribed. Needs network; the emitted
 # golden keeps `tests/lora_metadata_keys.rs` offline.
+[group('maintenance')]
 lora-metadata-keys-reference:
     uv run reference/lora_metadata_keys_reference.py --out crates/loractl-core/tests/golden

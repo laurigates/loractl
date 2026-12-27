@@ -181,3 +181,6 @@ burn-ndarray = { version = "=0.22.1", default-features = false, features = [
 # library surface is untouched; same version + feature the CLI already pins,
 # so no new external surface rides into Cargo.lock.
 figment = { version = "=0.10.19", features = ["yaml"] }
+
+[lints]
+workspace = true

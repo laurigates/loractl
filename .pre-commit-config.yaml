@@ -4,6 +4,8 @@ default_install_hook_types:
   - pre-commit
   - commit-msg
 
+default_stages: [pre-commit]
+
 repos:
   # Base hooks for all projects
   - repo: https://github.com/pre-commit/pre-commit-hooks
@@ -12,6 +14,7 @@ repos:
       # Generated test fixtures/goldens are excluded: the generator scripts
       # own their byte-exact content, and fixer churn would dirty every regen.
       - id: trailing-whitespace
+        args: [--markdown-linebreak-ext=md]
         exclude: ^crates/loractl-core/tests/(fixtures|golden)/
       - id: end-of-file-fixer
         exclude: ^crates/loractl-core/tests/(fixtures|golden)/
