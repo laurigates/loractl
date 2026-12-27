@@ -226,8 +226,9 @@ compute:
 - **`metal`** (macOS) uses burn's native Metal shaders and is the one backend
   with bf16, the dtype the Krea 2 checkpoint ships in. It replaces the `candle`
   backend, which burn 0.22 no longer has. On the tiny test model its f32
-  gradients match the CPU and its bf16 gradients are within about 6%. **No
-  training step on the real Krea 2 weights has been made on it yet.**
+  gradients match the CPU and its bf16 gradients are within about 6%. One step on
+  the real Krea 2 weights (bf16, 512px, `grad_checkpointing: true`, no quant) ran on
+  an M4 Pro with 48 GB, with a 35.8 GB peak. **Longer runs have not been tested.**
 - **`cuda`** (needs the NVIDIA driver and CUDA toolkit to run) is wired into both
   trainers, **f32-only**. `tch` (libtorch) remains compile-gated.
 

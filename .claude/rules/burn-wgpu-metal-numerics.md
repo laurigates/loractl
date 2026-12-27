@@ -133,12 +133,15 @@ Consequences:
 - **Not distillable to plain burn**: six standalone attempts (generic
   transformer block, expand-GQA, pad-row masks, broadcast-matmul micro)
   all pass — the trigger needs the MMDiT graph.
-- **bf16 on Metal is tested on the tiny model only.** burn 0.21's candle backend trained
+- **bf16 on Metal has run one real step.** burn 0.21's candle backend trained
   correctly in bf16 (one 12B 512px step, 35.6 GB peak, with two candle patches:
   huggingface/candle#4134 and #3851). burn 0.22 has no candle backend. Its
   replacement here is `compute.backend: metal`, burn's native Metal shaders, which
-  has bf16; its gradients are in the 0.22 table above. No step on the real weights has
-  been run.
+  has bf16; its gradients are in the 0.22 table above. One Krea-2-Raw step at 512px
+  (batch 1, rank 16 on 196 sites, `grad_checkpointing: true`; M4 Pro 48 GB, `fc11a06`,
+  2026-12-27) peaked at 35.8 GB with no device warning or swap growth. The loss
+  (0.003418) and all saved tensors were finite and every B weight moved. That loss has
+  no reference run, and nothing longer than one step has been tried.
 - f32 weights (~49 GB) do not fit the 48 GB Mac, so wgpu f32 is no real-model route
   there. The pure-Rust real run closed on the Linux RTX 4090 instead (#25,
   2026-07-23): cuda f32 + `quant: int4` + `grad_checkpointing: true` (ADR-0005
@@ -167,7 +170,8 @@ Consequences:
   cuda-f32 clean) belongs on #5162 — it moves the bug from "Metal compiler"
   to "cubecl/burn autodiff path".
 - burn 0.22 reworked graph capture, fusion and memory in exactly this
-  neighborhood. The ladder has been run on it except for the real-model step on Metal.
+  neighborhood. The ladder has been run on it, with one real-model step on Metal
+  instead of two.
 
 [tracel-ai/burn#5162]: https://github.com/tracel-ai/burn/issues/5162
 [tracel-ai/cubecl#1375]: https://github.com/tracel-ai/cubecl/issues/1375
