@@ -9,11 +9,11 @@ anchors:
       with it — export keys are derived from that same order.
     at:
       - crates/loractl-core/src/adapters.rs > build_adapters
-      - crates/loractl-core/src/adapters.rs > LoraAdapters
-    hash: 2:c3c9b0713e7c
+      - crates/loractl-core/src/adapters.rs > LoraAdapters@1
+    hash: 2:bbf204e2092b
     id: c_18c63b4af10032680001
-    verified_at: 2026-12-22T17:13:08Z
-    verified_commit: 6129ed1bdc15492f498d58c4a6275b6826bb3c58
+    verified_at: 2026-12-23T05:45:45Z
+    verified_commit: d3d22a26d2fb2f23affa91f7c975dec266b11116
   - claim: >
       The export is the interop boundary and its layout is load-bearing: burn's `A` is
       [d_in, rank] and `B` is [rank, d_out], both transposed on the way out to kohya's
@@ -24,10 +24,10 @@ anchors:
       - crates/loractl-core/src/export.rs > export_adapters
       - crates/loractl-core/src/export.rs > export_adapters_checked
       - crates/loractl-core/src/export.rs > import_adapters
-    hash: 2:2c1a2b77d71f
+    hash: 2:30e92c331c37
     id: c_18c63b4af1e172780002
-    verified_at: 2026-12-24T04:38:42Z
-    verified_commit: 289b07226e41d7d668562bd32d3b0008ff2994b1
+    verified_at: 2026-12-24T07:13:21Z
+    verified_commit: 07eca64f24e56a1eb5ced452b13e61f4f52dd6ea
 refs: []
 ---
 

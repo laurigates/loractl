@@ -4,7 +4,7 @@
 Input: the file named by LORACTL_RETENTION_LEDGER during a training run.
 
 NOTE: the burn-autodiff fork pin that emitted the `event` lines was removed
-once the #132 round closed, so on published burn 0.21 a ledger contains only
+once the #132 round closed, so on published burn a ledger contains only
 loractl's own `probe::phase` PHASE markers — the per-op attribution below
 will be empty. Re-pinning the fork (see the `ledger-probe` recipe in the
 justfile) restores the event lines and the `ledger.rs` module docs that

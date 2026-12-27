@@ -10,9 +10,10 @@
 //!   files, the `load_fp8_module` unused-keys guard, and the fp8-vs-dequant
 //!   twin-path forward agreement.
 
-use burn::backend::NdArray;
 use burn::tensor::DType;
-use burn_store::TensorSnapshot;
+use burn_store::bridge::to_data;
+use burn_store::burn_pack::Tensor as PackTensor;
+use loractl_core::cpu_device;
 use loractl_core::diffusion_trainer::load_fp8_module;
 use loractl_core::fp8::{e4m3fn_lut, is_fp8_checkpoint, load_fp8_snapshots};
 use loractl_core::mmdit::{Mmdit, MmditConfig};
@@ -98,18 +99,17 @@ fn byte_for(lut: &[f32; 256], v: f32) -> u8 {
         .unwrap_or_else(|| panic!("{v} is not exactly representable in e4m3fn")) as u8
 }
 
-fn find<'a>(snaps: &'a [TensorSnapshot], name: &str) -> &'a TensorSnapshot {
+fn find<'a>(snaps: &'a [PackTensor], name: &str) -> &'a PackTensor {
     snaps
         .iter()
-        .find(|s| s.full_path() == name)
+        .find(|s| s.name == name)
         .unwrap_or_else(|| panic!("snapshot '{name}' present"))
 }
 
-fn values(snaps: &[TensorSnapshot], name: &str) -> Vec<f32> {
-    find(snaps, name)
-        .to_data()
+fn values(snaps: &[PackTensor], name: &str) -> Vec<f32> {
+    to_data(find(snaps, name))
         .expect("snapshot materializes")
-        .into_vec::<f32>()
+        .try_into_vec::<f32>()
         .expect("f32 data")
 }
 
@@ -444,7 +444,7 @@ fn comfy_quant_and_input_scale_sidecars_are_dropped() {
         ],
     );
     let snaps = load_fp8_snapshots(&path).expect("inference-only sidecars load cleanly");
-    let mut names: Vec<String> = snaps.iter().map(|s| s.full_path()).collect();
+    let mut names: Vec<String> = snaps.iter().map(|s| s.name.clone()).collect();
     names.sort();
     assert_eq!(names, ["blk.bias", "blk.w.weight"]);
     // The dropped keys influence nothing: dequant still uses weight_scale.
@@ -485,7 +485,7 @@ fn non_fp8_tensors_pass_through_with_dtype_preserved() {
     // this loader, owns dtype conversion) — byte-identical lazy copies.
     let norm = find(&snaps, "blk.norm.scale");
     assert_eq!(norm.dtype, DType::BF16);
-    let data = norm.to_data().expect("bf16 snapshot materializes");
+    let data = to_data(norm).expect("bf16 snapshot materializes");
     assert_eq!(data.as_bytes(), &bf16_bytes[..]);
 }
 
@@ -702,9 +702,9 @@ fn unexpected_keys_are_hard_error_listing_them() {
     let path = dir.0.join("extras.safetensors");
     safetensors::serialize_to_file(views, None, &path).expect("write the extended fixture");
 
-    let device = Default::default();
-    let init = Mmdit::<NdArray>::init(MmditConfig::tiny_krea2(), &device);
-    let err = load_fp8_module(init, &path, &Mmdit::<NdArray>::key_remap(), "MMDiT")
+    let device = cpu_device();
+    let init = Mmdit::init(MmditConfig::tiny_krea2(), &device);
+    let err = load_fp8_module(init, &path, &Mmdit::key_remap(), "MMDiT", &device)
         .unwrap_err()
         .to_string();
     assert!(err.contains("last.up"), "lists the first leftover: {err}");
@@ -724,32 +724,33 @@ fn fp8_and_dequant_twin_paths_agree() {
     use burn::tensor::{Tensor, TensorData};
     use burn_store::{KeyRemapper, ModuleSnapshot, PyTorchToBurnAdapter, SafetensorsStore};
 
-    let device = Default::default();
+    let device = cpu_device();
     let cfg = MmditConfig::tiny_krea2();
 
     // Path 1: the trainer's scaled-fp8 loader over the quantized fixture
     // (whose sidecars include one per-channel [256] scale, so this also
     // exercises that branch end-to-end).
-    let init = Mmdit::<NdArray>::init(cfg.clone(), &device);
+    let init = Mmdit::init(cfg.clone(), &device);
     let fp8_model = load_fp8_module(
         init,
         Path::new(TURBO_FP8),
-        &Mmdit::<NdArray>::key_remap(),
+        &Mmdit::key_remap(),
         "tiny-krea2 fp8 MMDiT",
+        &device,
     )
     .expect("the scaled-fp8 fixture loads");
 
     // Path 2: the already-proven burn-store path over the f32 twin torch
     // dequantized from the same fp8 payload at fixture-generation time.
-    let remapper = KeyRemapper::from_patterns(Mmdit::<NdArray>::key_remap().to_vec())
-        .expect("valid remap patterns");
+    let remapper =
+        KeyRemapper::from_patterns(Mmdit::key_remap().to_vec()).expect("valid remap patterns");
     // `BaseLinear` enum sites: skip the variant name in key paths (matches
     // `load_fp8_module`'s path, so the twin loads land identical keys).
     let mut store = SafetensorsStore::from_file(TURBO_DEQUANT)
         .remap(remapper)
         .skip_enum_variants(true)
         .with_from_adapter(PyTorchToBurnAdapter);
-    let mut dequant_model = Mmdit::<NdArray>::init(cfg.clone(), &device);
+    let mut dequant_model = Mmdit::init(cfg.clone(), &device);
     let result = dequant_model
         .load_from(&mut store)
         .expect("dequant twin loads");
@@ -764,25 +765,23 @@ fn fp8_and_dequant_twin_paths_agree() {
     // tokens, a 2×2 patch grid (4 image tokens of channels·patch² features).
     let (txtlen, imglen) = (3usize, 4usize);
     let imgdim = cfg.channels * cfg.patch * cfg.patch;
-    let img = Tensor::<NdArray, 1>::from_data(
+    let img = Tensor::<1>::from_data(
         TensorData::new(ramp(imglen * imgdim, 0.37), [imglen * imgdim]),
         &device,
     )
     .reshape([1, imglen, imgdim]);
     let ctx_len = txtlen * cfg.txtlayers * cfg.txtdim;
-    let context =
-        Tensor::<NdArray, 1>::from_data(TensorData::new(ramp(ctx_len, 0.23), [ctx_len]), &device)
-            .reshape([1, txtlen, cfg.txtlayers, cfg.txtdim]);
-    let t = Tensor::<NdArray, 1>::from_data(TensorData::new(vec![0.5f32], [1]), &device);
+    let context = Tensor::<1>::from_data(TensorData::new(ramp(ctx_len, 0.23), [ctx_len]), &device)
+        .reshape([1, txtlen, cfg.txtlayers, cfg.txtdim]);
+    let t = Tensor::<1>::from_data(TensorData::new(vec![0.5f32], [1]), &device);
     // Text at the origin, image tokens on the 2×2 patch grid.
     let mut pos = vec![0.0f32; txtlen * 3];
     for i in 0..imglen {
         pos.extend([0.0, (i / 2) as f32, (i % 2) as f32]);
     }
-    let pos =
-        Tensor::<NdArray, 1>::from_data(TensorData::new(pos, [(txtlen + imglen) * 3]), &device)
-            .reshape([1, txtlen + imglen, 3]);
-    let mask = Tensor::<NdArray, 2>::ones([1, txtlen + imglen], &device);
+    let pos = Tensor::<1>::from_data(TensorData::new(pos, [(txtlen + imglen) * 3]), &device)
+        .reshape([1, txtlen + imglen, 3]);
+    let mask = Tensor::<2>::ones([1, txtlen + imglen], &device);
 
     let out_fp8 = fp8_model.forward(
         img.clone(),
@@ -793,8 +792,12 @@ fn fp8_and_dequant_twin_paths_agree() {
     );
     let out_dequant = dequant_model.forward(img, context, t, pos, mask);
 
-    let a: Vec<f32> = out_fp8.into_data().convert::<f32>().into_vec().unwrap();
-    let b: Vec<f32> = out_dequant.into_data().convert::<f32>().into_vec().unwrap();
+    let a: Vec<f32> = out_fp8.into_data().convert::<f32>().try_into_vec().unwrap();
+    let b: Vec<f32> = out_dequant
+        .into_data()
+        .convert::<f32>()
+        .try_into_vec()
+        .unwrap();
     assert_eq!(a.len(), b.len());
     let max_diff = a
         .iter()

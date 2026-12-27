@@ -142,10 +142,10 @@ jobs:
         run: just test-cuda
 
   # wgpu on this Linux box resolves to the Vulkan path, which burn#5162
-  # corrupts (params-only pruned backward — see the cross-platform truth table
-  # in .claude/rules/burn-wgpu-metal-numerics.md). This job may come back RED
-  # until the upstream fix lands; it is kept as the CAEF-mirror portability
-  # proof and the canary that flips green when burn#5162 is fixed.
+  # corrupted under burn 0.21 (params-only pruned backward — see the
+  # cross-platform truth table in .claude/rules/burn-wgpu-metal-numerics.md).
+  # Under 0.22 the f32 smoke passes and the f16 smoke still ends in NaN, so this
+  # job comes back RED; it is kept as the CAEF-mirror portability proof.
   wgpu-smokes:
     name: wgpu smokes (self-hosted GPU)
     if: inputs.suite == 'wgpu' || inputs.suite == 'all'
@@ -244,12 +244,11 @@ jobs:
       #
       #   * A missing dataset surfaced as `reading dataset directory <path>`
       #     only after a full model load.
-      #   * GPU contention surfaced as `non-finite loss (NaN) at step 1`. That
-      #     is not a numerics failure — ComfyUI was holding 17.6 GB of the
-      #     24.5 GB card, allocations failed, and the run trained on corrupt
-      #     values. Per ADR-0005 the giveaway is `Memory page 0 doesn't exist`
-      #     on a `DS*` thread (a failed alloc leaves its handle at the
-      #     uninitialized {pool:0,page:0} default), which cubecl swallows.
+      #   * GPU contention surfaced as `non-finite loss (NaN) at step 1` on
+      #     burn 0.21. That was not a numerics failure — ComfyUI was holding
+      #     17.6 GB of the 24.5 GB card, allocations failed, and the run
+      #     trained on corrupt values (ADR-0005). On burn 0.22 the failed
+      #     allocation itself should end the run (Addendum 5).
       #
       # 4 GiB of headroom is the floor, not the requirement: the measured
       # int4 + block-checkpointing config peaks at 19.4 GB (ADR-0005 Addendum

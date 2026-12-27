@@ -12,10 +12,14 @@
 //! parity proofs live per-milestone, and the real training run is the
 //! interop step tracked on #25.
 
+#[cfg(feature = "cuda")]
+mod common;
+
 use loractl_core::config::{
     BucketMode, DatasetConfig, LoraConfig, ModelConfig, ModelVariant, OptimConfig, OutputConfig,
     TargetSpec, TaskKind,
 };
+use loractl_core::cpu_device;
 use loractl_core::{DiffusionTrainer, PhaseName, TrainConfig, TrainEvent, Trainer, read_metadata};
 use std::path::{Path, PathBuf};
 
@@ -23,7 +27,7 @@ const BUNDLE: &str = "tests/fixtures/tiny-krea2";
 const DATASET: &str = "tests/fixtures/dataset-tiny";
 const STEPS: u64 = 12;
 
-/// burn's backend RNG is process-global (`B::seed` swaps one shared seed),
+/// burn's backend RNG is process-global (`Device::seed` swaps one shared seed),
 /// so two trainings running in parallel interleave their draws and destroy
 /// the reseeded determinism this file asserts. Every training test in this
 /// binary serializes on this lock; a poisoned lock (a panicked sibling) is
@@ -96,6 +100,35 @@ fn cache_snapshot(dataset: &Path) -> Vec<(String, std::time::SystemTime)> {
         .collect();
     listing.sort();
     listing
+}
+
+/// Every file in `dirs` has the mode `File::create` gives a new one, so another
+/// user (a ComfyUI in a container) can read an adapter. safetensors writes
+/// through a temporary file of its own, whose mode is 0600.
+#[cfg(unix)]
+fn assert_ordinary_modes(dirs: &[&Path]) {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    for dir in dirs {
+        let control = dir.join("control");
+        std::fs::File::create(&control).unwrap();
+        let expected = mode(&control);
+        std::fs::remove_file(&control).unwrap();
+        let files: Vec<PathBuf> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.is_file())
+            .collect();
+        assert!(
+            !files.is_empty(),
+            "nothing was written to {}",
+            dir.display()
+        );
+        for file in files {
+            let actual = mode(&file);
+            assert_eq!(actual, expected, "{actual:o} on {}", file.display());
+        }
+    }
 }
 
 fn config(out: &TempDir, dataset: PathBuf) -> TrainConfig {
@@ -201,6 +234,9 @@ fn tiny_krea2_lora_trains_end_to_end_and_exports_kohya() {
     ] {
         assert!(keys.contains(&expect.to_string()), "missing key {expect}");
     }
+
+    #[cfg(unix)]
+    assert_ordinary_modes(&[adapter.parent().unwrap(), &dataset.join(".loractl-cache")]);
 
     // Checkpoints are the SAME kohya export, not just files that
     // exist: each must deserialize to the identical key layout (review — a
@@ -643,7 +679,7 @@ fn diffusion_cuda_f16_bails_loudly() {
 /// bit-identity and no loss-decrease bound (12 steps on random tiny weights).
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "requires an NVIDIA GPU (CUDA toolkit at build time); run via `just test-cuda`"]
+#[ignore = "requires an NVIDIA GPU; run via `just test-cuda`"]
 fn tiny_krea2_cuda_f32_trains_e2e() {
     use loractl_core::config::BackendKind;
 
@@ -655,11 +691,15 @@ fn tiny_krea2_cuda_f32_trains_e2e() {
     let mut config = config(&out, dataset);
     config.compute.backend = BackendKind::Cuda;
 
+    let device = common::gpu_device(&config.compute, "Cuda");
     let mut losses = Vec::new();
     let mut finished_path = None;
     let adapter = DiffusionTrainer
         .train(&config, &mut |event| match event {
-            TrainEvent::Step { loss, .. } => losses.push(loss),
+            TrainEvent::Step { loss, .. } => {
+                common::assert_in_use(&device);
+                losses.push(loss);
+            }
             TrainEvent::Finished { adapter_path } => finished_path = Some(adapter_path),
             _ => {}
         })
@@ -1081,12 +1121,11 @@ fn merge_phase_is_emitted_before_injection_and_the_first_step() {
 /// #175 **at the call site**: the trainer reads a batch's cache files *inside*
 /// the step loop, not once up front.
 ///
-/// `tests/dataset_residency.rs` proves `PreparedDataset` cannot hold the
-/// dataset — it is a plan with no `B: Backend` parameter, and `load_batch`
-/// costs one batch. None of that constrains the **caller**. Hoisting
+/// `tests/dataset_residency.rs` proves `PreparedDataset` does not hold the
+/// dataset — it is a plan, and `load_batch` costs one batch. None of that constrains the **caller**. Hoisting
 /// `let batches: Vec<_> = plans.iter().map(|p| prepared.load_batch(p, &device))
-/// .collect::<Result<_>>()?;` above `for step in 1..=total` compiles, keeps
-/// the type non-generic, yields bit-identical losses, and restores exactly
+/// .collect::<Result<_>>()?;` above `for step in 1..=total` compiles,
+/// yields bit-identical losses, and restores exactly
 /// the O(dataset) residency #175 removed — with every other test green.
 ///
 /// So this pins the observable consequence of loading per step: the cache
@@ -1269,8 +1308,8 @@ fn a_run_that_never_applies_an_update_fails() {
     // nothing to the forward, so the loss is finite, but the gradient of
     // `lora_up` carries `lora_down` times alpha and overflows at any loss scale.
     cfg.lora.alpha = 1e30;
-    let device = Default::default();
-    let mut set = loractl_core::build_adapters::<loractl_core::NdArray>(
+    let device = cpu_device();
+    let mut set = loractl_core::build_adapters(
         &loractl_core::MmditConfig::tiny_krea2().injectable_sites(),
         &cfg.lora,
         &device,

@@ -46,5 +46,5 @@ flow:
 # Compute backend + device (M7). Optional — omitting this block runs on the
 # ndarray CPU backend. GPU backends need the matching build feature.
 # compute:
-#   backend: ndarray # ndarray (default, CPU/offline) | wgpu (GPU: Metal on macOS) | cuda | tch
+#   backend: ndarray # ndarray (default, CPU/offline) | wgpu (GPU: Metal on macOS) | metal | cuda | tch
 #   device: 0        # GPU ordinal; ignored by ndarray

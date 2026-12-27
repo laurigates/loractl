@@ -52,14 +52,10 @@
 //! The trainer's compute backend is selected at run time from
 //! [`TrainConfig::compute`] ([`ComputeConfig`]/[`BackendKind`]). `ndarray` (CPU)
 //! is always compiled and is the default, so `cargo test` / CI stay offline;
-//! GPU backends (`wgpu`, `cuda`, `tch`) are opt-in cargo features and dispatched
-//! at run time inside [`BurnTrainer`], leaving every front-end seam untouched.
+//! GPU backends (`wgpu`, `metal`, `cuda`, `tch`) are opt-in cargo features.
+//! [`compute`] turns the config into a device, leaving every front-end seam
+//! untouched.
 
-// burn's cubecl/wgpu backends generate deeply-nested associated-type chains that
-// overflow the default recursion limit of 128 once the `wgpu` feature compiles.
-// Inert for the default ndarray build; bump higher if a `--features wgpu` build
-// ever reports a recursion-limit overflow.
-#![recursion_limit = "256"]
 // Core is the pipeline's public contract, and its front-ends read these docs;
 // keep every public item documented. `just lint` runs clippy with `-D
 // warnings`, so once the existing gaps are filled this warn is effectively a
@@ -67,6 +63,7 @@
 #![warn(missing_docs)]
 
 pub mod accuracy;
+mod adamw;
 pub mod adapter;
 pub mod adapters;
 mod atomic_file;
@@ -75,6 +72,7 @@ pub mod block_ckpt;
 pub mod burn_trainer;
 pub mod cache_guard;
 pub mod captions;
+pub mod compute;
 pub mod config;
 pub mod dataset;
 mod device_watch;
@@ -110,7 +108,7 @@ pub use config::{
     BackendKind, BucketMode, ComputeConfig, FlowConfig, MetadataConfig, ModelVariant, Precision,
     Quant, ResumeConfig, ScheduleConfig, ScheduleKind, ShiftMode, TaskKind, TrainConfig,
 };
-pub use diffusion_trainer::{CastFloatsAdapter, DiffusionTrainer};
+pub use diffusion_trainer::DiffusionTrainer;
 pub use event::{PhaseCounters, PhaseName, TrainEvent};
 pub use export::{ExportFormat, export_adapters, import_adapters};
 pub use gpt2::{Gpt2, Gpt2Config, Gpt2Trace};
@@ -124,9 +122,9 @@ pub use qwen3vl::{Qwen3VlConditioner, Qwen3VlConfig, Qwen3VlEncoder};
 pub use resume::{ResumePlan, ResumeProvenance, optim_sidecar_path, plan_resume};
 pub use train::{MockTrainer, Trainer, is_builtin_demo_base, select_trainer};
 
-// Re-exported so `loractl-cli` can name the concrete inference backend/device
+// Re-exported so `loractl-cli` can name the inference device
 // (`sample()` in `cli.rs`) without needing its own direct `burn` dependency —
 // keeping the CLI's `Cargo.toml` from having to track burn's version/features
 // a second time in lockstep with this crate's.
-pub use burn::backend::NdArray;
 pub use burn::tensor::Device;
+pub use compute::cpu_device;

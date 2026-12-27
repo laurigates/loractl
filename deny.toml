@@ -25,7 +25,7 @@ allow = [
 ]
 
 [bans]
-# The burn 0.21 tree legitimately pulls duplicate versions of some crates
+# The burn 0.22 tree legitimately pulls duplicate versions of some crates
 # (getrandom, rand_core, hashbrown, windows-sys, …) — warn, do not fail.
 multiple-versions = "warn"
 

@@ -16,17 +16,15 @@
 //! owns the transpose, so the Python reference and this test both compare
 //! against the already-transposed golden with zero transposing here.
 
-use burn::backend::NdArray;
 use burn::module::Param;
 use burn::nn::{DropoutConfig, Linear};
-use burn::tensor::{TensorData, Tolerance};
+use burn::tensor::{Tensor, TensorData, Tolerance};
 use loractl_core::LoraDelta;
 use loractl_core::adapters::LoraAdapters;
-use loractl_core::export::{ExportFormat, export_adapters};
+use loractl_core::cpu_device;
+use loractl_core::export::{ExportFormat, export_adapters, import_adapters};
 use safetensors::SafeTensors;
 use std::path::PathBuf;
-
-type TB = NdArray;
 
 // FIXED constants (burn `[d_in, d_out]`, row-major). These MUST match
 // `reference/lora_export_reference.py` verbatim — the golden is derived from the
@@ -84,15 +82,15 @@ fn view_f32(view: &safetensors::tensor::TensorView) -> Vec<f32> {
 fn kohya_export_matches_golden() {
     let golden: Golden = serde_json::from_str(include_str!("golden/lora_export.json"))
         .expect("golden fixture parses");
-    let device = Default::default();
+    let device = cpu_device();
 
     // Build the one-delta set by struct literal so every weight is a fixed
     // constant. scaling = alpha / rank = 8 / 2 = 4.
-    let lora_a = Linear::<TB> {
+    let lora_a = Linear {
         weight: Param::from_data(TensorData::new(A_INIT.to_vec(), [4, 2]), &device),
         bias: None,
     };
-    let lora_b = Linear::<TB> {
+    let lora_b = Linear {
         weight: Param::from_data(TensorData::new(B_INIT.to_vec(), [2, 6]), &device),
         bias: None,
     };
@@ -160,13 +158,13 @@ fn kohya_export_matches_golden() {
 fn multi_delta_export_writes_distinct_keys_per_target() {
     use std::collections::HashSet;
 
-    let device = Default::default();
+    let device = cpu_device();
     let targets = ["transformer.h.0.attn.c_attn", "transformer.h.1.mlp.c_fc"];
     // Values are irrelevant here (we assert on keys/count, not numerics), so a
     // plain `new` per site is enough; the two deltas differ in shape.
     let deltas = vec![
-        LoraDelta::<TB>::new(4, 6, 2, 8.0, 0.0, &device),
-        LoraDelta::<TB>::new(8, 5, 3, 6.0, 0.0, &device),
+        LoraDelta::new(4, 6, 2, 8.0, 0.0, &device),
+        LoraDelta::new(8, 5, 3, 6.0, 0.0, &device),
     ];
     let set = LoraAdapters {
         deltas,
@@ -207,12 +205,12 @@ fn multi_delta_export_writes_distinct_keys_per_target() {
 /// file is opened, so an earlier export at the same path survives.
 #[test]
 fn a_non_finite_factor_is_refused_and_the_previous_export_survives() {
-    let device = Default::default();
+    let device = cpu_device();
     let export = |a: f32, b: f32, path: &std::path::Path| {
         let (mut a_init, mut b_init) = (A_INIT.to_vec(), B_INIT.to_vec());
         a_init[3] = a;
         b_init[5] = b;
-        let linear = |values: Vec<f32>, dims: [usize; 2]| Linear::<TB> {
+        let linear = |values: Vec<f32>, dims: [usize; 2]| Linear {
             weight: Param::from_data(TensorData::new(values, dims), &device),
             bias: None,
         };
@@ -241,4 +239,30 @@ fn a_non_finite_factor_is_refused_and_the_previous_export_survives() {
         assert!(format!("{err:#}").contains(key), "{err:#}");
         assert_eq!(std::fs::read(&path).unwrap(), good, "{key}");
     }
+}
+
+/// Imported factors keep training: they land on the device of the parameters
+/// they replace, with its autodiff. On a plain device a resumed run would have
+/// no gradients.
+#[test]
+fn imported_factors_stay_on_the_autodiff_device() {
+    let device = cpu_device().autodiff();
+    let adapters = || LoraAdapters {
+        deltas: vec![LoraDelta::new(4, 6, RANK, ALPHA, 0.0, &device)],
+        targets: vec![PATH.to_string()],
+    };
+    let out = TempDir::new("adapter-import-autodiff");
+    let path = out.0.join("adapter.safetensors");
+    export_adapters(&adapters(), ExportFormat::KohyaSs, None, &path).expect("export");
+
+    let mut resumed = adapters();
+    import_adapters(&mut resumed, ExportFormat::KohyaSs, &path).expect("import");
+    let delta = &resumed.deltas[0];
+    for factor in [&delta.lora_a.weight, &delta.lora_b.weight] {
+        assert!(factor.val().device().is_autodiff());
+    }
+    let x = Tensor::<2>::ones([1, 4], &device);
+    let grads = delta.forward(x).sum().backward();
+    assert!(delta.lora_a.weight.val().grad(&grads).is_some());
+    assert!(delta.lora_b.weight.val().grad(&grads).is_some());
 }

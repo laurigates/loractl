@@ -9,32 +9,30 @@
 //! same semantics as `sampling.py`'s einops strings, expressed without
 //! reshape/permute), plus hand-computed literals for human-readable spots.
 
-use burn::backend::NdArray;
 use burn::tensor::{Tensor, TensorData};
+use loractl_core::cpu_device;
 use loractl_core::mmdit::{krea2_positions, patchify};
-
-type TB = NdArray;
 
 /// `patchify` must be `sampling.py`'s
 /// `rearrange("b c (h ph) (w pw) -> b (h w) (c ph pw)")`: tokens in row-major
 /// patch-grid order, each token channel-major (`c`, then `ph`, then `pw`).
 #[test]
 fn patchify_matches_the_channel_major_rearrange() {
-    let device = Default::default();
+    let device = cpu_device();
     let (b, c, h, w, p) = (2usize, 2usize, 4usize, 6usize, 2usize);
     let (gh, gw) = (h / p, w / p);
 
     // arange input: value == flat index, so every output element identifies
     // exactly which input element landed there.
     let n = b * c * h * w;
-    let input = Tensor::<TB, 4>::from_data(
+    let input = Tensor::<4>::from_data(
         TensorData::new((0..n).map(|i| i as f32).collect::<Vec<_>>(), [b, c, h, w]),
         &device,
     );
 
     let out = patchify(input, p);
     assert_eq!(out.dims(), [b, gh * gw, c * p * p]);
-    let out: Vec<f32> = out.into_data().convert::<f32>().into_vec().unwrap();
+    let out: Vec<f32> = out.into_data().convert::<f32>().try_into_vec().unwrap();
 
     // Independent derivation: out[bi][r*gw + col][ch*p*p + pr*p + pc]
     //   == input[bi][ch][r*p + pr][col*p + pc], with input value = flat index.
@@ -75,12 +73,12 @@ fn patchify_matches_the_channel_major_rearrange() {
 /// patch-grid order, identical across the batch.
 #[test]
 fn krea2_positions_match_the_prepare_grid() {
-    let device = Default::default();
+    let device = cpu_device();
     let (txt_len, gh, gw, batch) = (3usize, 2usize, 3usize, 2usize);
 
-    let pos = krea2_positions::<TB>(txt_len, gh, gw, batch, &device);
+    let pos = krea2_positions(txt_len, gh, gw, batch, &device);
     assert_eq!(pos.dims(), [batch, txt_len + gh * gw, 3]);
-    let pos: Vec<f32> = pos.into_data().convert::<f32>().into_vec().unwrap();
+    let pos: Vec<f32> = pos.into_data().convert::<f32>().try_into_vec().unwrap();
 
     #[rustfmt::skip]
     let one_batch = [

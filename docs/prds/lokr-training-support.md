@@ -168,8 +168,7 @@ attach — preserving the "free attach-integrity check", `mmdit.rs:1314`).
   to the activation wall beyond what an equivalent LoRA delta would. This is
   non-negotiable given ADR-0005; the module's doc comment must state it.
 
-All ops are plain matmul/reshape — no custom autodiff op, no nested `backward()`
-(which deadlocks on burn 0.21, `.claude/rules/burn-nested-backward-and-param-clone.md`).
+All ops are plain matmul/reshape — no custom autodiff op, no nested `backward()`.
 
 `freeze` semantics and lazy-init care follow the existing LoRA pattern; only the
 zero-init factor's random draw is discarded, so no `burn-lazy-param-init.md`
@@ -270,14 +269,11 @@ test (`tests/adapter_export.rs`) pins our convention; the consumer-contract test
 
 ### 6. Block checkpointing — `crates/loractl-core/src/block_ckpt.rs`
 
-`track_adapters` (`block_ckpt.rs:81`) re-marks `require_grad` on
-`delta.lora_a.weight` and `delta.lora_b.weight`, preserving `ParamId` via
-`Param::initialized(weight.id, ...)` — the burn 0.21 `Param::clone`-drops-
-`require_grad` workaround (`.claude/rules/burn-nested-backward-and-param-clone.md`,
-§2). This loop **hard-codes the two LoRA weights**. For `AdapterDelta::Lokr`,
-**every LoKr factor** (`w1`/`w1_a`/`w1_b`, `w2`/`w2_a`/`w2_b`, `t2` — whichever
-are present) must be re-marked the same way, preserving each factor's id.
-Symmetrically, the per-block grad-collection loop (`block_ckpt.rs:192-200`) must
+The replayed adapters are marked trainable with `Module::train()`, which covers
+every float parameter of a delta, so new factors need nothing there (before burn
+0.22 a `track_adapters` helper listed them one by one). The per-block
+grad-collection loop in `checkpointed_step` still **hard-codes the two LoRA
+weights**. For `AdapterDelta::Lokr` it must
 enumerate and `GradientsParams`-collect every LoKr factor, or block-checkpointed
 LoKr training **silently trains nothing** (forward fine, zero grads, optimizer
 skips them — the exact failure that `tests/block_ckpt.rs`'s completeness
@@ -436,7 +432,6 @@ longer blocked; the estimate above is otherwise unchanged.)*
    dequant error differently than LoRA (the open #25 quality question, now
    tracked as [#159](https://github.com/laurigates/loractl/issues/159))? A/B is
    the only way to know; out of scope to answer here, in scope to note.
-6. **burn 0.22 migration.** The `AdapterDelta` enum + `track_adapters`
-   `require_grad` workaround are both burn-0.21-specific; PR #5045 fixes the
-   `Param::clone` drop on `main`. Confirm the enum + `skip_enum_variants`
-   approach survives the backend-erased-`Tensor` rework (#79) or plan the port.
+6. **burn 0.22.** The workspace is on 0.22 since #79, and `skip_enum_variants`
+   still exists there. The code samples in this document use the 0.21 types
+   (`LoraAdapters<B>`); drop the backend parameter when implementing.

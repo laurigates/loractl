@@ -15,31 +15,29 @@
 //! would be drawn AFTER the throwaway draw and this assertion would fail. Its own
 //! integration-test process, so the process-global ndarray RNG is uncontended.
 
-use burn::tensor::backend::Backend;
 use burn::tensor::{Distribution, Tensor};
-use loractl_core::{Device, LoraMlp, NdArray};
+use loractl_core::LoraMlp;
+use loractl_core::cpu_device;
 
-type B = NdArray;
-
-fn fc1_weights(model: &LoraMlp<B>) -> Vec<f32> {
+fn fc1_weights(model: &LoraMlp) -> Vec<f32> {
     model
         .fc1
         .weight
         .val()
         .into_data()
         .convert::<f32>()
-        .into_vec()
+        .try_into_vec()
         .unwrap()
 }
 
 #[test]
 fn eager_materialization_pins_frozen_base_against_intervening_rng() {
-    let device: Device<B> = Default::default();
+    let device = cpu_device();
 
     // Reference: construct immediately after seeding and read fc1 before anything
     // else draws from the RNG.
-    B::seed(&device, 42);
-    let m_ref = LoraMlp::<B>::new(8, 6, 4, 2, 8.0, 0.0, &device);
+    device.seed(42);
+    let m_ref = LoraMlp::new(8, 6, 4, 2, 8.0, 0.0, &device);
     let reference = fc1_weights(&m_ref);
 
     // Same seed, but draw from the RNG *between* construction and reading fc1.
@@ -47,9 +45,9 @@ fn eager_materialization_pins_frozen_base_against_intervening_rng() {
     // so fc1 must be identical to the reference. Remove the eager `.val()` in
     // `LoraMlp::new` and fc1 becomes lazy — drawn here, after the throwaway — and
     // this assertion fails.
-    B::seed(&device, 42);
-    let m2 = LoraMlp::<B>::new(8, 6, 4, 2, 8.0, 0.0, &device);
-    let _throwaway = Tensor::<B, 2>::random([16, 16], Distribution::Default, &device);
+    device.seed(42);
+    let m2 = LoraMlp::new(8, 6, 4, 2, 8.0, 0.0, &device);
+    let _throwaway = Tensor::<2>::random([16, 16], Distribution::Default, &device);
     let with_intervening_draw = fc1_weights(&m2);
 
     assert_eq!(

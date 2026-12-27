@@ -43,8 +43,8 @@ pub fn plausible(out: &[f32]) -> bool {
 ///
 /// `sync` must fully drain the device queue (block on the backend's device
 /// sync); without it you time async submission, not compute. This is the only
-/// trustworthy timer on the burn 0.21 / cubecl 0.10 stack — cubecl's profiled
-/// window only spans the first pass (cubecl#1421).
+/// trustworthy timer found on the burn 0.21 / cubecl 0.10 stack, whose profiled
+/// window only spanned the first pass (cubecl#1421); not re-checked since.
 pub fn time_wall_sync(
     iters: u32,
     warmup: u32,

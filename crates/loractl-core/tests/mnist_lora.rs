@@ -11,8 +11,6 @@
 //! test's must-haves are just: loss decreases and accuracy is real.
 
 #![cfg(feature = "mnist")]
-
-use burn::backend::{Autodiff, NdArray};
 use burn::data::dataset::Dataset;
 use burn::data::dataset::vision::MnistDataset;
 use burn::tensor::{Device, Tensor, TensorData};
@@ -20,10 +18,9 @@ use loractl_core::config::{
     BucketMode, ComputeConfig, DatasetConfig, LoraConfig, ModelConfig, OptimConfig, OutputConfig,
     TaskKind,
 };
+use loractl_core::cpu_device;
 use loractl_core::{BurnTrainer, TrainConfig, TrainEvent, Trainer};
 use std::path::PathBuf;
-
-type AB = Autodiff<NdArray>;
 
 const INPUT_DIM: usize = 784;
 const RANK: usize = 8;
@@ -35,11 +32,7 @@ fn mean(xs: &[f32]) -> f32 {
 
 /// Build a single evaluation batch from the first `cap` MNIST test items with the
 /// same preprocessing the trainer uses (flatten 28×28 → 784, normalize `/255`).
-fn eval_batch(
-    dataset: &MnistDataset,
-    device: &Device<AB>,
-    cap: usize,
-) -> (Tensor<AB, 2>, Vec<i64>) {
+fn eval_batch(dataset: &MnistDataset, device: &Device, cap: usize) -> (Tensor<2>, Vec<i64>) {
     let n = dataset.len().min(cap);
     let mut features = Vec::with_capacity(n * INPUT_DIM);
     let mut labels = Vec::with_capacity(n);
@@ -52,14 +45,14 @@ fn eval_batch(
         }
         labels.push(item.label as i64);
     }
-    let x = Tensor::<AB, 2>::from_data(TensorData::new(features, [n, INPUT_DIM]), device);
+    let x = Tensor::<2>::from_data(TensorData::new(features, [n, INPUT_DIM]), device);
     (x, labels)
 }
 
 #[test]
 #[ignore = "downloads MNIST over the network; run via `just test-mnist`"]
 fn mnist_lora_converges() {
-    let device: Device<AB> = Default::default();
+    let device = cpu_device().autodiff();
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -141,7 +134,7 @@ fn mnist_lora_converges() {
     // and score accuracy on the MNIST test split. `load_adapter` derives the
     // frozen base deterministically from the sidecar's seed/shape, so no
     // hardcoded hidden/class-count constants are needed here.
-    let model = loractl_core::adapter::load_adapter::<AB>(&adapter, &device)
+    let model = loractl_core::adapter::load_adapter(&adapter, &device)
         .expect("reload trained adapter record");
 
     let (x, labels) = eval_batch(&MnistDataset::test(), &device, 2_000);

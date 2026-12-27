@@ -20,12 +20,12 @@
 //!   diffusion trainer (the `tests/dropout.rs` shape, because `lora.dropout`
 //!   once shipped dead), while the default stays deterministic.
 
-use burn::backend::NdArray;
 use burn::tensor::{Int, Tensor, TensorData};
 use loractl_core::config::{
     DatasetConfig, LoraConfig, ModelConfig, ModelVariant, OptimConfig, OutputConfig, TargetSpec,
     TaskKind,
 };
+use loractl_core::cpu_device;
 use loractl_core::dataset::{
     CaptionDropout, ConditioningChoice, ConditioningPolicy, DropoutTally, PreparedDataset,
     plan_dataset, plan_for_step, prepare_dataset,
@@ -35,8 +35,6 @@ use loractl_core::{
 };
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
-
-type B = NdArray;
 
 const FINGERPRINT: &str = "mock-v1";
 
@@ -257,22 +255,18 @@ fn config(dir: &Path, rate: f32) -> DatasetConfig {
     }
 }
 
-fn mock_encode_image(x: Tensor<B, 4>) -> anyhow::Result<Tensor<B, 4>> {
+fn mock_encode_image(x: Tensor<4>) -> anyhow::Result<Tensor<4>> {
     Ok(burn::tensor::module::avg_pool2d(
         x,
-        [8, 8],
-        [8, 8],
-        [0, 0],
-        true,
-        false,
+        burn::tensor::ops::AvgPoolOptions::new([8, 8]).with_stride([8, 8]),
     ))
 }
 
 /// Conditioning filled with `caption.len() + 1` — so the empty caption is
 /// `1.0` and no real caption is — and a mask whose number of ones also depends
 /// on the caption, so a swapped mask is as visible as a swapped stack.
-fn mock_encode_caption(caption: &str) -> anyhow::Result<(Tensor<B, 4>, Tensor<B, 2, Int>)> {
-    let device = Default::default();
+fn mock_encode_caption(caption: &str) -> anyhow::Result<(Tensor<4>, Tensor<2, Int>)> {
+    let device = cpu_device();
     let cond = Tensor::from_data(
         TensorData::new(vec![caption.len() as f32 + 1.0; 4 * 2 * 8], [1, 4, 2, 8]),
         &device,
@@ -287,10 +281,10 @@ fn mock_encode_caption(caption: &str) -> anyhow::Result<(Tensor<B, 4>, Tensor<B,
 
 fn prepare(config: &DatasetConfig) -> (PreparedDataset, Vec<String>) {
     let seen = RefCell::new(Vec::new());
-    let prepared = prepare_dataset::<B>(
+    let prepared = prepare_dataset(
         config,
         FINGERPRINT,
-        &Default::default(),
+        &cpu_device(),
         mock_encode_image,
         |c| {
             seen.borrow_mut().push(c.to_string());
@@ -311,24 +305,24 @@ fn cache_files(dir: &Path) -> Vec<String> {
     names
 }
 
-fn flat(t: &Tensor<B, 4>) -> Vec<f32> {
+fn flat(t: &Tensor<4>) -> Vec<f32> {
     t.clone()
         .into_data()
         .convert::<f32>()
-        .into_vec::<f32>()
+        .try_into_vec::<f32>()
         .unwrap()
 }
 
-fn flat_mask(t: &Tensor<B, 2, Int>) -> Vec<i64> {
+fn flat_mask(t: &Tensor<2, Int>) -> Vec<i64> {
     t.clone()
         .into_data()
         .convert::<i64>()
-        .into_vec::<i64>()
+        .try_into_vec::<i64>()
         .unwrap()
 }
 
 /// The per-row conditioning fill of a batch (`[b, 4, 2, 8]`).
-fn row_fills(conditioning: &Tensor<B, 4>) -> Vec<f32> {
+fn row_fills(conditioning: &Tensor<4>) -> Vec<f32> {
     flat(conditioning).chunks(4 * 2 * 8).map(|c| c[0]).collect()
 }
 
@@ -372,17 +366,17 @@ fn a_positive_rate_caches_one_shared_empty_entry_and_leaves_per_stem_entries_cap
 
     // The per-stem entries still hold their own caption — dropout is NOT
     // baked into them. Row 0 (`a.png`, "a red fox") reads back as its caption.
-    let item = prepared.load_item::<B>(0, &Default::default()).unwrap();
+    let item = prepared.load_item(0, &cpu_device()).unwrap();
     assert_eq!(
         row_fills(&item.conditioning),
         vec!["a red fox".len() as f32 + 1.0]
     );
 
     // A fully warm rerun encodes nothing — the empty entry is a cache hit too.
-    let warm = prepare_dataset::<B>(
+    let warm = prepare_dataset(
         &config(&dir.0, 0.5),
         FINGERPRINT,
-        &Default::default(),
+        &cpu_device(),
         |_| panic!("warm cache must not re-encode an image"),
         |c| panic!("warm cache must not re-encode {c:?}"),
         |_| {},
@@ -408,16 +402,16 @@ fn planning_a_positive_rate_over_a_cache_without_the_empty_entry_is_a_loud_error
 #[test]
 fn an_empty_entry_that_cannot_batch_with_the_items_is_refused_at_plan_time() {
     let dir = fixture("dropout-shape");
-    let err = prepare_dataset::<B>(
+    let err = prepare_dataset(
         &config(&dir.0, 0.5),
         FINGERPRINT,
-        &Default::default(),
+        &cpu_device(),
         mock_encode_image,
         |c| {
             // The empty caption comes back a different length: a mixed batch
             // would panic in `Tensor::cat` at whichever step first mixes them.
             if c.is_empty() {
-                let device = Default::default();
+                let device = cpu_device();
                 Ok((
                     Tensor::from_data(
                         TensorData::new(vec![1.0f32; 2 * 2 * 8], [1, 2, 2, 8]),
@@ -441,12 +435,12 @@ fn rate_one_makes_every_row_the_empty_conditioning_and_leaves_latents_alone() {
     let (prepared, _) = prepare(&config(&dir.0, 1.0));
     let plans = prepared.batches(4);
     assert_eq!(plans.len(), 1);
-    let device = Default::default();
+    let device = cpu_device();
 
-    let plain = prepared.load_batch::<B>(&plans[0], &device).unwrap();
+    let plain = prepared.load_batch(&plans[0], &device).unwrap();
     let policy = CaptionDropout::new(1.0, 42).unwrap();
     let dropped = prepared
-        .load_batch_with::<B>(&plans[0], 3, &policy, &device)
+        .load_batch_with(&plans[0], 3, &policy, &device)
         .unwrap();
 
     assert_eq!(
@@ -481,13 +475,13 @@ fn rate_zero_policy_is_bit_identical_to_load_batch() {
     let dir = fixture("dropout-identity");
     let (prepared, _) = prepare(&config(&dir.0, 0.0));
     let plans = prepared.batches(4);
-    let device = Default::default();
-    let plain = prepared.load_batch::<B>(&plans[0], &device).unwrap();
+    let device = cpu_device();
+    let plain = prepared.load_batch(&plans[0], &device).unwrap();
     let policy = CaptionDropout::new(0.0, 42).unwrap();
     // Even routed through the policy path (which the trainer skips at rate 0),
     // nothing changes, and no empty entry is needed.
     let via = prepared
-        .load_batch_with::<B>(&plans[0], 9, &policy, &device)
+        .load_batch_with(&plans[0], 9, &policy, &device)
         .unwrap();
     assert_eq!(flat(&via.latents), flat(&plain.latents));
     assert_eq!(flat(&via.conditioning), flat(&plain.conditioning));
@@ -501,7 +495,7 @@ fn asking_for_an_empty_row_without_a_planned_empty_entry_is_an_error() {
     let plans = prepared.batches(4);
     let policy = CaptionDropout::new(1.0, 1).unwrap();
     // `DatasetBatch` is deliberately not `Debug`, so no `expect_err`.
-    let err = match prepared.load_batch_with::<B>(&plans[0], 1, &policy, &Default::default()) {
+    let err = match prepared.load_batch_with(&plans[0], 1, &policy, &cpu_device()) {
         Ok(_) => panic!("no empty entry was planned"),
         Err(e) => e,
     };
@@ -516,14 +510,14 @@ fn a_mid_rate_batch_substitutes_exactly_the_rows_the_policy_names() {
     let dir = fixture("dropout-mixed");
     let (prepared, _) = prepare(&config(&dir.0, 0.5));
     let plans = prepared.batches(4);
-    let device = Default::default();
+    let device = cpu_device();
     let policy = CaptionDropout::new(0.5, 42).unwrap();
     let own = [10.0f32, 12.0, 19.0, 4.0];
 
     let (mut dropped_rows, mut kept_rows) = (0, 0);
     for step in 1..=40u64 {
         let batch = prepared
-            .load_batch_with::<B>(&plans[0], step, &policy, &device)
+            .load_batch_with(&plans[0], step, &policy, &device)
             .unwrap();
         let fills = row_fills(&batch.conditioning);
         for (row, fill) in fills.iter().enumerate() {
@@ -553,14 +547,14 @@ fn a_resumed_run_reproduces_the_original_drop_pattern() {
     // step 7, as `plan.start_step()` does. Its steps must equal run one's.
     let dir = fixture("dropout-resume");
     let (first, _) = prepare(&config(&dir.0, 0.5));
-    let device = Default::default();
+    let device = cpu_device();
     let policy_one = CaptionDropout::new(0.5, 42).unwrap();
     let plans = first.batches(4);
     let original: Vec<Vec<f32>> = (1..=12u64)
         .map(|step| {
             row_fills(
                 &first
-                    .load_batch_with::<B>(&plans[0], step, &policy_one, &device)
+                    .load_batch_with(&plans[0], step, &policy_one, &device)
                     .unwrap()
                     .conditioning,
             )
@@ -573,7 +567,7 @@ fn a_resumed_run_reproduces_the_original_drop_pattern() {
     for step in 7..=12u64 {
         let resumed = row_fills(
             &second
-                .load_batch_with::<B>(&plans[0], step, &policy_two, &device)
+                .load_batch_with(&plans[0], step, &policy_two, &device)
                 .unwrap()
                 .conditioning,
         );
@@ -636,12 +630,12 @@ fn the_tally_equals_the_rows_batch_assembly_actually_substitutes() {
     // resume-shaped range, not an estimate from the configured rate.
     let dir = fixture("dropout-tally-assembly");
     let (prepared, _) = prepare(&config(&dir.0, 0.5));
-    let device = Default::default();
+    let device = cpu_device();
     let policy = CaptionDropout::new(0.5, 42).unwrap();
     let plans = prepared.batches(3);
     let empty_fill = row_fills(
         &prepared
-            .load_batch_with::<B>(&plans[0], 1, &CaptionDropout::new(1.0, 0).unwrap(), &device)
+            .load_batch_with(&plans[0], 1, &CaptionDropout::new(1.0, 0).unwrap(), &device)
             .unwrap()
             .conditioning,
     )[0];
@@ -652,7 +646,7 @@ fn the_tally_equals_the_rows_batch_assembly_actually_substitutes() {
         let plan = plan_for_step(&plans, step);
         let fills = row_fills(
             &prepared
-                .load_batch_with::<B>(plan, step, &policy, &device)
+                .load_batch_with(plan, step, &policy, &device)
                 .unwrap()
                 .conditioning,
         );

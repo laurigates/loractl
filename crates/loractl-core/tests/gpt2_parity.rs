@@ -16,15 +16,11 @@
 //! logits cosine similarity) guards against a tolerance masking a real error.
 
 mod common;
-
-use burn::backend::NdArray;
 use burn::tensor::{Int, Tensor, TensorData};
 use common::{assert_stage, cosine};
+use loractl_core::cpu_device;
 use loractl_core::gpt2::{Gpt2, Gpt2Config};
 use serde::Deserialize;
-
-/// Plain (no-autodiff) CPU backend — this is a pure forward-parity check.
-type B = NdArray;
 
 const GOLDEN: &str = include_str!("fixtures/gpt2_tiny_golden.json");
 const SAFETENSORS: &str = "tests/fixtures/tiny-gpt2/model.safetensors";
@@ -44,16 +40,16 @@ struct Golden {
 /// Load the tiny GPT-2 fixture into a burn [`Gpt2`], asserting the state-dict
 /// mapping is clean: no load errors, and no missing parameters (the tied head
 /// has no separate param, so nothing should be missing).
-fn load_tiny() -> Gpt2<B> {
+fn load_tiny() -> Gpt2 {
     use burn_store::{KeyRemapper, ModuleSnapshot, SafetensorsStore};
 
-    let device = Default::default();
-    let mut model = Gpt2::<B>::init(Gpt2Config::tiny(), &device);
+    let device = cpu_device();
+    let mut model = Gpt2::init(Gpt2Config::tiny(), &device);
 
     // The ONLY remapping GPT-2 needs: LayerNorm weight/bias -> burn gamma/beta.
     // Everything else loads by name with NO transpose (Conv1D weights are
     // already burn's [in, out] Linear layout).
-    let remapper = KeyRemapper::from_patterns(Gpt2::<B>::layernorm_key_remap().to_vec())
+    let remapper = KeyRemapper::from_patterns(Gpt2::layernorm_key_remap().to_vec())
         .expect("valid LayerNorm remap patterns");
     let mut store = SafetensorsStore::from_file(SAFETENSORS)
         .allow_partial(true) // tolerate the absent tied-head key (see module docs)
@@ -85,8 +81,11 @@ fn load_tiny() -> Gpt2<B> {
 
 /// Flatten a burn tensor to a row-major `Vec<f32>` (matching the golden's flat
 /// layout).
-fn flatten<const D: usize>(t: Tensor<B, D>) -> Vec<f32> {
-    t.into_data().convert::<f32>().into_vec::<f32>().unwrap()
+fn flatten<const D: usize>(t: Tensor<D>) -> Vec<f32> {
+    t.into_data()
+        .convert::<f32>()
+        .try_into_vec::<f32>()
+        .unwrap()
 }
 
 #[test]
@@ -111,12 +110,12 @@ fn tiny_gpt2_forward_matches_pytorch_golden() {
         "the tied head must NOT have a safetensors key"
     );
 
-    let device = Default::default();
+    let device = cpu_device();
     let model = load_tiny();
 
     let seq = golden.input_ids.len();
     let ids =
-        Tensor::<B, 1, Int>::from_data(TensorData::new(golden.input_ids.clone(), [seq]), &device)
+        Tensor::<1, Int>::from_data(TensorData::new(golden.input_ids.clone(), [seq]), &device)
             .reshape([1, seq]);
 
     let trace = model.forward_trace(ids);

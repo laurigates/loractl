@@ -25,7 +25,6 @@
 //! — either write it, or add it to [`DELIBERATELY_OMITTED`] with a reason
 //! that is true. Never silence it by trimming the golden.
 
-use burn::backend::NdArray;
 use burn::module::Param;
 use burn::nn::{DropoutConfig, Linear};
 use burn::tensor::TensorData;
@@ -35,13 +34,12 @@ use loractl_core::config::{
     BucketMode, DatasetConfig, LoraConfig, MetadataConfig, ModelConfig, ModelVariant, OptimConfig,
     OutputConfig, TargetSpec, TaskKind, TrainConfig,
 };
+use loractl_core::cpu_device;
 use loractl_core::dataset::{Bucket, DatasetEntry};
 use loractl_core::export::{ExportFormat, export_adapters};
 use loractl_core::metadata::{DatasetFacts, LoraMetadata, RunFacts, build_metadata, read_metadata};
 use serde::Deserialize;
 use std::path::PathBuf;
-
-type TB = NdArray;
 
 /// Consumer keys loractl does **not** write, each with the reason it would be
 /// wrong to. These are claims about Krea 2 and about loractl's design, not
@@ -99,14 +97,14 @@ impl Drop for TempDir {
     }
 }
 
-fn adapters() -> LoraAdapters<TB> {
-    let device = Default::default();
+fn adapters() -> LoraAdapters {
+    let device = cpu_device();
     let delta = LoraDelta {
-        lora_a: Linear::<TB> {
+        lora_a: Linear {
             weight: Param::from_data(TensorData::new(vec![0.1f32; 8], [4, 2]), &device),
             bias: None,
         },
-        lora_b: Linear::<TB> {
+        lora_b: Linear {
             weight: Param::from_data(TensorData::new(vec![0.2f32; 12], [2, 6]), &device),
             bias: None,
         },

@@ -1,17 +1,19 @@
 //! Detects GPU work that failed without stopping the run.
 //!
-//! cubecl 0.10 runs every device task under `catch_unwind` and only logs a
-//! panic, so after an out-of-memory the trainer keeps receiving numbers from
-//! work that did not execute (ADR-0005). The failing tasks run on threads that
-//! cubecl names `DSU-*` and `DSD-*`. A [`DeviceWatch`] counts the panics on
-//! those threads through a chained panic hook, which leaves the previous hook's
-//! output as it was.
+//! Since cubecl 0.11 a failed launch or allocation is an error that the next read
+//! of its buffer returns ([`DeviceFailure::from_read`]). A device task that
+//! panics elsewhere is still caught and only logged, so the trainer would keep
+//! receiving numbers from work that did not execute (ADR-0005). Those tasks run
+//! on threads that cubecl names `DSU-*` and `DSD-*`. A [`DeviceWatch`] counts the
+//! panics on those threads through a chained panic hook, which leaves the
+//! previous hook's output as it was.
 //!
 //! The device threads are shared by the whole process, so with several runs at
 //! once a failure ends all of them: which run's buffers it hit is not known.
 
 use crate::config::{BackendKind, ComputeConfig, TrainConfig};
 use anyhow::{Result, bail};
+use burn::tensor::TensorReadError;
 use std::fmt;
 use std::panic::PanicHookInfo;
 use std::path::Path;
@@ -42,19 +44,35 @@ impl DeviceFailure {
         }
     }
 
+    /// The device's own error behind a failed read, or `None` for any other error.
+    pub(crate) fn from_read(err: &anyhow::Error) -> Option<Self> {
+        match err.downcast_ref()? {
+            TensorReadError::Execution(err) => Some(Self::new(&err.to_string())),
+            _ => None,
+        }
+    }
+
     fn add(&mut self, message: &str) {
         self.tasks += 1;
         self.out_of_memory |= is_out_of_memory(message);
     }
 }
 
-/// Whether a panic is a failed allocation, or a later task missing the buffer
+/// Whether a failure is a failed allocation, or a later task missing the buffer
 /// that allocation should have made.
 fn is_out_of_memory(message: &str) -> bool {
-    message.contains("can't allocate buffer of size")
-        || message.contains("couldn't find resource for that handle")
-        || message.contains("OUT_OF_MEMORY")
-        || message.to_ascii_lowercase().contains("out of memory")
+    let message = message.to_ascii_lowercase();
+    [
+        "can't allocate buffer of size",
+        "couldn't find resource for that handle",
+        "out_of_memory",
+        "out of memory",
+        // cubecl 0.11, for an allocation and for a launch
+        "out of device memory",
+        "out-of-memory",
+    ]
+    .iter()
+    .any(|text| message.contains(text))
 }
 
 impl fmt::Display for DeviceFailure {
@@ -286,6 +304,26 @@ mod tests {
 
         let shown = DeviceFailure::new(first).to_string();
         assert!(shown.ends_with("size: 1099511627776"), "{shown}");
+    }
+
+    /// cubecl 0.11 returns a failed allocation from the read instead of panicking.
+    #[test]
+    fn a_device_error_from_a_read_is_a_failure_and_other_errors_are_not() {
+        let read = |reason: &str| {
+            let err = burn::backend::ExecutionError::WithContext {
+                reason: reason.into(),
+            };
+            anyhow::Error::new(TensorReadError::from(err)).context("the loss")
+        };
+        let oom = "out of device memory allocating 1024 bytes\nNo backtrace available";
+        let failure = DeviceFailure::from_read(&read(oom)).unwrap();
+        assert!(failure.out_of_memory);
+        assert!(
+            !DeviceFailure::from_read(&read("lost"))
+                .unwrap()
+                .out_of_memory
+        );
+        assert_eq!(DeviceFailure::from_read(&anyhow::anyhow!("{oom}")), None);
     }
 
     #[test]

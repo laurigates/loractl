@@ -9,7 +9,7 @@
 
 [![CI](https://github.com/laurigates/loractl/actions/workflows/ci.yml/badge.svg)](https://github.com/laurigates/loractl/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![Rust](https://img.shields.io/badge/rust-1.92%2B-orange.svg)](Cargo.toml)
+[![Rust](https://img.shields.io/badge/rust-1.95%2B-orange.svg)](Cargo.toml)
 
 </div>
 
@@ -107,13 +107,15 @@ hardware:
 |---|---|---|
 | Any (CPU only) | — | `cargo install --path crates/loractl-cli` |
 | macOS / Apple Silicon | `wgpu` (Metal) | `cargo install --path crates/loractl-cli --features wgpu` |
+| macOS / Apple Silicon, for bf16 | `metal` | `cargo install --path crates/loractl-cli --features metal` |
 | Linux + NVIDIA, CUDA toolkit (`nvcc`) | `cuda,wgpu` | `cargo install --path crates/loractl-cli --features cuda,wgpu` |
 | Linux without the CUDA toolkit | `wgpu` (Vulkan) | `cargo install --path crates/loractl-cli --features wgpu` |
 
 `just install` runs this detection for you and prints what it picked; override
 with `just install <features>` or `just install cpu`. On a Linux/NVIDIA host
 that lacks the CUDA toolkit, `just install-cuda` installs it from NVIDIA's
-official apt repo (toolkit only, never the driver).
+official apt repo (toolkit only, never the driver). The first `cuda` build also
+downloads a prebuilt LLVM (45 MB, 320 MB unpacked in `~/.local/share/tracel`).
 
 When `~/.zfunc` exists, `just install` also rewrites `~/.zfunc/_loractl` from the
 new binary, so zsh completions match it. A plain `cargo install` does not.
@@ -154,7 +156,7 @@ Milestones are tracked as GitHub issues; the detailed history lives in
       conditions Krea-2-Turbo generation in ComfyUI
       (`config/examples/krea2-dog.yaml`). The 24 GB training route — cuda +
       int4 + block-level gradient checkpointing ([#134](https://github.com/laurigates/loractl/issues/134)) —
-      measures 19.4 GB peak; the VRAM investigation is
+      measured 19.4 GB peak on burn 0.21; the VRAM investigation is
       [ADR-0005](docs/adrs/0005-int4-training-vram-bound.md).
 - [x] **M15 — Train on Krea-2-Turbo** ([#82](https://github.com/laurigates/loractl/issues/82)). `variant: krea2-turbo` +
       scaled-fp8 checkpoint loading; resolution-based timestep shift

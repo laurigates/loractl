@@ -312,8 +312,9 @@ one machine.
 
 **3. Nothing measures whether the toolchain builds.** Nobody in this research checked host CUDA
 driver version, container image support, or whether a Rust + CUDA 13 toolchain actually compiles on
-any of these providers. loractl pins MSRV 1.92 and the `cuda` feature needs `nvcc` at build time.
-This is a hard practical gate and it is the top open question — see below.
+any of these providers. loractl pins MSRV 1.95. The `cuda` feature compiles without `nvcc`
+(`just lint-cuda`), but nobody has run it on a provider. This is a hard practical gate and it is the
+top open question — see below.
 
 **Rough migration shape**, provider-agnostic:
 
@@ -462,8 +463,8 @@ be ~$1/month, the sovereign tier is the gap most likely to change the *qualitati
 jurisdiction end to end) rather than the price.
 
 **Nobody checked the thing that actually gates this migration.** Host CUDA/driver version, container
-image support, and whether a Rust + CUDA 13 toolchain (MSRV 1.92, `nvcc` required at build time for
-the `cuda` feature) builds and runs on any of these providers. **This is the top open question** and
+image support, and whether a Rust + CUDA 13 toolchain (MSRV 1.95; the `cuda` feature
+compiles without `nvcc`) builds and runs on any of these providers. **This is the top open question** and
 it is worth resolving before any purchasing decision: a provider that cannot compile the project is
 free at any price.
 
@@ -581,7 +582,7 @@ executing — not replacing it.
 ### What this does not touch
 
 The migration's top open question is unchanged and still unmeasured: whether a Rust + CUDA
-toolchain (MSRV 1.92, `nvcc` at build time for the `cuda` feature) builds and runs on any of these
+toolchain (MSRV 1.95; `nvcc` is not needed to compile the `cuda` feature) builds and runs on any of these
 providers. A provider that cannot compile the project is free at any price, and no amount of
 storage design moves that.
 

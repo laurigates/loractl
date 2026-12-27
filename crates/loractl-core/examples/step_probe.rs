@@ -18,10 +18,10 @@
 //!    unanchored `Regex::is_match` on each site path.
 //! 2. **Live VRAM telemetry** — a watcher thread polls `nvidia-smi` every
 //!    ~200 ms into a running max and prints a `vram peak so far:` line every
-//!    time the peak ratchets ≥ 256 MiB. This matters because a genuine OOM
-//!    aborts the process (cubecl panics the device thread), so on the failing
-//!    runs the **last printed ratchet line IS the measurement** — the final
-//!    summary never gets a chance to print.
+//!    time the peak ratchets ≥ 256 MiB, so a run that dies without a summary
+//!    still leaves its last measurement. Every warning cubecl or burn logs is
+//!    printed and counted: since cubecl 0.11 a failed allocation is logged, not
+//!    a panic, so a fit needs **zero device warnings**, not only zero panics.
 //! 3. **The run itself** — real `select_trainer` → `Trainer::train` events:
 //!    per-step loss with the resident VRAM at that step, warnings indented.
 //! 4. **A greppable summary** — one `STEP_PROBE_SUMMARY` line (targets,
@@ -59,7 +59,33 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+/// Prints and counts what the GPU stack logs at WARN and above.
+struct DeviceLog;
+
+static DEVICE_WARNINGS: AtomicU64 = AtomicU64::new(0);
+
+impl log::Log for DeviceLog {
+    fn enabled(&self, metadata: &log::Metadata) -> bool {
+        metadata.level() <= log::Level::Warn
+            && ["cubecl", "cubek", "burn"]
+                .iter()
+                .any(|stack| metadata.target().starts_with(stack))
+    }
+
+    fn log(&self, record: &log::Record) {
+        if self.enabled(record.metadata()) {
+            DEVICE_WARNINGS.fetch_add(1, Ordering::Relaxed);
+            eprintln!("  device {}: {}", record.level(), record.args());
+        }
+    }
+
+    fn flush(&self) {}
+}
+
 fn main() -> Result<()> {
+    log::set_logger(&DeviceLog).expect("no other logger in this binary");
+    log::set_max_level(log::LevelFilter::Warn);
+
     // Args: the config path (first positional), repeatable `--target <regex>`
     // (collected in order; if any are given they REPLACE config.lora.targets
     // wholesale), and `--steps N` (overrides config.steps).
@@ -145,8 +171,7 @@ fn main() -> Result<()> {
     );
 
     // Baseline, then the ratcheting peak watcher (see the header for why the
-    // watcher prints: on a genuine OOM the process aborts and the last
-    // ratchet line is the measurement).
+    // watcher prints).
     let baseline = resident_vram_mib();
     match baseline {
         Some(mib) => println!("baseline resident VRAM: {mib} MiB"),
@@ -213,14 +238,18 @@ fn main() -> Result<()> {
     stop.store(true, Ordering::Relaxed);
     let _ = poller.join();
 
-    // The summary prints on success AND on a survivable error (a hard OOM
-    // abort never reaches here — the poller's ratchet lines cover that case).
+    // The summary prints on success AND on an error.
+    let device_warnings = DEVICE_WARNINGS.load(Ordering::Relaxed);
     let peak = peak.load(Ordering::Relaxed);
     let (baseline_label, peak_label) = match baseline {
         Some(mib) => (mib.to_string(), peak.to_string()),
         None => ("unavailable".into(), "unavailable".into()),
     };
     match (baseline, &result) {
+        (_, Ok(_)) if device_warnings > 0 => println!(
+            "fit verdict: NOT a fit — the run finished, but the device logged \
+             {device_warnings} warning(s), so work may have failed on the way"
+        ),
         (Some(base), Ok(_)) => println!(
             "fit verdict: completed {completed_steps}/{requested_steps} steps with a peak of \
              {peak} MiB ({} MiB above baseline) — this target set fits this card",
@@ -237,7 +266,7 @@ fn main() -> Result<()> {
     println!(
         "STEP_PROBE_SUMMARY targets={joined_targets} sites={matched}/{} \
          steps={completed_steps}/{requested_steps} baseline_mib={baseline_label} \
-         peak_mib={peak_label}",
+         peak_mib={peak_label} device_warnings={device_warnings}",
         sites.len()
     );
 

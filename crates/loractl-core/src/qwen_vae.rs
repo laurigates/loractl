@@ -56,8 +56,8 @@
 use burn::module::{Module, Param};
 use burn::nn::PaddingConfig2d;
 use burn::nn::conv::{Conv2d, Conv2dConfig};
+use burn::tensor::Device;
 use burn::tensor::activation::{silu, softmax};
-use burn::tensor::backend::Backend;
 use burn::tensor::module::{conv3d, interpolate};
 use burn::tensor::ops::{ConvOptions, InterpolateMode, InterpolateOptions, PadMode};
 use burn::tensor::{Tensor, TensorData};
@@ -146,11 +146,11 @@ impl QwenVaeConfig {
 /// Weights are placeholder zeros at construction — a [`QwenVae`] is only
 /// meaningful after `load_from` populates it.
 #[derive(Module, Debug)]
-pub struct CausalConv3d<B: Backend> {
+pub struct CausalConv3d {
     /// Kernel `[out, in, k_t, k_h, k_w]` — PyTorch layout, loaded verbatim.
-    pub weight: Param<Tensor<B, 5>>,
+    pub weight: Param<Tensor<5>>,
     /// Bias `[out]`.
-    pub bias: Param<Tensor<B, 1>>,
+    pub bias: Param<Tensor<1>>,
     /// Stride `[t, h, w]`.
     #[module(skip)]
     pub stride: [usize; 3],
@@ -160,14 +160,14 @@ pub struct CausalConv3d<B: Backend> {
     pub padding: [usize; 3],
 }
 
-impl<B: Backend> CausalConv3d<B> {
+impl CausalConv3d {
     fn init(
         in_ch: usize,
         out_ch: usize,
         kernel: [usize; 3],
         stride: [usize; 3],
         padding: [usize; 3],
-        device: &B::Device,
+        device: &Device,
     ) -> Self {
         Self {
             weight: Param::from_tensor(Tensor::zeros(
@@ -181,7 +181,7 @@ impl<B: Backend> CausalConv3d<B> {
     }
 
     /// Causal forward: `[b, c, t, h, w]` → `[b, c', t', h', w']`.
-    pub fn forward(&self, x: Tensor<B, 5>) -> Tensor<B, 5> {
+    pub fn forward(&self, x: Tensor<5>) -> Tensor<5> {
         let [pt, ph, pw] = self.padding;
         let x = if pt + ph + pw > 0 {
             // Causality: the whole temporal budget (2·pt) goes on the left
@@ -204,20 +204,20 @@ impl<B: Backend> CausalConv3d<B> {
 /// along the channel dim, rescale by `sqrt(C)`, multiply by a per-channel
 /// `gamma` of shape `[C, 1, 1, 1]`. No bias (the reference's `bias = False`).
 #[derive(Module, Debug)]
-pub struct RmsNormVideo<B: Backend> {
+pub struct RmsNormVideo {
     /// Per-channel gain, `[C, 1, 1, 1]` (matches the checkpoint shape).
-    pub gamma: Param<Tensor<B, 4>>,
+    pub gamma: Param<Tensor<4>>,
 }
 
-impl<B: Backend> RmsNormVideo<B> {
-    fn init(dim: usize, device: &B::Device) -> Self {
+impl RmsNormVideo {
+    fn init(dim: usize, device: &Device) -> Self {
         Self {
             gamma: Param::from_tensor(Tensor::ones([dim, 1, 1, 1], device)),
         }
     }
 
     /// `x / max(‖x‖₂, 1e-12) · sqrt(C) · gamma`, channel-wise.
-    pub fn forward(&self, x: Tensor<B, 5>) -> Tensor<B, 5> {
+    pub fn forward(&self, x: Tensor<5>) -> Tensor<5> {
         let c = x.dims()[1];
         let norm = x.clone().powi_scalar(2).sum_dim(1).sqrt().clamp_min(1e-12);
         x.div(norm)
@@ -229,20 +229,20 @@ impl<B: Backend> RmsNormVideo<B> {
 /// `QwenImageRMS_norm` over a 4-D image tensor (`images = true`, used inside
 /// the mid-block attention): same math, `gamma` of shape `[C, 1, 1]`.
 #[derive(Module, Debug)]
-pub struct RmsNormImage<B: Backend> {
+pub struct RmsNormImage {
     /// Per-channel gain, `[C, 1, 1]`.
-    pub gamma: Param<Tensor<B, 3>>,
+    pub gamma: Param<Tensor<3>>,
 }
 
-impl<B: Backend> RmsNormImage<B> {
-    fn init(dim: usize, device: &B::Device) -> Self {
+impl RmsNormImage {
+    fn init(dim: usize, device: &Device) -> Self {
         Self {
             gamma: Param::from_tensor(Tensor::ones([dim, 1, 1], device)),
         }
     }
 
     /// `x / max(‖x‖₂, 1e-12) · sqrt(C) · gamma`, channel-wise.
-    pub fn forward(&self, x: Tensor<B, 4>) -> Tensor<B, 4> {
+    pub fn forward(&self, x: Tensor<4>) -> Tensor<4> {
         let c = x.dims()[1];
         let norm = x.clone().powi_scalar(2).sum_dim(1).sqrt().clamp_min(1e-12);
         x.div(norm)
@@ -254,21 +254,21 @@ impl<B: Backend> RmsNormImage<B> {
 /// A residual block (`QwenImageResidualBlock`): two norm→SiLU→causal-conv
 /// stages plus a (possibly 1×1×1-projected) shortcut.
 #[derive(Module, Debug)]
-pub struct ResBlock<B: Backend> {
+pub struct ResBlock {
     /// Pre-conv1 RMS norm.
-    pub norm1: RmsNormVideo<B>,
+    pub norm1: RmsNormVideo,
     /// First 3×3×3 causal conv (`in → out`).
-    pub conv1: CausalConv3d<B>,
+    pub conv1: CausalConv3d,
     /// Pre-conv2 RMS norm.
-    pub norm2: RmsNormVideo<B>,
+    pub norm2: RmsNormVideo,
     /// Second 3×3×3 causal conv (`out → out`).
-    pub conv2: CausalConv3d<B>,
+    pub conv2: CausalConv3d,
     /// 1×1×1 shortcut projection, present only when `in != out`.
-    pub conv_shortcut: Option<CausalConv3d<B>>,
+    pub conv_shortcut: Option<CausalConv3d>,
 }
 
-impl<B: Backend> ResBlock<B> {
-    fn init(in_dim: usize, out_dim: usize, device: &B::Device) -> Self {
+impl ResBlock {
+    fn init(in_dim: usize, out_dim: usize, device: &Device) -> Self {
         Self {
             norm1: RmsNormVideo::init(in_dim, device),
             conv1: CausalConv3d::init(in_dim, out_dim, [3, 3, 3], [1, 1, 1], [1, 1, 1], device),
@@ -283,7 +283,7 @@ impl<B: Backend> ResBlock<B> {
     /// `conv2(silu(norm2(conv1(silu(norm1(x)))))) + shortcut(x)`. The
     /// reference's dropout sits between `norm2` and `conv2` with `p = 0.0` — a
     /// no-op omitted here (the VAE is frozen during LoRA training).
-    pub fn forward(&self, x: Tensor<B, 5>) -> Tensor<B, 5> {
+    pub fn forward(&self, x: Tensor<5>) -> Tensor<5> {
         let h = match &self.conv_shortcut {
             Some(conv) => conv.forward(x.clone()),
             None => x.clone(),
@@ -298,17 +298,17 @@ impl<B: Backend> ResBlock<B> {
 /// per-frame inside the mid block: 1×1-conv QKV over `[H·W]` positions, plain
 /// scaled dot-product (no mask), 1×1-conv output projection, residual add.
 #[derive(Module, Debug)]
-pub struct SpatialAttention<B: Backend> {
+pub struct SpatialAttention {
     /// Pre-attention RMS norm (the `images = true` variant).
-    pub norm: RmsNormImage<B>,
+    pub norm: RmsNormImage,
     /// Fused QKV projection, `C → 3C`, 1×1 conv.
-    pub to_qkv: Conv2d<B>,
+    pub to_qkv: Conv2d,
     /// Output projection, `C → C`, 1×1 conv.
-    pub proj: Conv2d<B>,
+    pub proj: Conv2d,
 }
 
-impl<B: Backend> SpatialAttention<B> {
-    fn init(dim: usize, device: &B::Device) -> Self {
+impl SpatialAttention {
+    fn init(dim: usize, device: &Device) -> Self {
         Self {
             norm: RmsNormImage::init(dim, device),
             to_qkv: Conv2dConfig::new([dim, dim * 3], [1, 1]).init(device),
@@ -318,7 +318,7 @@ impl<B: Backend> SpatialAttention<B> {
 
     /// `[b, c, t, h, w]` → same shape; attention mixes the `h·w` positions of
     /// each frame independently.
-    pub fn forward(&self, x: Tensor<B, 5>) -> Tensor<B, 5> {
+    pub fn forward(&self, x: Tensor<5>) -> Tensor<5> {
         let identity = x.clone();
         let [b, c, t, h, w] = x.dims();
         let x = x.swap_dims(1, 2).reshape([b * t, c, h, w]);
@@ -361,11 +361,7 @@ pub enum ResampleMode {
 
 /// Shared spatial resample math (`QwenImageResample.resample`): applied
 /// per-frame via a `[b·t, c, h, w]` reshape, exactly like the reference.
-fn spatial_resample<B: Backend>(
-    conv: &Conv2d<B>,
-    mode: ResampleMode,
-    x: Tensor<B, 5>,
-) -> Tensor<B, 5> {
+fn spatial_resample(conv: &Conv2d, mode: ResampleMode, x: Tensor<5>) -> Tensor<5> {
     let [b, c, t, h, w] = x.dims();
     let x = x.swap_dims(1, 2).reshape([b * t, c, h, w]);
     let x = match mode {
@@ -375,8 +371,7 @@ fn spatial_resample<B: Backend>(
             // integer 2×), so burn's Nearest reproduces the reference.
             let up = interpolate(
                 x,
-                [2 * h, 2 * w],
-                InterpolateOptions::new(InterpolateMode::Nearest),
+                InterpolateOptions::new(InterpolateMode::Nearest).with_output_size([2 * h, 2 * w]),
             );
             conv.forward(up)
         }
@@ -390,7 +385,7 @@ fn spatial_resample<B: Backend>(
 }
 
 /// Build the spatial conv of a resample block for `mode`.
-fn resample_conv<B: Backend>(dim: usize, mode: ResampleMode, device: &B::Device) -> Conv2d<B> {
+fn resample_conv(dim: usize, mode: ResampleMode, device: &Device) -> Conv2d {
     match mode {
         ResampleMode::Up2d | ResampleMode::Up3d => Conv2dConfig::new([dim, dim / 2], [3, 3])
             .with_padding(PaddingConfig2d::Explicit(1, 1, 1, 1))
@@ -406,11 +401,7 @@ fn resample_conv<B: Backend>(dim: usize, mode: ResampleMode, device: &B::Device)
 
 /// Build the `time_conv` of a 3-D resample block for `mode` (loaded for key
 /// parity; unused in the `T = 1` forward — see the module docs).
-fn resample_time_conv<B: Backend>(
-    dim: usize,
-    mode: ResampleMode,
-    device: &B::Device,
-) -> Option<CausalConv3d<B>> {
+fn resample_time_conv(dim: usize, mode: ResampleMode, device: &Device) -> Option<CausalConv3d> {
     match mode {
         ResampleMode::Up3d => Some(CausalConv3d::init(
             dim,
@@ -436,18 +427,18 @@ fn resample_time_conv<B: Backend>(
 /// [`UpBlock`]. The `resample` conv is the reference's `Sequential` index 1
 /// (see [`QwenVae::key_remap`]).
 #[derive(Module, Debug)]
-pub struct Resample<B: Backend> {
+pub struct Resample {
     /// The spatial conv (after the pad/upsample, which has no parameters).
-    pub resample: Conv2d<B>,
+    pub resample: Conv2d,
     /// Temporal conv of the 3-D modes — loaded, never run at `T = 1`.
-    pub time_conv: Option<CausalConv3d<B>>,
+    pub time_conv: Option<CausalConv3d>,
     /// Which resampling this block performs.
     #[module(skip)]
     pub mode: ResampleMode,
 }
 
-impl<B: Backend> Resample<B> {
-    fn init(dim: usize, mode: ResampleMode, device: &B::Device) -> Self {
+impl Resample {
+    fn init(dim: usize, mode: ResampleMode, device: &Device) -> Self {
         Self {
             resample: resample_conv(dim, mode, device),
             time_conv: resample_time_conv(dim, mode, device),
@@ -456,7 +447,7 @@ impl<B: Backend> Resample<B> {
     }
 
     /// Spatial resample; the temporal path is a first-chunk no-op (`T = 1`).
-    pub fn forward(&self, x: Tensor<B, 5>) -> Tensor<B, 5> {
+    pub fn forward(&self, x: Tensor<5>) -> Tensor<5> {
         spatial_resample(&self.resample, self.mode, x)
     }
 }
@@ -468,28 +459,28 @@ impl<B: Backend> Resample<B> {
 /// resample entry — so every parameter path matches the checkpoint verbatim.
 /// Built only through [`DownLayer::res`] / [`DownLayer::downsample`].
 #[derive(Module, Debug)]
-pub struct DownLayer<B: Backend> {
+pub struct DownLayer {
     /// Res entry: pre-conv1 norm.
-    pub norm1: Option<RmsNormVideo<B>>,
+    pub norm1: Option<RmsNormVideo>,
     /// Res entry: first conv.
-    pub conv1: Option<CausalConv3d<B>>,
+    pub conv1: Option<CausalConv3d>,
     /// Res entry: pre-conv2 norm.
-    pub norm2: Option<RmsNormVideo<B>>,
+    pub norm2: Option<RmsNormVideo>,
     /// Res entry: second conv.
-    pub conv2: Option<CausalConv3d<B>>,
+    pub conv2: Option<CausalConv3d>,
     /// Res entry: shortcut projection when widening.
-    pub conv_shortcut: Option<CausalConv3d<B>>,
+    pub conv_shortcut: Option<CausalConv3d>,
     /// Resample entry: the spatial conv.
-    pub resample: Option<Conv2d<B>>,
+    pub resample: Option<Conv2d>,
     /// Resample entry (3-D): temporal conv — loaded, never run at `T = 1`.
-    pub time_conv: Option<CausalConv3d<B>>,
+    pub time_conv: Option<CausalConv3d>,
     /// `Some(mode)` for a resample entry, `None` for a res entry.
     #[module(skip)]
     pub mode: Option<ResampleMode>,
 }
 
-impl<B: Backend> DownLayer<B> {
-    fn res(in_dim: usize, out_dim: usize, device: &B::Device) -> Self {
+impl DownLayer {
+    fn res(in_dim: usize, out_dim: usize, device: &Device) -> Self {
         let block = ResBlock::init(in_dim, out_dim, device);
         Self {
             norm1: Some(block.norm1),
@@ -503,7 +494,7 @@ impl<B: Backend> DownLayer<B> {
         }
     }
 
-    fn downsample(dim: usize, mode: ResampleMode, device: &B::Device) -> Self {
+    fn downsample(dim: usize, mode: ResampleMode, device: &Device) -> Self {
         Self {
             norm1: None,
             conv1: None,
@@ -517,7 +508,7 @@ impl<B: Backend> DownLayer<B> {
     }
 
     /// Dispatch on the entry kind (see the type docs).
-    pub fn forward(&self, x: Tensor<B, 5>) -> Tensor<B, 5> {
+    pub fn forward(&self, x: Tensor<5>) -> Tensor<5> {
         match self.mode {
             Some(mode) => spatial_resample(
                 self.resample.as_ref().expect("resample entry has its conv"),
@@ -545,15 +536,15 @@ impl<B: Backend> DownLayer<B> {
 /// The reference hardcodes `num_layers = 1`, i.e. exactly one attention
 /// sandwiched by two res blocks — *regardless* of `attn_scales`.
 #[derive(Module, Debug)]
-pub struct MidBlock<B: Backend> {
+pub struct MidBlock {
     /// The two sandwiching res blocks (`resnets.0`, `resnets.1`).
-    pub resnets: Vec<ResBlock<B>>,
+    pub resnets: Vec<ResBlock>,
     /// The single spatial attention (`attentions.0`).
-    pub attentions: Vec<SpatialAttention<B>>,
+    pub attentions: Vec<SpatialAttention>,
 }
 
-impl<B: Backend> MidBlock<B> {
-    fn init(dim: usize, device: &B::Device) -> Self {
+impl MidBlock {
+    fn init(dim: usize, device: &Device) -> Self {
         Self {
             resnets: vec![
                 ResBlock::init(dim, dim, device),
@@ -564,7 +555,7 @@ impl<B: Backend> MidBlock<B> {
     }
 
     /// `resnets[0] → attentions[0] → resnets[1]`.
-    pub fn forward(&self, x: Tensor<B, 5>) -> Tensor<B, 5> {
+    pub fn forward(&self, x: Tensor<5>) -> Tensor<5> {
         let x = self.resnets[0].forward(x);
         let x = self.attentions[0].forward(x);
         self.resnets[1].forward(x)
@@ -575,21 +566,21 @@ impl<B: Backend> MidBlock<B> {
 /// (see [`DownLayer`]) → mid → `norm_out`/SiLU/`conv_out` (emitting `2·z_dim`
 /// distribution moments).
 #[derive(Module, Debug)]
-pub struct Encoder<B: Backend> {
+pub struct Encoder {
     /// Input conv, `3 → base_dim`.
-    pub conv_in: CausalConv3d<B>,
+    pub conv_in: CausalConv3d,
     /// The flat res/resample chain.
-    pub down_blocks: Vec<DownLayer<B>>,
+    pub down_blocks: Vec<DownLayer>,
     /// Mid block at the deepest width.
-    pub mid_block: MidBlock<B>,
+    pub mid_block: MidBlock,
     /// Output head norm.
-    pub norm_out: RmsNormVideo<B>,
+    pub norm_out: RmsNormVideo,
     /// Output head conv, `deepest → 2·z_dim`.
-    pub conv_out: CausalConv3d<B>,
+    pub conv_out: CausalConv3d,
 }
 
-impl<B: Backend> Encoder<B> {
-    fn init(config: &QwenVaeConfig, device: &B::Device) -> Self {
+impl Encoder {
+    fn init(config: &QwenVaeConfig, device: &Device) -> Self {
         // dims = [dim * u for u in [1] + dim_mult]
         let dims: Vec<usize> = std::iter::once(1)
             .chain(config.dim_mult.iter().copied())
@@ -635,16 +626,16 @@ impl<B: Backend> Encoder<B> {
 /// an optional upsampler (a `Vec` so its path is the checkpoint's
 /// `upsamplers.0`).
 #[derive(Module, Debug)]
-pub struct UpBlock<B: Backend> {
+pub struct UpBlock {
     /// The stage's res blocks.
-    pub resnets: Vec<ResBlock<B>>,
+    pub resnets: Vec<ResBlock>,
     /// Zero or one [`Resample`].
-    pub upsamplers: Vec<Resample<B>>,
+    pub upsamplers: Vec<Resample>,
 }
 
-impl<B: Backend> UpBlock<B> {
+impl UpBlock {
     /// Res chain then (maybe) upsample.
-    pub fn forward(&self, x: Tensor<B, 5>) -> Tensor<B, 5> {
+    pub fn forward(&self, x: Tensor<5>) -> Tensor<5> {
         let mut x = x;
         for resnet in &self.resnets {
             x = resnet.forward(x);
@@ -659,21 +650,21 @@ impl<B: Backend> UpBlock<B> {
 /// The decoder trunk (`QwenImageDecoder3d`): `conv_in` → mid → up stages →
 /// `norm_out`/SiLU/`conv_out` (back to 3 image channels).
 #[derive(Module, Debug)]
-pub struct Decoder<B: Backend> {
+pub struct Decoder {
     /// Input conv, `z_dim → deepest`.
-    pub conv_in: CausalConv3d<B>,
+    pub conv_in: CausalConv3d,
     /// Mid block at the deepest width.
-    pub mid_block: MidBlock<B>,
+    pub mid_block: MidBlock,
     /// The upsampling stages.
-    pub up_blocks: Vec<UpBlock<B>>,
+    pub up_blocks: Vec<UpBlock>,
     /// Output head norm.
-    pub norm_out: RmsNormVideo<B>,
+    pub norm_out: RmsNormVideo,
     /// Output head conv, `base_dim → 3`.
-    pub conv_out: CausalConv3d<B>,
+    pub conv_out: CausalConv3d,
 }
 
-impl<B: Backend> Decoder<B> {
-    fn init(config: &QwenVaeConfig, device: &B::Device) -> Self {
+impl Decoder {
+    fn init(config: &QwenVaeConfig, device: &Device) -> Self {
         // dims = [dim * u for u in [dim_mult[-1]] + dim_mult[::-1]]
         let last = *config.dim_mult.last().expect("dim_mult is non-empty");
         let dims: Vec<usize> = std::iter::once(last)
@@ -732,30 +723,30 @@ impl<B: Backend> Decoder<B> {
 /// Intermediate activations of [`QwenVae::encode_trace`], for parity
 /// localization: each stage is asserted against the PyTorch golden so a
 /// mismatch pinpoints the faulty stage rather than only the final latent.
-pub struct QwenVaeEncodeTrace<B: Backend> {
+pub struct QwenVaeEncodeTrace {
     /// After `encoder.conv_in`.
-    pub after_conv_in: Tensor<B, 5>,
+    pub after_conv_in: Tensor<5>,
     /// After the last down block (the mid block's input).
-    pub after_down: Tensor<B, 5>,
+    pub after_down: Tensor<5>,
     /// After the mid block.
-    pub after_mid: Tensor<B, 5>,
+    pub after_mid: Tensor<5>,
     /// The `2·z_dim`-channel distribution moments (after `quant_conv`).
-    pub moments: Tensor<B, 5>,
+    pub moments: Tensor<5>,
     /// The deterministic latent (distribution mode = mean), un-normalized.
-    pub latent_mode: Tensor<B, 4>,
+    pub latent_mode: Tensor<4>,
     /// The normalized latent `(mode - latents_mean) / latents_std` — what
     /// training consumes and M12 caches.
-    pub latent: Tensor<B, 4>,
+    pub latent: Tensor<4>,
 }
 
 /// Intermediate activations of [`QwenVae::decode_trace`].
-pub struct QwenVaeDecodeTrace<B: Backend> {
+pub struct QwenVaeDecodeTrace {
     /// After `decoder.conv_in`.
-    pub after_conv_in: Tensor<B, 5>,
+    pub after_conv_in: Tensor<5>,
     /// After the decoder mid block.
-    pub after_mid: Tensor<B, 5>,
+    pub after_mid: Tensor<5>,
     /// The decoded image batch `[b, 3, h, w]`, clamped to `[-1, 1]`.
-    pub image: Tensor<B, 4>,
+    pub image: Tensor<4>,
 }
 
 /// The full autoencoder (`AutoencoderKLQwenImage`) with Krea 2's latent
@@ -766,24 +757,24 @@ pub struct QwenVaeDecodeTrace<B: Backend> {
 /// [`encode`](QwenVae::encode) images to normalized latents and
 /// [`decode`](QwenVae::decode) normalized latents back to images.
 #[derive(Module, Debug)]
-pub struct QwenVae<B: Backend> {
+pub struct QwenVae {
     /// The encoder trunk.
-    pub encoder: Encoder<B>,
+    pub encoder: Encoder,
     /// 1×1×1 conv over the distribution moments (`2·z_dim → 2·z_dim`).
-    pub quant_conv: CausalConv3d<B>,
+    pub quant_conv: CausalConv3d,
     /// 1×1×1 conv over the latent before decoding (`z_dim → z_dim`).
-    pub post_quant_conv: CausalConv3d<B>,
+    pub post_quant_conv: CausalConv3d,
     /// The decoder trunk.
-    pub decoder: Decoder<B>,
+    pub decoder: Decoder,
     /// The architecture — drives the forward, not a loadable parameter.
     #[module(skip)]
     pub config: QwenVaeConfig,
 }
 
-impl<B: Backend> QwenVae<B> {
+impl QwenVae {
     /// Build a VAE with placeholder (zero) weights of the right shapes, ready
     /// to be overwritten by `load_from`.
-    pub fn init(config: QwenVaeConfig, device: &B::Device) -> Self {
+    pub fn init(config: QwenVaeConfig, device: &Device) -> Self {
         assert_eq!(
             config.temperal_downsample.len(),
             config.dim_mult.len() - 1,
@@ -951,11 +942,11 @@ impl<B: Backend> QwenVae<B> {
     }
 
     /// Per-channel latent stats as a broadcastable `[1, z_dim, 1, 1]` pair.
-    fn latent_stats(&self, device: &B::Device) -> (Tensor<B, 4>, Tensor<B, 4>) {
+    fn latent_stats(&self, device: &Device) -> (Tensor<4>, Tensor<4>) {
         let z = self.config.z_dim;
         let to_tensor = |v: &[f64]| {
             let data: Vec<f32> = v.iter().map(|&x| x as f32).collect();
-            Tensor::<B, 1>::from_data(TensorData::new(data, [z]), device).reshape([1, z, 1, 1])
+            Tensor::<1>::from_data(TensorData::new(data, [z]), device).reshape([1, z, 1, 1])
         };
         (
             to_tensor(&self.config.latents_mean),
@@ -966,12 +957,12 @@ impl<B: Backend> QwenVae<B> {
     /// Encode an image batch `[b, 3, h, w]` (values in `[-1, 1]`, `h`/`w`
     /// divisible by [`spatial_compression`](QwenVaeConfig::spatial_compression))
     /// into the **normalized** deterministic latent `[b, z_dim, h/f, w/f]`.
-    pub fn encode(&self, images: Tensor<B, 4>) -> Tensor<B, 4> {
+    pub fn encode(&self, images: Tensor<4>) -> Tensor<4> {
         self.encode_trace(images).latent
     }
 
     /// [`encode`](QwenVae::encode), capturing localizing intermediates.
-    pub fn encode_trace(&self, images: Tensor<B, 4>) -> QwenVaeEncodeTrace<B> {
+    pub fn encode_trace(&self, images: Tensor<4>) -> QwenVaeEncodeTrace {
         let [_b, c, h, w] = images.dims();
         let f = self.config.spatial_compression();
         assert_eq!(c, 3, "expected RGB input, got {c} channels");
@@ -1002,7 +993,7 @@ impl<B: Backend> QwenVae<B> {
         // mean); the trailing z_dim are the log-variance, unused when
         // encoding deterministically.
         let z = self.config.z_dim;
-        let latent_mode: Tensor<B, 4> = moments.clone().narrow(1, 0, z).squeeze_dim(2);
+        let latent_mode: Tensor<4> = moments.clone().narrow(1, 0, z).squeeze_dim(2);
 
         let (mean, std) = self.latent_stats(&device);
         let latent = (latent_mode.clone() - mean) / std;
@@ -1019,12 +1010,12 @@ impl<B: Backend> QwenVae<B> {
 
     /// Decode a **normalized** latent batch `[b, z_dim, h', w']` back to an
     /// image batch `[b, 3, 8h', 8w']` clamped to `[-1, 1]`.
-    pub fn decode(&self, latents: Tensor<B, 4>) -> Tensor<B, 4> {
+    pub fn decode(&self, latents: Tensor<4>) -> Tensor<4> {
         self.decode_trace(latents).image
     }
 
     /// [`decode`](QwenVae::decode), capturing localizing intermediates.
-    pub fn decode_trace(&self, latents: Tensor<B, 4>) -> QwenVaeDecodeTrace<B> {
+    pub fn decode_trace(&self, latents: Tensor<4>) -> QwenVaeDecodeTrace {
         let device = latents.device();
         let (mean, std) = self.latent_stats(&device);
         let z = latents * std + mean;
@@ -1044,7 +1035,7 @@ impl<B: Backend> QwenVae<B> {
             .forward(silu(self.decoder.norm_out.forward(y)));
 
         // The reference clamps inside `_decode`.
-        let image: Tensor<B, 4> = y.clamp(-1.0, 1.0).squeeze_dim(2);
+        let image: Tensor<4> = y.clamp(-1.0, 1.0).squeeze_dim(2);
 
         QwenVaeDecodeTrace {
             after_conv_in,

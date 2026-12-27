@@ -7,7 +7,10 @@
 //! for the whole run, against the ~4 GB of headroom ADR-0005 Addendum 3
 //! measured at 512px int4. Fifty examples was 3 GiB; a thousand was 60.
 //!
-//! **Why an allocator counter is a faithful proxy.** On the `NdArray`
+//! burn 0.22 tensors carry no backend type parameter, so nothing in the type of
+//! `PreparedDataset` shows whether it holds one; these measurements do.
+//!
+//! **Why an allocator counter is a faithful proxy.** On the ndarray
 //! backend, device memory *is* heap memory: `Tensor::from_data` allocates a
 //! `Vec<f32>` on the system allocator and nothing else. A counting
 //! `#[global_allocator]` therefore measures exactly the quantity a GPU would
@@ -28,16 +31,14 @@
 //! them; without the lock a concurrent test's allocations land inside another's
 //! measurement window and look exactly like a residency regression.
 
-use burn::backend::NdArray;
 use burn::tensor::{Int, Tensor, TensorData};
 use loractl_core::config::DatasetConfig;
+use loractl_core::cpu_device;
 use loractl_core::dataset::{PreparedDataset, plan_dataset, prepare_dataset};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicIsize, Ordering};
-
-type B = NdArray;
 
 /// Live heap bytes, maintained by [`CountingAlloc`].
 static LIVE: AtomicIsize = AtomicIsize::new(0);
@@ -54,6 +55,20 @@ static PEAK: AtomicIsize = AtomicIsize::new(0);
 /// Serializes every measurement in this binary — see the module docs.
 static MEASURE_LOCK: Mutex<()> = Mutex::new(());
 
+/// The buffer safetensors 0.8 allocates for each file it writes, whatever the
+/// file's size. It is a constant 1 MiB, close to the whole decode bound below,
+/// so it is left out of the count. No decoded image is this size: those are
+/// multiples of three.
+const SAFETENSORS_WRITE_BUFFER: usize = 1024 * 1024;
+
+/// The bytes of `layout` that count towards the total.
+fn counted(layout: Layout) -> isize {
+    match layout.size() {
+        SAFETENSORS_WRITE_BUFFER => 0,
+        size => size as isize,
+    }
+}
+
 /// A pass-through allocator that tracks the live byte total.
 struct CountingAlloc;
 
@@ -61,25 +76,23 @@ unsafe impl GlobalAlloc for CountingAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         let ptr = unsafe { System.alloc(layout) };
         if !ptr.is_null() {
-            let now =
-                LIVE.fetch_add(layout.size() as isize, Ordering::Relaxed) + layout.size() as isize;
+            let bytes = counted(layout);
+            let now = LIVE.fetch_add(bytes, Ordering::Relaxed) + bytes;
             PEAK.fetch_max(now, Ordering::Relaxed);
         }
         ptr
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        LIVE.fetch_sub(layout.size() as isize, Ordering::Relaxed);
+        LIVE.fetch_sub(counted(layout), Ordering::Relaxed);
         unsafe { System.dealloc(ptr, layout) }
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         let new_ptr = unsafe { System.realloc(ptr, layout, new_size) };
         if !new_ptr.is_null() {
-            LIVE.fetch_add(
-                new_size as isize - layout.size() as isize,
-                Ordering::Relaxed,
-            );
+            let grown = unsafe { Layout::from_size_align_unchecked(new_size, layout.align()) };
+            LIVE.fetch_add(counted(grown) - counted(layout), Ordering::Relaxed);
         }
         new_ptr
     }
@@ -167,16 +180,16 @@ fn config_at(dir: &Path, resolution: u32) -> DatasetConfig {
 
 /// The mock VAE: a fixed-size latent, so the cache payload under test is the
 /// conditioning and nothing else varies with it.
-fn mock_latent(_: Tensor<B, 4>) -> anyhow::Result<Tensor<B, 4>> {
+fn mock_latent(_: Tensor<4>) -> anyhow::Result<Tensor<4>> {
     Ok(Tensor::from_data(
         TensorData::new(vec![0.5f32; LATENT.iter().product()], LATENT),
-        &Default::default(),
+        &cpu_device(),
     ))
 }
 
 /// The mock text encoder at sequence length `seq`.
-fn mock_cond(seq: usize) -> anyhow::Result<(Tensor<B, 4>, Tensor<B, 2, Int>)> {
-    let device = Default::default();
+fn mock_cond(seq: usize) -> anyhow::Result<(Tensor<4>, Tensor<2, Int>)> {
+    let device = cpu_device();
     let cond = Tensor::from_data(
         TensorData::new(
             vec![1.0f32; seq * COND_N * COND_D],
@@ -184,7 +197,7 @@ fn mock_cond(seq: usize) -> anyhow::Result<(Tensor<B, 4>, Tensor<B, 2, Int>)> {
         ),
         &device,
     );
-    let mask: Tensor<B, 2, Int> =
+    let mask: Tensor<2, Int> =
         Tensor::from_data(TensorData::new(vec![1i64; seq], [1, seq]), &device);
     Ok((cond, mask))
 }
@@ -193,8 +206,8 @@ fn mock_cond(seq: usize) -> anyhow::Result<(Tensor<B, 4>, Tensor<B, 2, Int>)> {
 /// everything the encode produced. Returns nothing: the point is the cache on
 /// disk, exactly as the real encode phase works.
 fn encode(dir: &Path, seq: usize) {
-    let device: burn::tensor::Device<B> = Default::default();
-    prepare_dataset::<B>(
+    let device = cpu_device();
+    prepare_dataset(
         &config(dir),
         "residency-v1",
         &device,
@@ -268,7 +281,7 @@ fn one_batch_costs_one_batch() {
     let before = live();
     {
         let batch = prepared
-            .load_batch::<B>(&plans[0], &Default::default())
+            .load_batch(&plans[0], &cpu_device())
             .expect("load batch");
         let held = live() - before;
         assert!(
@@ -307,7 +320,7 @@ fn iterating_every_batch_accumulates_nothing() {
     let before = live();
     for plan in &plans {
         let batch = prepared
-            .load_batch::<B>(plan, &Default::default())
+            .load_batch(plan, &cpu_device())
             .expect("load batch");
         std::hint::black_box(&batch);
     }
@@ -377,8 +390,8 @@ fn cold_peak(pool: &rayon::ThreadPool, tag: &str, count: usize) -> isize {
 fn peak_during_prepare(pool: &rayon::ThreadPool, dir: &Path, seq: usize) -> isize {
     let baseline = arm_peak();
     pool.install(|| {
-        let device: burn::tensor::Device<B> = Default::default();
-        prepare_dataset::<B>(
+        let device = cpu_device();
+        prepare_dataset(
             &config_at(dir, SIDE),
             "prepass-v1",
             &device,

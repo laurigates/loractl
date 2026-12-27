@@ -35,7 +35,7 @@ just fmt-check && just lint
 ```
 
 CI additionally runs `feature-lints` (clippy over the opt-in
-mnist/gpt2-real/qwen-vae-real/qwen3vl-real/mmdit-real/wgpu paths), `deny`
+mnist/gpt2-real/qwen-vae-real/qwen3vl-real/mmdit-real/wgpu/metal/cuda/flex/plot paths), `deny`
 (`cargo deny check`) and `security-audit` (`cargo audit`). Run the matching
 `just lint-<feature>` / `just deny` / `just audit` locally when a change touches
 a feature-gated path or the dependency graph.
@@ -109,8 +109,8 @@ this pattern when adding new overridable flags.
 
 ## Conventions
 
-- Edition 2024, `resolver = "3"`, MSRV pinned at `rust-version = "1.92"` in the
-  workspace `Cargo.toml` (bumped from 1.85 to satisfy burn 0.21's MSRV). Shared
+- Edition 2024, `resolver = "3"`, MSRV pinned at `rust-version = "1.95"` in the
+  workspace `Cargo.toml` (burn 0.22's MSRV). Shared
   deps go in `[workspace.dependencies]`.
 - `Cargo.lock` **is committed** (this workspace produces a binary).
 - Commit scopes track the crates and subsystems: `core`, `cli`, `api`,

@@ -1,0 +1,11 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "packageRules": [
+    {
+      "description": "Held at 231.0.5: pliron-llvm 0.19 (cubecl 0.11's cuda backend) does not compile against llvm-sys 231.0.6. Move it together with burn.",
+      "matchManagers": ["cargo"],
+      "matchPackageNames": ["llvm-sys"],
+      "enabled": false
+    }
+  ]
+}

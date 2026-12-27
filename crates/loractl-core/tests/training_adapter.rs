@@ -15,23 +15,21 @@
 //!    misshaped factor (an unmatched LoRA key doing nothing silently is the
 //!    worst failure shape).
 
-use burn::backend::NdArray;
 use burn::module::Module;
 use burn::tensor::Device;
 use burn::tensor::{Tensor, TensorData};
+use loractl_core::cpu_device;
 use loractl_core::mmdit::{Mmdit, MmditConfig};
 use loractl_core::training_adapter::{TrainingAdapter, merge_delta, merge_training_adapter};
 use safetensors::tensor::{Dtype, TensorView};
 use serde_json::Value;
 
-type B = NdArray;
-
-fn mat(vals: &[f32], rows: usize, cols: usize, device: &Device<B>) -> Tensor<B, 2> {
+fn mat(vals: &[f32], rows: usize, cols: usize, device: &Device) -> Tensor<2> {
     Tensor::from_data(TensorData::new(vals.to_vec(), [rows, cols]), device)
 }
 
-fn as_f32(t: Tensor<B, 2>) -> Vec<f32> {
-    t.into_data().convert::<f32>().into_vec().unwrap()
+fn as_f32(t: Tensor<2>) -> Vec<f32> {
+    t.into_data().convert::<f32>().try_into_vec().unwrap()
 }
 
 /// Claim 1: `merge_delta` reproduces the Python reference merge byte-for-byte
@@ -43,7 +41,7 @@ fn training_adapter_merge_golden() {
     let golden: Value = serde_json::from_str(include_str!("golden/training_adapter_merge.json"))
         .expect("parse merge golden");
 
-    let device = Default::default();
+    let device = cpu_device();
     let hp = &golden["hyperparams"];
     let d_in = hp["d_in"].as_u64().unwrap() as usize;
     let d_out = hp["d_out"].as_u64().unwrap() as usize;
@@ -131,7 +129,7 @@ fn write_st(path: &std::path::Path, entries: &[(String, Vec<usize>, Vec<f32>)]) 
 }
 
 /// The original `[d_in, d_out]` weight at any base-linear site.
-fn site_weight(model: &mut Mmdit<B>, want: &str) -> Tensor<B, 2> {
+fn site_weight(model: &mut Mmdit, want: &str) -> Tensor<2> {
     for (path, base) in model.all_base_linears_mut() {
         if path == want {
             return base.as_plain().weight.val();
@@ -170,7 +168,7 @@ fn push_site(
 /// untargeted site is untouched, and the two scalings are honoured.
 #[test]
 fn merge_reads_producer_keys_into_the_right_sites() {
-    let device = Default::default();
+    let device = cpu_device();
     let dir = std::env::temp_dir().join(format!("loractl-ta-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("adapter.safetensors");
@@ -220,7 +218,7 @@ fn merge_reads_producer_keys_into_the_right_sites() {
         ],
     );
 
-    let mut model = Mmdit::<B>::init(MmditConfig::tiny(), &device);
+    let mut model = Mmdit::init(MmditConfig::tiny(), &device);
 
     // Snapshot originals for the targeted + one untargeted site.
     let wq0 = site_weight(&mut model, "blocks.0.attn.wq");
@@ -262,7 +260,7 @@ fn merge_reads_producer_keys_into_the_right_sites() {
 /// no-op), and the error must point at the offending site.
 #[test]
 fn unknown_site_key_fails_loud() {
-    let device = Default::default();
+    let device = cpu_device();
     let dir = std::env::temp_dir().join(format!("loractl-ta-bad-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("bad.safetensors");
@@ -285,7 +283,7 @@ fn unknown_site_key_fails_loud() {
         ],
     );
 
-    let mut model = Mmdit::<B>::init(MmditConfig::tiny(), &device);
+    let mut model = Mmdit::init(MmditConfig::tiny(), &device);
     let err = merge_training_adapter(&mut model, &path, &device, &mut |_| {})
         .expect_err("unknown site must error");
     let msg = format!("{err:#}");
@@ -301,7 +299,7 @@ fn unknown_site_key_fails_loud() {
 /// must fail loud rather than merge garbage.
 #[test]
 fn shape_mismatch_fails_loud() {
-    let device = Default::default();
+    let device = cpu_device();
     let dir = std::env::temp_dir().join(format!("loractl-ta-shape-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("shape.safetensors");
@@ -324,7 +322,7 @@ fn shape_mismatch_fails_loud() {
         ],
     );
 
-    let mut model = Mmdit::<B>::init(MmditConfig::tiny(), &device);
+    let mut model = Mmdit::init(MmditConfig::tiny(), &device);
     let err = merge_training_adapter(&mut model, &path, &device, &mut |_| {})
         .expect_err("shape mismatch must error");
     assert!(
@@ -339,7 +337,7 @@ fn shape_mismatch_fails_loud() {
 /// `diffusion_model.` strip resolve to bare site paths; rank auto-detects.
 #[test]
 fn parse_detects_both_naming_conventions() {
-    let device = Default::default();
+    let device = cpu_device();
     let dir = std::env::temp_dir().join(format!("loractl-ta-parse-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("parse.safetensors");
@@ -373,7 +371,7 @@ fn parse_detects_both_naming_conventions() {
         ],
     );
 
-    let adapter = TrainingAdapter::<B>::from_file(&path, &device).unwrap();
+    let adapter = TrainingAdapter::from_file(&path, &device).unwrap();
     assert_eq!(adapter.len(), 2, "prefixed + bare-keyed sites both parse");
 
     std::fs::remove_dir_all(&dir).ok();
@@ -384,7 +382,7 @@ fn parse_detects_both_naming_conventions() {
 /// tolerance. Every other test feeds f32, so this pins `convert_dtype(F32)`.
 #[test]
 fn bf16_factors_merge() {
-    let device = Default::default();
+    let device = cpu_device();
     let dir = std::env::temp_dir().join(format!("loractl-ta-bf16-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("bf16.safetensors");
@@ -411,7 +409,7 @@ fn bf16_factors_merge() {
         None,
     );
 
-    let mut model = Mmdit::<B>::init(MmditConfig::tiny(), &device);
+    let mut model = Mmdit::init(MmditConfig::tiny(), &device);
     let w0 = site_weight(&mut model, "blocks.0.attn.wq");
     // Expected from the bf16-rounded factors (round-trip the ramps through bf16
     // so the comparison isn't chasing bf16's own quantization).
@@ -442,7 +440,7 @@ fn bf16_factors_merge() {
 /// fires.
 #[test]
 fn metadata_alpha_sets_scaling() {
-    let device = Default::default();
+    let device = cpu_device();
     let dir = std::env::temp_dir().join(format!("loractl-ta-meta-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("meta.safetensors");
@@ -473,7 +471,7 @@ fn metadata_alpha_sets_scaling() {
         Some(meta),
     );
 
-    let mut model = Mmdit::<B>::init(MmditConfig::tiny(), &device);
+    let mut model = Mmdit::init(MmditConfig::tiny(), &device);
     let w0 = site_weight(&mut model, "blocks.0.attn.wq");
     let a = mat(&down, rank, d_in, &device).transpose();
     let b = mat(&up, d_out, rank, &device).transpose();
@@ -500,14 +498,11 @@ fn metadata_alpha_sets_scaling() {
 }
 
 /// The frozen-base invariant, with teeth: after the merge, a merged Plain
-/// site's weight `Param` must report `require_grad == false` on the Autodiff
-/// backend — `Param::from_tensor` alone would re-track it (burn 0.21).
+/// site's weight `Param` must report `require_grad == false` on an autodiff
+/// device — `Param::from_tensor` alone would re-track it.
 #[test]
 fn merged_base_stays_frozen() {
-    use burn::backend::Autodiff;
-    type AD = Autodiff<NdArray>;
-
-    let device = Default::default();
+    let device = cpu_device().autodiff();
     let dir = std::env::temp_dir().join(format!("loractl-ta-frozen-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("frozen.safetensors");
@@ -530,7 +525,7 @@ fn merged_base_stays_frozen() {
     );
 
     // Freeze the whole model (as the trainer does), then merge.
-    let mut model = Mmdit::<AD>::init(MmditConfig::tiny(), &device).no_grad();
+    let mut model = Mmdit::init(MmditConfig::tiny(), &device).no_grad();
     merge_training_adapter(&mut model, &path, &device, &mut |_| {}).unwrap();
 
     for (p, base) in model.all_base_linears_mut() {
@@ -552,14 +547,14 @@ fn merged_base_stays_frozen() {
 /// merge to the injectable subset only.
 #[test]
 fn merge_covers_non_injectable_base_linears() {
-    let device = Default::default();
+    let device = cpu_device();
     let dir = std::env::temp_dir().join(format!("loractl-ta-scope-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("broad.safetensors");
     let rank = 2usize;
 
     // Read the real site dims from the model (config-determined, not guessed).
-    let mut probe = Mmdit::<B>::init(MmditConfig::tiny(), &device);
+    let mut probe = Mmdit::init(MmditConfig::tiny(), &device);
     let gate = site_weight(&mut probe, "blocks.0.attn.gate").dims();
     let tmlp = site_weight(&mut probe, "tmlp.fc1").dims();
 
@@ -568,7 +563,7 @@ fn merge_covers_non_injectable_base_linears() {
     push_site(&mut entries, "tmlp.0", tmlp[0], tmlp[1], rank); // remaps to tmlp.fc1
     write_st(&path, &entries);
 
-    let mut model = Mmdit::<B>::init(MmditConfig::tiny(), &device);
+    let mut model = Mmdit::init(MmditConfig::tiny(), &device);
     let gate0 = as_f32(site_weight(&mut model, "blocks.0.attn.gate"));
     let tmlp0 = as_f32(site_weight(&mut model, "tmlp.fc1"));
 
@@ -593,7 +588,7 @@ fn merge_covers_non_injectable_base_linears() {
 /// rejected, not silently merged as plain LoRA (a partial, wrong merge).
 #[test]
 fn dora_adapter_rejected() {
-    let device = Default::default();
+    let device = cpu_device();
     let dir = std::env::temp_dir().join(format!("loractl-ta-dora-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("dora.safetensors");
@@ -620,7 +615,7 @@ fn dora_adapter_rejected() {
         ],
     );
 
-    let err = match TrainingAdapter::<B>::from_file(&path, &device) {
+    let err = match TrainingAdapter::from_file(&path, &device) {
         Ok(_) => panic!("DoRA adapter must be rejected"),
         Err(e) => e,
     };
@@ -636,7 +631,7 @@ fn dora_adapter_rejected() {
 /// warning, so a possibly-wrong global strength is never silent.
 #[test]
 fn absent_alpha_warns() {
-    let device = Default::default();
+    let device = cpu_device();
     let dir = std::env::temp_dir().join(format!("loractl-ta-noalpha-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("noalpha.safetensors");
@@ -646,7 +641,7 @@ fn absent_alpha_warns() {
     push_site(&mut entries, "blocks.0.attn.wq", 96, 96, rank);
     write_st(&path, &entries);
 
-    let mut model = Mmdit::<B>::init(MmditConfig::tiny(), &device);
+    let mut model = Mmdit::init(MmditConfig::tiny(), &device);
     let mut warnings: Vec<String> = Vec::new();
     merge_training_adapter(&mut model, &path, &device, &mut |e| {
         if let loractl_core::TrainEvent::Warning { message } = e {

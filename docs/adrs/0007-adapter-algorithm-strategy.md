@@ -205,3 +205,18 @@ new *format* it emits inherits the interop rule below.
   cleanest #134 re-expression are gated on the milestone-scale migration (#79);
   the seam generalization in Decision 2 is designed to survive it (kohya export
   and key-map stay loractl's regardless of burn's native format).
+
+## Addendum (2026-12-23): burn 0.22 has landed
+
+"burn 0.21 vs 0.22-gated" no longer decides what is reachable: the workspace is on
+burn 0.22.1 (#79). What that changes in Decisions 2 and 3:
+
+- `block_ckpt.rs::track_adapters` is gone. The replayed adapters are marked with
+  `Module::train()`, which covers every float parameter of a delta, so a new
+  variant needs an arm only in the gradient collection loop.
+- burn's native QLoRA is not a memory lever here; it retains the dense weight for
+  the backward. The measurement is in
+  [ADR-0005](0005-int4-training-vram-bound.md) Addendum 6.
+- burn still has no fp8 dtype, so COAT-style activations stay out of reach.
+- fusion is still compiled off (#174), and the burn#5162 ladder and the VRAM
+  figures have not been repeated on a GPU under 0.22.

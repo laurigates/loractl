@@ -24,7 +24,7 @@ every bench number:
 Nothing fails. The bench still prints `RESULT` lines, and the 2×-iters sanity
 ratio cannot see it, because the windows stay internally consistent while no
 longer bounding one step of compute. No offline test can catch it: on
-`ndarray`, `Backend::sync` is a no-op and there is no queue to drain.
+`ndarray`, `Device::sync` is a no-op and there is no queue to drain.
 
 ## What to do instead
 
@@ -33,3 +33,9 @@ host-visible readback per emitted `Step` on the bench path, or give the bench an
 explicit fence (`device_fence`) and update ADR-0009. Re-run `just bench` on the
 4090 after any change to where `DiffusionTrainer` reads the loss back, and
 compare against the ADR-0009 baseline on a matching configuration.
+
+The same readback is the run's device health check since cubecl 0.11: a failed
+allocation or launch is reported by the read of a result computed from it, and by
+nothing else (`Device::sync` returns `Ok`). burn's `Tensor::cat` loses the report,
+so the training path joins tensors with `compute::cat`. Deferring it would also delay the end
+of a run that is out of memory (ADR-0005, Addendum 6).

@@ -22,7 +22,7 @@
 
 use burn::module::{Initializer, Module};
 use burn::nn::{Dropout, DropoutConfig, Linear, LinearConfig};
-use burn::tensor::{Tensor, backend::Backend};
+use burn::tensor::{Device, Tensor};
 
 /// A [`Linear`] layer adapted with a low-rank (LoRA) update.
 ///
@@ -31,14 +31,14 @@ use burn::tensor::{Tensor, backend::Backend};
 /// [`LoraLinear::new`] to wrap a fresh base layer, or [`LoraLinear::from_base`]
 /// to adapt an already-loaded (e.g. pretrained) [`Linear`].
 #[derive(Module, Debug)]
-pub struct LoraLinear<B: Backend> {
+pub struct LoraLinear {
     /// The frozen base transform.
-    pub base: Linear<B>,
+    pub base: Linear,
     /// Down-projection `A`: `d_input -> rank`, no bias. Trainable.
-    pub lora_a: Linear<B>,
+    pub lora_a: Linear,
     /// Up-projection `B`: `rank -> d_output`, no bias, zero-initialized.
     /// Trainable.
-    pub lora_b: Linear<B>,
+    pub lora_b: Linear,
     /// The LoRA scaling factor `alpha / rank`, applied to the adapter output.
     pub scaling: f64,
     /// Dropout applied to the adapter's input before the down-projection `A`
@@ -48,7 +48,7 @@ pub struct LoraLinear<B: Backend> {
     pub dropout: Dropout,
 }
 
-impl<B: Backend> LoraLinear<B> {
+impl LoraLinear {
     /// Create a LoRA-adapted linear layer with a freshly initialized base.
     ///
     /// `rank` is clamped to at least 1. `alpha` is the LoRA scaling numerator;
@@ -61,7 +61,7 @@ impl<B: Backend> LoraLinear<B> {
         alpha: f64,
         bias: bool,
         dropout_prob: f64,
-        device: &B::Device,
+        device: &Device,
     ) -> Self {
         let base = LinearConfig::new(d_input, d_output)
             .with_bias(bias)
@@ -75,11 +75,11 @@ impl<B: Backend> LoraLinear<B> {
     /// This is the entry point milestone 3 (#2) uses once a real base model's
     /// weights have been loaded into a [`Linear`].
     pub fn from_base(
-        base: Linear<B>,
+        base: Linear,
         rank: usize,
         alpha: f64,
         dropout_prob: f64,
-        device: &B::Device,
+        device: &Device,
     ) -> Self {
         let rank = rank.max(1);
         let [d_input, d_output] = base.weight.dims();
@@ -101,7 +101,7 @@ impl<B: Backend> LoraLinear<B> {
     /// and only during training — it is identity at inference and at
     /// `dropout_prob = 0.0`. Works for any input rank `[.., d_input]`; the
     /// output has the same rank with the last dimension replaced by `d_output`.
-    pub fn forward<const D: usize>(&self, input: Tensor<B, D>) -> Tensor<B, D> {
+    pub fn forward<const D: usize>(&self, input: Tensor<D>) -> Tensor<D> {
         let base = self.base.forward(input.clone());
         let delta = self
             .lora_b
@@ -120,12 +120,12 @@ impl<B: Backend> LoraLinear<B> {
 /// base-owning adapter) and [`LoraDelta`] (the base-free delta), so the two
 /// cannot drift in how they seed their factors. `rank` is expected pre-clamped
 /// (`>= 1`) by the caller — the caller also derives `scaling = alpha / rank`.
-pub(crate) fn init_factors<B: Backend>(
+pub(crate) fn init_factors(
     d_input: usize,
     d_output: usize,
     rank: usize,
-    device: &B::Device,
-) -> (Linear<B>, Linear<B>) {
+    device: &Device,
+) -> (Linear, Linear) {
     let lora_a = LinearConfig::new(d_input, rank)
         .with_bias(false)
         .init(device);
@@ -152,12 +152,12 @@ pub(crate) fn init_factors<B: Backend>(
 /// contributes exactly zero until training moves it — the no-op-at-attach
 /// invariant every injection site relies on.
 #[derive(Module, Debug)]
-pub struct LoraDelta<B: Backend> {
+pub struct LoraDelta {
     /// Down-projection `A`: `d_input -> rank`, no bias. Trainable.
-    pub lora_a: Linear<B>,
+    pub lora_a: Linear,
     /// Up-projection `B`: `rank -> d_output`, no bias, zero-initialized.
     /// Trainable.
-    pub lora_b: Linear<B>,
+    pub lora_b: Linear,
     /// The LoRA scaling factor `alpha / rank`, applied to the adapter output.
     pub scaling: f64,
     /// Dropout applied to the delta's input before the down-projection `A`,
@@ -165,7 +165,7 @@ pub struct LoraDelta<B: Backend> {
     pub dropout: Dropout,
 }
 
-impl<B: Backend> LoraDelta<B> {
+impl LoraDelta {
     /// Build a fresh delta sized `d_input -> d_output` at `rank`.
     ///
     /// `rank` is clamped to at least 1; the effective scale is `alpha / rank`.
@@ -177,7 +177,7 @@ impl<B: Backend> LoraDelta<B> {
         rank: usize,
         alpha: f64,
         dropout_prob: f64,
-        device: &B::Device,
+        device: &Device,
     ) -> Self {
         let rank = rank.max(1);
         let (lora_a, lora_b) = init_factors(d_input, d_output, rank, device);
@@ -196,7 +196,7 @@ impl<B: Backend> LoraDelta<B> {
     /// the same rank with the last dimension replaced by `d_output`. Unlike
     /// [`LoraLinear::forward`], this does **not** add a base term — the caller
     /// adds it to the target layer's own output at the injection site.
-    pub fn forward<const D: usize>(&self, input: Tensor<B, D>) -> Tensor<B, D> {
+    pub fn forward<const D: usize>(&self, input: Tensor<D>) -> Tensor<D> {
         self.lora_b
             .forward(self.lora_a.forward(self.dropout.forward(input)))
             .mul_scalar(self.scaling)
@@ -208,7 +208,7 @@ impl<B: Backend> LoraDelta<B> {
 ///
 /// `pub(crate)` so [`crate::model::LoraMlp`] can freeze its dense feature layer
 /// with the same proven helper. Kept internal — not part of the public API.
-pub(crate) fn freeze<B: Backend>(linear: Linear<B>) -> Linear<B> {
+pub(crate) fn freeze(linear: Linear) -> Linear {
     Linear {
         weight: linear.weight.set_require_grad(false),
         bias: linear.bias.map(|b| b.set_require_grad(false)),
@@ -218,18 +218,13 @@ pub(crate) fn freeze<B: Backend>(linear: Linear<B>) -> Linear<B> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use burn::backend::{Autodiff, NdArray};
+    use crate::cpu_device;
     use burn::tensor::{Distribution, Tolerance};
-
-    /// Plain CPU backend for value/shape checks.
-    type TB = NdArray;
-    /// Autodiff-wrapped backend for gradient checks.
-    type AB = Autodiff<NdArray>;
 
     #[test]
     fn constructs_with_expected_shapes() {
-        let device = Default::default();
-        let lora = LoraLinear::<TB>::new(4, 3, 2, 8.0, true, 0.0, &device);
+        let device = cpu_device();
+        let lora = LoraLinear::new(4, 3, 2, 8.0, true, 0.0, &device);
 
         assert_eq!(lora.base.weight.dims(), [4, 3]);
         assert_eq!(lora.lora_a.weight.dims(), [4, 2]);
@@ -239,8 +234,8 @@ mod tests {
 
     #[test]
     fn rank_is_clamped_to_at_least_one() {
-        let device = Default::default();
-        let lora = LoraLinear::<TB>::new(4, 3, 0, 8.0, false, 0.0, &device);
+        let device = cpu_device();
+        let lora = LoraLinear::new(4, 3, 0, 8.0, false, 0.0, &device);
 
         assert_eq!(lora.lora_a.weight.dims(), [4, 1]);
         assert_eq!(lora.lora_b.weight.dims(), [1, 3]);
@@ -250,10 +245,10 @@ mod tests {
 
     #[test]
     fn forward_preserves_output_shape() {
-        let device = Default::default();
-        let lora = LoraLinear::<TB>::new(4, 3, 2, 8.0, false, 0.0, &device);
+        let device = cpu_device();
+        let lora = LoraLinear::new(4, 3, 2, 8.0, false, 0.0, &device);
 
-        let x = Tensor::<TB, 2>::random([5, 4], Distribution::Default, &device);
+        let x = Tensor::<2>::random([5, 4], Distribution::Default, &device);
         let y = lora.forward(x);
 
         assert_eq!(y.dims(), [5, 3]);
@@ -263,10 +258,10 @@ mod tests {
     fn zero_initialized_adapter_is_identity() {
         // `B` is zero-initialized, so the adapter contributes nothing at step 0:
         // the LoRA forward must equal the frozen base's forward exactly.
-        let device = Default::default();
-        let lora = LoraLinear::<TB>::new(6, 4, 3, 16.0, true, 0.0, &device);
+        let device = cpu_device();
+        let lora = LoraLinear::new(6, 4, 3, 16.0, true, 0.0, &device);
 
-        let x = Tensor::<TB, 2>::random([8, 6], Distribution::Default, &device);
+        let x = Tensor::<2>::random([8, 6], Distribution::Default, &device);
         let base_out = lora.base.forward(x.clone());
         let lora_out = lora.forward(x);
 
@@ -279,10 +274,10 @@ mod tests {
     fn base_is_frozen_and_adapter_is_trainable() {
         // A backward pass must produce a gradient for the trainable adapter but
         // none for the frozen base — the autodiff-level proof of the freeze.
-        let device = Default::default();
-        let lora = LoraLinear::<AB>::new(4, 3, 2, 8.0, true, 0.0, &device);
+        let device = cpu_device().autodiff();
+        let lora = LoraLinear::new(4, 3, 2, 8.0, true, 0.0, &device);
 
-        let x = Tensor::<AB, 2>::random([5, 4], Distribution::Default, &device);
+        let x = Tensor::<2>::random([5, 4], Distribution::Default, &device);
         let loss = lora.forward(x).sum();
         let grads = loss.backward();
 
@@ -301,10 +296,10 @@ mod tests {
         // burn's `Dropout` is identity on a non-autodiff backend, so a high
         // dropout prob must NOT perturb the forward at inference/sampling: two
         // forwards of the same module are bit-identical and no RNG is consumed.
-        let device = Default::default();
-        let lora = LoraLinear::<TB>::new(6, 4, 3, 16.0, true, 0.9, &device);
+        let device = cpu_device();
+        let lora = LoraLinear::new(6, 4, 3, 16.0, true, 0.9, &device);
 
-        let x = Tensor::<TB, 2>::random([8, 6], Distribution::Default, &device);
+        let x = Tensor::<2>::random([8, 6], Distribution::Default, &device);
         let a = lora.forward(x.clone());
         let b = lora.forward(x);
 
@@ -319,10 +314,10 @@ mod tests {
         // independent Bernoulli masks and so differ. A prob of 0.0 (or an
         // unwired dropout) would make them identical — the model-level guard
         // that the configured dropout is actually applied during training.
-        let device = Default::default();
-        let lora = LoraLinear::<AB>::new(6, 4, 3, 16.0, true, 0.9, &device);
+        let device = cpu_device().autodiff();
+        let lora = LoraLinear::new(6, 4, 3, 16.0, true, 0.9, &device);
 
-        let x = Tensor::<AB, 2>::random([32, 6], Distribution::Default, &device);
+        let x = Tensor::<2>::random([32, 6], Distribution::Default, &device);
         let a = lora.dropout.forward(x.clone());
         let b = lora.dropout.forward(x);
 

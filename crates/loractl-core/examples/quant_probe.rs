@@ -35,8 +35,7 @@ fn main() -> anyhow::Result<()> {
 #[cfg(feature = "cuda")]
 mod run {
     use anyhow::{Context, Result, anyhow, bail};
-    use burn::backend::{Cuda, cuda::CudaDevice};
-    use burn::tensor::backend::Backend;
+    use burn::tensor::Device;
     use loractl_core::TrainEvent;
     use loractl_core::bench::resident_vram_mib;
     use loractl_core::config::Quant;
@@ -83,7 +82,7 @@ mod run {
             None => bail!("--quant none is not a probe target; pass int8 or int4"),
         };
         let scheme_label = format!("int{}", value.size_bits());
-        let device = CudaDevice::new(0);
+        let device = Device::cuda(0);
 
         let base_vram = resident_vram_mib();
         println!(
@@ -94,7 +93,7 @@ mod run {
         // The exact trainer path: init on cuda, flip every aligned base linear
         // to a quantized placeholder, then stream the real weights in (one
         // transient f32 per site — never the full ~49 GB f32 model).
-        let module = Mmdit::<Cuda>::init(MmditConfig::krea2(), &device);
+        let module = Mmdit::init(MmditConfig::krea2(), &device);
         let module = module.into_quantized(value, &device);
         let mut sink = |event: TrainEvent| {
             if let TrainEvent::Warning { message } = event {
@@ -107,7 +106,7 @@ mod run {
         let mut module = load_quant_module(
             module,
             &denoiser,
-            &Mmdit::<Cuda>::key_remap(),
+            &Mmdit::key_remap(),
             "MMDiT",
             value,
             chunk_bytes,
@@ -135,11 +134,13 @@ mod run {
         // difference is the streaming transients (identical for int8/int4, so
         // int4's win is the smaller reclaimed base, not smaller transients).
         let after_load = resident_vram_mib();
-        // `<Cuda as Backend>::` pins the type-alias float default (f32); a bare
-        // `Cuda::sync` leaves `F` unconstrained here.
-        <Cuda as Backend>::sync(&device).map_err(|e| anyhow!("post-load sync: {e:?}"))?;
-        <Cuda as Backend>::memory_cleanup(&device);
-        <Cuda as Backend>::sync(&device).map_err(|e| anyhow!("post-cleanup sync: {e:?}"))?;
+        device
+            .sync()
+            .map_err(|e| anyhow!("post-load sync: {e:?}"))?;
+        device.memory_cleanup();
+        device
+            .sync()
+            .map_err(|e| anyhow!("post-cleanup sync: {e:?}"))?;
         let after_reclaim = resident_vram_mib();
         let report = |label: &str, now: Option<u64>| match (base_vram, now) {
             (Some(before), Some(after)) => println!(
@@ -167,11 +168,11 @@ mod run {
                 "dequant-error sampling supports scaled-fp8 checkpoints; got a plain checkpoint"
             )
         };
-        let remapper = burn_store::KeyRemapper::from_patterns(Mmdit::<Cuda>::key_remap().to_vec())
+        let remapper = burn_store::KeyRemapper::from_patterns(Mmdit::key_remap().to_vec())
             .expect("valid remap");
         snaps = remapper.remap(snaps).0;
         let by_key: std::collections::HashMap<String, _> =
-            snaps.into_iter().map(|s| (s.full_path(), s)).collect();
+            snaps.into_iter().map(|s| (s.name.clone(), s)).collect();
 
         // Sample every ~40th quantized site for a spread across depth.
         let quant_sites: Vec<_> = sites
@@ -189,15 +190,16 @@ mod run {
             let Some(snap) = by_key.get(&key) else {
                 continue;
             };
-            let ref_data = snap.to_data().map_err(|e| anyhow::anyhow!("{e:?}"))?;
-            let reference: Vec<f32> = ref_data.convert::<f32>().into_vec::<f32>().unwrap();
+            let ref_data =
+                burn_store::bridge::to_data(snap).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+            let reference: Vec<f32> = ref_data.convert::<f32>().try_into_vec::<f32>().unwrap();
             // Dequantize the row chunks back into the full [d_out, d_in]
             // weight (#128) — diagnostics-only full-weight materialization.
             let dq: Vec<f32> = q
                 .dequantized_weight()
                 .into_data()
                 .convert::<f32>()
-                .into_vec::<f32>()
+                .try_into_vec::<f32>()
                 .unwrap();
             let (max, mean) = rel_error(&dq, &reference);
             worst = worst.max(max);

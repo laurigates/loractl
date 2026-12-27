@@ -7,8 +7,8 @@
 Pins the numerics `src/quant.rs` must reproduce: weight-only int8, symmetric
 (zero-point-free), one f32 scale per contiguous block of 32 along the INPUT
 dimension of a weight held in file layout `[d_out, d_in]` — the GGML-Q8_0 /
-bitsandbytes-int8 convention, and exactly what burn 0.21 computes for
-`QuantValue::Q8S` + `QuantLevel::block([1, 32])` under min-max calibration
+bitsandbytes-int8 convention, and exactly what burn computes for
+`QuantValue::Q8S` with blocks of `[1, 32]` under min-max calibration
 (contiguous row-major blocks; symmetric scale = absmax/127).
 
 Emits `crates/loractl-core/tests/fixtures/quant_int8_golden.json`:

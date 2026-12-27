@@ -7,8 +7,8 @@
 The int4 twin of `quant_reference.py`. Pins the numerics `src/quant.rs` must
 reproduce for `Quant::Int4`: weight-only int4, symmetric (zero-point-free), one
 f32 scale per contiguous block of 32 along the INPUT dimension of a weight held
-in file layout `[d_out, d_in]` — exactly what burn 0.21 computes for
-`QuantValue::Q4S` + `QuantLevel::block([1, 32])` under min-max calibration.
+in file layout `[d_out, d_in]` — exactly what burn computes for
+`QuantValue::Q4S` with blocks of `[1, 32]` under min-max calibration.
 
 burn's symmetric scale is `2·absmax / (b − a)` where `(a, b)` is the value's
 range; for `Q4S` that range is `(−7, 7)`, so `scale = 2·absmax/14 = absmax/7`

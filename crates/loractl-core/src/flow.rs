@@ -37,8 +37,8 @@
 //! training-side, ai-toolkit uses the same dynamic shift for raw and turbo.
 
 use crate::config::{FlowConfig, ShiftMode};
+use burn::tensor::Device;
 use burn::tensor::activation::sigmoid;
-use burn::tensor::backend::Backend;
 use burn::tensor::{Distribution, Tensor};
 
 /// Interpolate between data and noise at timestep `t` (SD3 Eq. 13):
@@ -47,12 +47,8 @@ use burn::tensor::{Distribution, Tensor};
 /// `x0` and `eps` are `[batch, dim]`; `t` is `[batch]` and broadcasts across
 /// `dim`. At `t = 0` this returns the data, at `t = 1` the noise — the
 /// SD3-convention direction (see the module docs).
-pub fn interpolate<B: Backend>(
-    x0: Tensor<B, 2>,
-    eps: Tensor<B, 2>,
-    t: Tensor<B, 1>,
-) -> Tensor<B, 2> {
-    let t: Tensor<B, 2> = t.unsqueeze_dim(1); // [batch, 1], broadcast over dim
+pub fn interpolate(x0: Tensor<2>, eps: Tensor<2>, t: Tensor<1>) -> Tensor<2> {
+    let t: Tensor<2> = t.unsqueeze_dim(1); // [batch, 1], broadcast over dim
     let one_minus_t = t.clone().neg().add_scalar(1.0);
     x0.mul(one_minus_t) + eps.mul(t)
 }
@@ -62,7 +58,7 @@ pub fn interpolate<B: Backend>(
 /// The sign is load-bearing and easy to flip silently (a flipped target trains
 /// just as well on a sign-symmetric toy); it is pinned by the golden fixture
 /// and by the `flow_batches` identity test in `tests/flow_convergence.rs`.
-pub fn velocity_target<B: Backend>(x0: Tensor<B, 2>, eps: Tensor<B, 2>) -> Tensor<B, 2> {
+pub fn velocity_target(x0: Tensor<2>, eps: Tensor<2>) -> Tensor<2> {
     eps - x0
 }
 
@@ -71,7 +67,7 @@ pub fn velocity_target<B: Backend>(x0: Tensor<B, 2>, eps: Tensor<B, 2>) -> Tenso
 ///
 /// `shift > 1` pushes timesteps toward 1 (noise): at `shift = 3`,
 /// `t = 0.5 → 0.75`. `shift = 1` is the identity.
-pub fn shift_timesteps<B: Backend>(t: Tensor<B, 1>, shift: f64) -> Tensor<B, 1> {
+pub fn shift_timesteps(t: Tensor<1>, shift: f64) -> Tensor<1> {
     let numer = t.clone().mul_scalar(shift);
     let denom = t.mul_scalar(shift - 1.0).add_scalar(1.0);
     numer.div(denom)
@@ -86,7 +82,7 @@ pub fn shift_timesteps<B: Backend>(t: Tensor<B, 1>, shift: f64) -> Tensor<B, 1> 
 /// feeds it draws keyed by the step — so the golden fixture pins the
 /// composition end to end (including burn's sigmoid numerics, which
 /// differ from torch's by ~1e-7).
-pub fn logit_to_t<B: Backend>(u: Tensor<B, 1>, cfg: FlowConfig) -> Tensor<B, 1> {
+pub fn logit_to_t(u: Tensor<1>, cfg: FlowConfig) -> Tensor<1> {
     let t = sigmoid(u.mul_scalar(cfg.logit_std).add_scalar(cfg.logit_mean));
     shift_timesteps(t, cfg.shift)
 }
@@ -96,12 +92,8 @@ pub fn logit_to_t<B: Backend>(u: Tensor<B, 1>, cfg: FlowConfig) -> Tensor<B, 1> 
 /// Deliberately contains NO math of its own: it draws `u ~ N(0, 1)` from
 /// burn's seeded device RNG and hands them to [`logit_to_t`] — inlining any
 /// part of the composition here would let it escape the golden.
-pub fn sample_timesteps<B: Backend>(
-    batch: usize,
-    cfg: FlowConfig,
-    device: &B::Device,
-) -> Tensor<B, 1> {
-    let u = Tensor::<B, 1>::random([batch], Distribution::Normal(0.0, 1.0), device);
+pub fn sample_timesteps(batch: usize, cfg: FlowConfig, device: &Device) -> Tensor<1> {
+    let u = Tensor::<1>::random([batch], Distribution::Normal(0.0, 1.0), device);
     logit_to_t(u, cfg)
 }
 

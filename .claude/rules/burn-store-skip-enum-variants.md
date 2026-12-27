@@ -27,7 +27,7 @@ let mut store = SafetensorsStore::from_file(path)
     // (blocks.0.attn.wq.Plain.weight) so the checkpoint's
     // blocks.0.attn.wq.weight matches.
     .skip_enum_variants(true)
-    .with_from_adapter(/* PyTorchToBurnAdapter.chain(CastFloatsAdapter { .. }) */);
+    .with_from_adapter(/* PyTorchToBurnAdapter.chain(FloatCastAdapter::to(..)) */);
 ```
 
 `diffusion_trainer::load_module` is the canonical site (it always had this).
@@ -40,7 +40,7 @@ The break is **runtime-only and load-time**: the code compiles, so
 `cargo clippy --all-targets` (and CI's `feature-lints`) stay green. It only
 surfaces when the example/binary is actually *run* against a real checkpoint —
 and the GPU diagnostics that hit it (`grad_compare`, `metal_bisect`,
-`trace_f16_forward`) are run **by hand on the GPU box**, never in CI. So the
+`trace_f16_forward`; the first two now share `examples/support/mod.rs`) are run **by hand on the GPU box**, never in CI. So the
 regression rode silently from whenever `BaseLinear` became an enum until a run
 turned up "Unused Tensors". These are the exact examples
 `burn-wgpu-metal-numerics.md` says to reach for *first* on any wgpu anomaly, so

@@ -44,8 +44,8 @@ it is closer to a precondition.
 Three facts, read from this repo, not inferred:
 
 1. **The encode phase always runs on the CPU ndarray backend, in f32.**
-   `DiffusionTrainer` dispatches `encode_phase::<NdArray>` unconditionally
-   before the training backend is selected at all
+   `DiffusionTrainer` runs `encode_phase` on `cpu_device()` unconditionally,
+   whatever the training backend is
    (`crates/loractl-core/src/diffusion_trainer.rs`). The module docs give the
    reason: f16 overflows the Qwen encoders' numeric range, and burn 0.21's wgpu
    f32 kernels corrupted *sequential* encoder outputs progressively (clean →

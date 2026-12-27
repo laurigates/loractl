@@ -3,14 +3,11 @@
 //!
 //! ## Why this exists
 //!
-//! `loractl-core` carries a direct `burn-ndarray` dependency purely to re-enable
-//! that crate's default `multi-threads` feature, which `default-features =
-//! false` on the `burn` umbrella silently drops (see the comment block in
-//! `Cargo.toml`, and upstream [tracel-ai/burn#5332]). That is worth ~8.7x on the
-//! CPU encode phase, so it is load-bearing — and burn's maintainers have since
-//! said on that issue that **`burn-ndarray` is slated for deprecation, with
-//! `burn-flex` the surviving CPU backend**, and asked whether flex matches the
-//! performance we are getting from ndarray.
+//! The dataset encode runs on burn's ndarray backend, threaded through burn's
+//! `rayon` feature (see the dependency's comment in `Cargo.toml`). burn 0.22
+//! deprecates `burn-ndarray` in favour of `burn-flex`, and burn's maintainers
+//! asked on [tracel-ai/burn#5332] whether flex matches the performance we are
+//! getting from ndarray.
 //!
 //! This probe answers that question with the repo's own measurement primitives
 //! rather than a stopwatch: the `RESULT`/`SANITY`/`MODEL` line schema, the
@@ -25,30 +22,20 @@
 //! point — it makes any number this probe prints directly comparable to the
 //! ones already on the issue.
 //!
-//! ## The arms, and why they are compile-time
+//! ## The arms
 //!
-//! Threading and SIMD are Cargo features, not runtime switches, so the arms are
-//! separate builds. `burn-flex`'s own defaults are `["std", "simd", "rayon"]`,
-//! and the umbrella's `default-features = false` drops all three. `simd` comes
-//! back through burn's `simd` passthrough **only if `flex` is also enabled** —
-//! `burn-flex?/simd` is the weak form, so it keys off burn's own optional
-//! `burn-flex` dep rather than off the crate being in the graph — and `rayon`
-//! has no passthrough at any feature combination. So this crate declares
-//! `burn-flex` directly and re-enables them by name, as it already does for
-//! burn-ndarray:
+//! The backend and SIMD are Cargo features, so those arms are separate builds.
+//! Threading is on in every build and is capped at run time with
+//! `RAYON_NUM_THREADS=1 MATMUL_NUM_THREADS=1`.
 //!
-//! | build | backend | threading | SIMD |
-//! |---|---|---|---|
-//! | `--features flex` | Flex | off | off |
-//! | `--features flex-rayon` | Flex | rayon | off |
-//! | `--features flex-simd` | Flex | off | macerator/gemm |
-//! | `--features flex-rayon,flex-simd` | Flex | rayon | macerator/gemm |
-//! | (any of the above) | NdArray | always on¹ | off² |
+//! | build | backends | SIMD |
+//! |---|---|---|
+//! | (default) | NdArray | off¹ |
+//! | `--features flex` | NdArray, Flex | off |
+//! | `--features flex-simd` | NdArray, Flex | on, for both |
 //!
-//! ¹ the lib's direct `burn-ndarray` dep pins `multi-threads` unconditionally;
-//! cap it at runtime with `RAYON_NUM_THREADS=1 MATMUL_NUM_THREADS=1` for a
-//! single-threaded reference arm. ² deliberately: ndarray's `simd` breaks
-//! `tests/grad_checkpointing.rs`'s bit-identical replay assertion (Cargo.toml).
+//! ¹ ndarray's `simd` breaks `tests/grad_checkpointing.rs`'s bit-identical
+//! replay assertion (Cargo.toml).
 //!
 //! `just flex-probe` runs the whole matrix and prints it as a table.
 //!
@@ -68,7 +55,7 @@
 //! rather than above). Raise `--iters` and re-run. If it stays SUSPECT, the
 //! timing is not quotable — that is the whole point of the line.
 //!
-//! ## Observed baseline (popos, AMD Ryzen 9 3900X, 12c/24t, 2026-08-14)
+//! ## Observed baseline on burn 0.21 (popos, AMD Ryzen 9 3900X, 12c/24t, 2026-08-14)
 //!
 //! `just flex-probe --iters 20` at the default seq 512 / hidden 2560. Every arm
 //! `sanity=ok` (1.94–2.05); `PARITY` identical across arms at `rel_to_scale
@@ -104,15 +91,13 @@
 //! here as a green light to try those, not as a migration verdict.
 //!
 //! Usage:
-//!   cargo run --release -p loractl-core --features flex-rayon,flex-simd \
+//!   cargo run --release -p loractl-core --features flex-simd \
 //!     --example cpu_backend_probe -- [--seq 512] [--hidden 2560] [--iters 10]
 //!
 //! [tracel-ai/burn#5332]: https://github.com/tracel-ai/burn/issues/5332
 
 use anyhow::{Result, bail};
-use burn::backend::NdArray;
-use burn::tensor::backend::Backend;
-use burn::tensor::{Tensor, TensorData};
+use burn::tensor::{Device, Tensor, TensorData};
 use loractl_bench::{ModelLine, plausible};
 use loractl_core::bench::BurnOpBench;
 
@@ -154,23 +139,28 @@ impl Arm {
     }
 }
 
-/// Time `[1, seq, hidden] @ [1, hidden, hidden]` on backend `B`.
+/// Time `[1, seq, hidden] @ [1, hidden, hidden]` on `device`.
 ///
 /// The timed closure submits the matmul and nothing else — no readback, which
 /// would fence inside the timed region. The output is materialized once,
 /// afterwards, outside the measurement.
-fn run_arm<B: Backend>(label: &str, seq: usize, hidden: usize, bench: BurnOpBench) -> Result<Arm> {
-    let device = B::Device::default();
-    let a = Tensor::<B, 3>::from_data(
+fn run_arm(
+    label: &str,
+    device: Device,
+    seq: usize,
+    hidden: usize,
+    bench: BurnOpBench,
+) -> Result<Arm> {
+    let a = Tensor::<3>::from_data(
         TensorData::new(det_vals(seq * hidden, 0x5eed_1234), [1, seq, hidden]),
         &device,
     );
-    let b = Tensor::<B, 3>::from_data(
+    let b = Tensor::<3>::from_data(
         TensorData::new(det_vals(hidden * hidden, 0x0b16_b00b), [1, hidden, hidden]),
         &device,
     );
 
-    let result = bench.run::<B>(label, &device, || {
+    let result = bench.run(label, &device, || {
         let out = a.clone().matmul(b.clone());
         std::hint::black_box(&out);
     })?;
@@ -179,7 +169,7 @@ fn run_arm<B: Backend>(label: &str, seq: usize, hidden: usize, bench: BurnOpBenc
         .matmul(b)
         .into_data()
         .convert::<f32>()
-        .into_vec::<f32>()
+        .try_into_vec::<f32>()
         .map_err(|e| anyhow::anyhow!("reading back {label}: {e:?}"))?;
 
     // 2·M·N·K for a dense matmul; the MODEL line below carries the terms.
@@ -259,11 +249,10 @@ fn main() -> Result<()> {
     println!(
         "CONFIG seq={seq} hidden={hidden} iters={iters} warmup={warmup} \
          available_parallelism={threads} RAYON_NUM_THREADS={} MATMUL_NUM_THREADS={} \
-         flex={} flex_rayon={} flex_simd={}",
+         flex={} simd={}",
         env("RAYON_NUM_THREADS"),
         env("MATMUL_NUM_THREADS"),
         cfg!(feature = "flex"),
-        cfg!(feature = "flex-rayon"),
         cfg!(feature = "flex-simd"),
     );
     println!(
@@ -287,7 +276,13 @@ fn main() -> Result<()> {
             )
     );
 
-    let ndarray = run_arm::<NdArray<f32>>("ndarray_f32", seq, hidden, bench)?;
+    let ndarray = run_arm(
+        "ndarray_f32",
+        loractl_core::cpu_device(),
+        seq,
+        hidden,
+        bench,
+    )?;
     if !plausible(&ndarray.out) {
         bail!("ndarray output failed the dead-graph guard (empty, non-finite, or all-zero)");
     }
@@ -295,7 +290,7 @@ fn main() -> Result<()> {
 
     #[cfg(feature = "flex")]
     {
-        let flex = run_arm::<burn::backend::Flex>("flex_f32", seq, hidden, bench)?;
+        let flex = run_arm("flex_f32", Device::flex(), seq, hidden, bench)?;
         if !plausible(&flex.out) {
             bail!("flex output failed the dead-graph guard (empty, non-finite, or all-zero)");
         }
@@ -316,7 +311,7 @@ fn main() -> Result<()> {
     #[cfg(not(feature = "flex"))]
     println!(
         "NOTE ndarray arm only ({:.2} ms) — rebuild with \
-         --features flex[,flex-rayon][,flex-simd] for the comparison",
+         --features flex[,flex-simd] for the comparison",
         ndarray.ms
     );
 

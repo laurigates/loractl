@@ -209,9 +209,9 @@ An optional `compute:` block selects the backend and device at run time:
 
 ```yaml
 compute:
-  backend: ndarray          # ndarray (default, CPU) | wgpu (GPU) | cuda | tch
+  backend: ndarray          # ndarray (default, CPU) | wgpu (GPU) | metal | cuda | tch
   device: 0                 # GPU ordinal; ignored by ndarray
-  precision: f32            # f32 (default) | f16 (wgpu only — halves weight memory; f16 autodiff is broken on every GPU backend, burn#5162)
+  precision: f32            # f32 (default) | f16 (wgpu only) | bf16 (metal only); both halve weight memory, see below
   grad_checkpointing: false # recompute activations during backward (numerically identical)
   quant: none               # none (default) | int8 | int4 (frozen-base quant; ndarray/cuda + f32 only)
 ```
@@ -223,24 +223,34 @@ compute:
   (`just test-wgpu` — an end-to-end training smoke on the small synthetic
   model; burn#5162 needs the MMDiT graph to fire, which this smoke never
   builds — see `.claude/rules/burn-wgpu-metal-numerics.md`).
-- **`cuda`** (needs the CUDA toolkit at build time) is wired into both
-  trainers, **f32-only** — burn's non-f32 autodiff produces exactly-zero
-  adapter gradients on cuda
-  ([burn#5162](https://github.com/tracel-ai/burn/issues/5162)). cuda f32 is
-  the first fully-clean GPU configuration: the wgpu f32 path matches CPU
-  bit-identically only with the input-tracking workaround, and every f16 path
-  is broken on both backends. `tch` (libtorch) remains compile-gated.
+- **`metal`** (macOS) uses burn's native Metal shaders and is the one backend
+  with bf16, the dtype the Krea 2 checkpoint ships in. It replaces the `candle`
+  backend, which burn 0.22 no longer has. On the tiny test model its f32
+  gradients match the CPU and its bf16 gradients are within about 6%. One step on
+  the real Krea 2 weights (bf16, 512px, `grad_checkpointing: true`, no quant) ran on
+  an M4 Pro with 48 GB, with a 35.8 GB peak. **Longer runs have not been tested.**
+- **`cuda`** (needs the NVIDIA driver and CUDA toolkit to run) is wired into both
+  trainers, **f32-only**. `tch` (libtorch) remains compile-gated.
+
+On burn 0.22, f32 gradients match the CPU on every GPU backend tested: cuda and
+wgpu on an RTX 4090, wgpu and metal on an M4 Pro. **f16 gradients are NaN on both
+cuda and wgpu** ([burn#5162](https://github.com/tracel-ai/burn/issues/5162)), so
+`precision: f16` is not usable for training Krea 2.
 
 Selecting a GPU backend in a binary built **without** its feature fails loudly
 (never a silent CPU fallback). The GPU backend is a **portability** target (the
 loop runs, loss decreases), not a bit-exact numerics one — the numerics-golden
 tests stay on ndarray, since GPU float-reduction order differs.
 
+A device keeps the float precision of the first run that uses it. `loractl-api`
+therefore refuses a later run at another precision on the same device; restart it
+to change precision.
+
 ## Memory knobs — precision, checkpointing, quantization
 
 Fitting the ~12.8B Krea 2 base on a single GPU is a memory problem, addressed
 by three orthogonal knobs above: `precision: f16` (wgpu, ~24.6 GB on a 48 GiB
-host — **the wgpu f16 route is currently blocked by
+host — **blocked by
 [burn#5162](https://github.com/tracel-ai/burn/issues/5162); cuda f32 + int4 is
 the working 24 GB route**), `grad_checkpointing`, and frozen-base `quant:
 int8`/`int4` (the QLoRA pattern — quantized frozen base, f32 adapters;
@@ -248,13 +258,16 @@ int8`/`int4` (the QLoRA pattern — quantized frozen base, f32 adapters;
 The monolithic training step is **VRAM-bound** on a 24 GB card at *any* LoRA
 target set — a single trained site peaks like all 196, because retention is
 topology-driven; **int4 + block-level gradient checkpointing is the route that fixes
-it**, measured at 19.4 GB peak (512px, 196/196 sites). The full analysis is
+it**, measured at 19.4 GB peak on burn 0.21 (512px, 196/196 sites). On burn 0.22
+the training steps hold at most 14.6 GB (112 attention sites) and the peak, 21.5 GB,
+comes earlier, while the base is quantized. The full analysis is
 [ADR-0005](adrs/0005-int4-training-vram-bound.md); the precision-accuracy
 trade-off is [ADR-0006](adrs/0006-reduced-precision-accuracy-gate.md).
 
 What that route costs in time: on an **RTX 4090**, Krea 2 at 512px with
-`quant: int4` and `grad_checkpointing: true` trains at **~4.5 s/step with a
-19.7 GB peak** (batch 1, cuda + f32). Measured, single run — see
+`quant: int4` and `grad_checkpointing: true` trains at **~4.6 s/step**
+(batch 1, cuda + f32) on burn 0.22. On 0.21 it was ~4.5 s/step with a 19.7 GB
+peak, a single run — see
 [the roadmap](roadmap.md#first-measured-throughput-on-the-4090-110-2026-08-05)
 for the configuration it holds for and what it does not license. It is **not**
 comparable to other trainers' published `s/it`: a step time belongs to the

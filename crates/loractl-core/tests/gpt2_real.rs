@@ -20,14 +20,11 @@
 //! scale. If the fixtures are absent it fails with a message pointing at
 //! `just gpt2-reference` rather than fabricating numbers.
 #![cfg(feature = "gpt2-real")]
-
-use burn::backend::NdArray;
 use burn::tensor::{Int, Tensor, TensorData};
+use loractl_core::cpu_device;
 use loractl_core::gpt2::{Gpt2, Gpt2Config};
 use serde::Deserialize;
 use std::path::Path;
-
-type B = NdArray;
 
 const SAFETENSORS: &str = "tests/fixtures/gpt2-real/model.safetensors";
 const GOLDEN: &str = "tests/fixtures/gpt2_real_golden.json";
@@ -53,10 +50,10 @@ fn real_gpt2_forward_matches_pytorch_golden() {
 
     let golden: Golden =
         serde_json::from_str(&std::fs::read_to_string(GOLDEN).unwrap()).expect("parse real golden");
-    let device = Default::default();
+    let device = cpu_device();
 
-    let mut model = Gpt2::<B>::init(Gpt2Config::gpt2_small(), &device);
-    let remapper = KeyRemapper::from_patterns(Gpt2::<B>::layernorm_key_remap().to_vec())
+    let mut model = Gpt2::init(Gpt2Config::gpt2_small(), &device);
+    let remapper = KeyRemapper::from_patterns(Gpt2::layernorm_key_remap().to_vec())
         .expect("valid remap patterns");
     let mut store = SafetensorsStore::from_file(SAFETENSORS)
         .allow_partial(true)
@@ -73,13 +70,13 @@ fn real_gpt2_forward_matches_pytorch_golden() {
 
     let seq = golden.input_ids.len();
     let ids =
-        Tensor::<B, 1, Int>::from_data(TensorData::new(golden.input_ids.clone(), [seq]), &device)
+        Tensor::<1, Int>::from_data(TensorData::new(golden.input_ids.clone(), [seq]), &device)
             .reshape([1, seq]);
     let logits = model.forward(ids);
 
     let vocab = model.config.vocab_size;
     assert_eq!(golden.logits_shape, vec![seq, vocab]);
-    let got: Vec<f32> = logits.into_data().convert::<f32>().into_vec().unwrap();
+    let got: Vec<f32> = logits.into_data().convert::<f32>().try_into_vec().unwrap();
 
     let max_diff = got
         .iter()

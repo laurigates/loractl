@@ -289,3 +289,9 @@ normalized Hadamard matrix (ComfyUI `comfy/ops.py`, comfy-kitchen
 Scale pairing alone yields plausible values in the wrong basis. The scales are
 `[d_out, 1]`, a shape `fp8.rs` does not accept either. A reader is not planned:
 bf16 and scaled-fp8 files of the same model already load.
+
+## Addendum (2026-12-23): checked again at cubecl 0.11.4
+
+burn 0.22.1 brings cubecl 0.11.4 (#79). Decision 1 still holds: `ComputeStorage`
+(`cubecl-runtime-0.11.4/src/storage/base.rs:74-106`) gained `bytes_allocated`, and
+its only entry point for memory is still `alloc(size)`, which takes no pointer.

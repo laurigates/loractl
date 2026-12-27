@@ -25,16 +25,14 @@
 //! surviving alias — the native `diffusion_model.blocks.N.*` form is the
 //! obvious one, and is what #137 originally proposed.
 
-use burn::backend::NdArray;
 use loractl_core::adapters::build_adapters;
 use loractl_core::config::{LoraConfig, TargetSpec};
+use loractl_core::cpu_device;
 use loractl_core::export::{ExportFormat, export_adapters};
 use loractl_core::mmdit::MmditConfig;
 use safetensors::SafeTensors;
 use serde::Deserialize;
 use std::path::PathBuf;
-
-type TB = NdArray;
 
 /// A unique temp dir, removed on drop (same convention as the other tests).
 struct TempDir(PathBuf);
@@ -97,8 +95,7 @@ fn exported_keys(dir: &std::path::Path) -> Vec<String> {
             alpha: None,
         }],
     };
-    let set =
-        build_adapters::<TB>(&sites, &cfg, &Default::default()).expect("valid target patterns");
+    let set = build_adapters(&sites, &cfg, &cpu_device()).expect("valid target patterns");
     assert_eq!(set.deltas.len(), EXPECTED_SITES, "every site gets a delta");
 
     let path = dir.join("krea2-contract.safetensors");

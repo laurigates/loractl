@@ -3,10 +3,10 @@
 //! that loads one. The files are the tiny-krea2 fixtures with some tensors
 //! rewritten.
 
-use burn::backend::NdArray;
 use loractl_core::config::{
     DatasetConfig, LoraConfig, ModelConfig, ModelVariant, OutputConfig, TargetSpec, TaskKind,
 };
+use loractl_core::cpu_device;
 use loractl_core::fp8::load_fp8_snapshots;
 use loractl_core::mmdit::{Mmdit, MmditConfig};
 use loractl_core::training_adapter::merge_training_adapter;
@@ -241,14 +241,14 @@ fn an_int8_denoiser_is_refused_before_the_encode_phase() {
 fn the_quantized_loader_refuses_an_int8_denoiser() {
     let dir = TempDir::new();
     let path = int8_denoiser(&dir, None);
-    let device = Default::default();
+    let device = cpu_device();
     let value = loractl_core::quant::quant_value(Quant::Int8).unwrap();
-    let init = Mmdit::<NdArray>::init(MmditConfig::tiny_krea2(), &device)
-        .into_quantized_chunked(value, 0, &device);
+    let init =
+        Mmdit::init(MmditConfig::tiny_krea2(), &device).into_quantized_chunked(value, 0, &device);
     let loaded = loractl_core::diffusion_trainer::load_quant_module(
         init,
         &path,
-        &Mmdit::<NdArray>::key_remap(),
+        &Mmdit::key_remap(),
         "MMDiT",
         value,
         0,
@@ -352,8 +352,8 @@ fn a_mixed_fp8_and_int8_encoder_or_adapter_is_not_told_to_set_compute_quant() {
 
     let mut adapter = lora_factors();
     to_fp8(&mut adapter, &format!("{SITE}.lora_B"));
-    let device = Default::default();
-    let mut mmdit = Mmdit::<NdArray>::init(MmditConfig::tiny_krea2(), &device);
+    let device = cpu_device();
+    let mut mmdit = Mmdit::init(MmditConfig::tiny_krea2(), &device);
     let fp8 = write(&dir, "fp8.safetensors", &adapter);
     merge_training_adapter(&mut mmdit, &fp8, &device, &mut |_| {}).expect("fp8 factors merge");
 
@@ -399,8 +399,8 @@ fn a_plain_denoiser_with_extra_tensors_is_refused() {
 fn an_int8_training_adapter_is_refused() {
     let dir = TempDir::new();
     let mut tensors = lora_factors();
-    let device = Default::default();
-    let mut mmdit = Mmdit::<NdArray>::init(MmditConfig::tiny_krea2(), &device);
+    let device = cpu_device();
+    let mut mmdit = Mmdit::init(MmditConfig::tiny_krea2(), &device);
     let float = write(&dir, "float.safetensors", &tensors);
     merge_training_adapter(&mut mmdit, &float, &device, &mut |_| {}).expect("float factors merge");
 

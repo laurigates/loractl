@@ -26,22 +26,22 @@ use crate::lora::LoraLinear;
 use burn::module::Module;
 use burn::nn::{Linear, LinearConfig};
 use burn::tensor::activation::relu;
-use burn::tensor::{Tensor, backend::Backend};
+use burn::tensor::{Device, Tensor};
 
 /// A frozen dense projection followed by a LoRA-adapted readout.
 ///
 /// See the [module docs](self) for the architecture. Construct with
 /// [`LoraMlp::new`].
 #[derive(Module, Debug)]
-pub struct LoraMlp<B: Backend> {
+pub struct LoraMlp {
     /// Frozen dense feature projection `d_in -> hidden` (random fixed features).
-    pub fc1: Linear<B>,
+    pub fc1: Linear,
     /// LoRA-adapted readout `hidden -> out`; its base is frozen and only the
     /// low-rank factors `lora_a`/`lora_b` are trained.
-    pub fc2: LoraLinear<B>,
+    pub fc2: LoraLinear,
 }
 
-impl<B: Backend> LoraMlp<B> {
+impl LoraMlp {
     /// Build a fresh `LoraMlp`.
     ///
     /// `fc1` is a freshly initialized dense layer, immediately frozen with the
@@ -55,7 +55,7 @@ impl<B: Backend> LoraMlp<B> {
         rank: usize,
         alpha: f64,
         dropout_prob: f64,
-        device: &B::Device,
+        device: &Device,
     ) -> Self {
         let fc1 = crate::lora::freeze(LinearConfig::new(d_in, hidden).with_bias(true).init(device));
         let fc2 = LoraLinear::new(hidden, out, rank, alpha, true, dropout_prob, device);
@@ -90,7 +90,7 @@ impl<B: Backend> LoraMlp<B> {
 
     /// Forward pass: `fc2(relu(fc1(x)))`. Input `[batch, d_in]`, output
     /// `[batch, out]` (logits).
-    pub fn forward(&self, x: Tensor<B, 2>) -> Tensor<B, 2> {
+    pub fn forward(&self, x: Tensor<2>) -> Tensor<2> {
         let h = relu(self.fc1.forward(x));
         self.fc2.forward(h)
     }

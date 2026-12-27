@@ -34,7 +34,7 @@ output:
 compute:
   backend: ndarray
   precision: f32
-  # int8, not int4: burn 0.21's ndarray quant path is the plain-Q8S one (see
+  # int8, not int4: burn's ndarray quant path is the plain-Q8S one (see
   # quant.rs); the arm still exercises QuantMatmulT at every frozen site,
   # which is what the retention topology depends on.
   quant: int8
