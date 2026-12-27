@@ -333,6 +333,7 @@ fn chunked_streaming_load_forward_matches_unchunked_exactly() {
             "MMDiT",
             QuantValue::Q8S,
             bytes,
+            None,
             &device,
             &mut sink,
         )
@@ -428,6 +429,7 @@ fn cuda_chunked_streaming_load_matches_unchunked() {
             "MMDiT",
             QuantValue::Q8S,
             bytes,
+            None,
             &device,
             &mut sink,
         )

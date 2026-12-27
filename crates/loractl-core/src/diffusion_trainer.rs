@@ -91,6 +91,7 @@ use crate::qwen_vae::{QwenVae, QwenVaeConfig};
 use crate::qwen3vl::{Qwen3VlConditioner, Qwen3VlConfig, Qwen3VlEncoder};
 use crate::tag_dropout::CaptionPolicy;
 use crate::train::Trainer;
+use crate::training_adapter::{AdapterMerge, merge_training_adapter};
 use anyhow::{Context, Result, anyhow, bail};
 use burn::module::{Module, Param};
 use burn::optim::GradientsParams;
@@ -403,18 +404,6 @@ impl Trainer for DiffusionTrainer {
                     "quantization dequantizes to f32; set compute.precision to f32 \
                      (got compute.precision = {:?} with compute.quant = {quant_label})",
                     config.compute.precision
-                );
-            }
-            // The assistant-LoRA merge-at-load (#83) folds `(alpha/rank)·B·A`
-            // into full-precision base weights; a quantized base stores no such
-            // tensor. Reject the combination loudly rather than silently loading
-            // an unmerged base. (Quant-path merge — into the f32 transient in
-            // `load_quant_module` — is the tracked #83 follow-up.)
-            if config.model.training_adapter.is_some() {
-                bail!(
-                    "model.training_adapter is not supported with compute.quant = {quant_label}: \
-                     the merge needs a full-precision base — drop compute.quant, or drop the \
-                     training adapter"
                 );
             }
         }
@@ -1170,6 +1159,12 @@ pub fn load_fp8_encoder(
 /// Snapshots are auto-detected scaled-fp8 (dequantized to f32 lazily) or plain
 /// safetensors, then remapped with [`Mmdit::key_remap`].
 ///
+/// ## Training adapter
+///
+/// `adapter` is folded into each weight it targets while that weight is f32, so
+/// the base is quantized once, from the merged values. The sites left `Plain`
+/// take their delta after the applier has loaded them.
+///
 /// ## Weight orientation
 ///
 /// A PyTorch `Linear` checkpoint weight is `[d_out, d_in]` (file layout) —
@@ -1194,9 +1189,8 @@ pub fn load_fp8_encoder(
 // real base through the EXACT path the trainer uses — the VRAM and dequant-error
 // numbers it reports then describe production behavior, not a replica that could
 // drift. Not part of the crate's stable surface; it moves with the trainer.
-// 8 args: the #128 `chunk_bytes` pushed this over clippy's 7-arg line. The
-// signature is a two-caller internal seam (trainer + on-box probe), and a
-// one-off params struct would only move the same eight names one level down.
+// The signature is a two-caller internal seam (trainer + on-box probe), and a
+// one-off params struct would only move the same names one level down.
 #[allow(clippy::too_many_arguments)]
 pub fn load_quant_module(
     mut module: Mmdit,
@@ -1205,6 +1199,7 @@ pub fn load_quant_module(
     what: &str,
     value: QuantValue,
     chunk_bytes: u64,
+    mut adapter: Option<AdapterMerge>,
     device: &Device,
     sink: &mut dyn FnMut(TrainEvent),
 ) -> Result<Mmdit> {
@@ -1234,6 +1229,9 @@ pub fn load_quant_module(
     let mut covered: HashSet<String> = HashSet::new();
     let bases = module.all_base_linears_mut();
     let site_count = bases.len();
+    if let Some(merge) = &adapter {
+        merge.check_sites(bases.iter().map(|(site, _)| site.as_str()))?;
+    }
     for (site, (path_key, base)) in bases.into_iter().enumerate() {
         // Throttled to ~100 updates: on the real model this loop dequantizes,
         // quantizes and stores 261 multi-hundred-MiB tensors over minutes, so
@@ -1262,7 +1260,13 @@ pub fn load_quant_module(
                 let data = bridge::into_data(snapshot)
                     .map_err(|e| anyhow!("forcing {weight_key} from {}: {e:?}", path.display()))?
                     .convert_dtype(DType::F32);
-                let w = Tensor::<2>::from_data(data, device);
+                let mut w = Tensor::<2>::from_data(data, device);
+                if let Some(merge) = &mut adapter {
+                    let [d_out, d_in] = w.dims();
+                    if let Some(delta) = merge.take_delta(&path_key, [d_in, d_out])? {
+                        w = w + delta.transpose();
+                    }
+                }
                 let chunks = quantize_linear_weight_chunked(w, value, chunk_bytes);
                 if chunks.len() > 1 {
                     chunked_sites += 1;
@@ -1321,9 +1325,9 @@ pub fn load_quant_module(
     //    transpose_linears=true / load_fp8_module path; `skip_enum_variants` so
     //    the BaseLinear enum sites don't inject `Plain`/`Quant` into key paths.
     let cast = FloatParams::on(device);
-    let adapter: Box<dyn ModuleAdapter> = Box::new(PyTorchToBurnAdapter.chain(cast));
+    let layout: Box<dyn ModuleAdapter> = Box::new(PyTorchToBurnAdapter.chain(cast));
     let rest: Vec<PackTensor> = by_key.into_values().collect();
-    let result = module.apply(rest, None, Some(adapter), true);
+    let result = module.apply(rest, None, Some(layout), true);
 
     if !result.errors.is_empty() {
         bail!(
@@ -1366,6 +1370,16 @@ pub fn load_quant_module(
             path.display(),
             real_missing
         );
+    }
+
+    // 5. The sites step 2 skipped now hold their checkpoint weight.
+    if let Some(mut merge) = adapter {
+        for (site, base) in module.all_base_linears_mut() {
+            if let BaseLinear::Plain(linear) = base {
+                merge.fold_into(&site, linear)?;
+            }
+        }
+        merge.finish(sink)?;
     }
     Ok(module)
 }
@@ -1674,7 +1688,24 @@ fn run_diffusion(
     // The frozen base stays off the autodiff device: its params join the graph
     // as constants.
     let base_device = device.clone().without_autodiff();
-    let mut mmdit = if let Some(value) = quant_value(config.compute.quant) {
+    // Optional assistant LoRA (#83), merged into the frozen base before LoRA
+    // injection.
+    let training_adapter = training_adapter_path(&config.model, &base);
+    let merging = |path: &Path| format!("merging training adapter {}", path.display());
+    let mmdit = if let Some(value) = quant_value(config.compute.quant) {
+        // The loader merges while it quantizes, so the adapter is read first.
+        let merge = match &training_adapter {
+            Some(path) => {
+                emit_phase(
+                    sink,
+                    PhaseName::Merge,
+                    describe_checkpoint("training adapter", path),
+                );
+                let merge = AdapterMerge::open(path, &base_device, sink);
+                Some(merge.with_context(|| merging(path))?)
+            }
+            None => None,
+        };
         // Quantized frozen base (int8/int4, #96). `load_quant_module` streams
         // the checkpoint into the quantized skeleton one tensor at a time
         // (never the ~49 GB f32 model). `value` (`Q8S`/`Q4S`) is the scheme both
@@ -1699,6 +1730,7 @@ fn run_diffusion(
             "MMDiT",
             value,
             chunk_bytes,
+            merge,
             &base_device,
             sink,
         )?;
@@ -1714,7 +1746,7 @@ fn run_diffusion(
         // Scaled-fp8 repacks are auto-detected from the file header, never from
         // the variant or the filename — a bf16 official checkpoint and a local
         // fp8 repack both route to the right loader under any name.
-        if crate::fp8::is_fp8_checkpoint(&denoiser)? {
+        let mut plain = if crate::fp8::is_fp8_checkpoint(&denoiser)? {
             load_fp8_module(init, &denoiser, &Mmdit::key_remap(), "MMDiT", &base_device)?
         } else {
             load_module(
@@ -1728,21 +1760,18 @@ fn run_diffusion(
                 &base_device,
             )?
         }
-        .no_grad()
+        .no_grad();
+        if let Some(path) = &training_adapter {
+            emit_phase(
+                sink,
+                PhaseName::Merge,
+                describe_checkpoint("training adapter", path),
+            );
+            merge_training_adapter(&mut plain, path, &base_device, sink)
+                .with_context(|| merging(path))?;
+        }
+        plain
     };
-
-    // Optional assistant-LoRA merge-at-load (#83): fold the training adapter
-    // into the frozen base *before* LoRA injection. Guarded above to be
-    // incompatible with quant, so every site here is full-precision (`Plain`).
-    if let Some(ta_path) = training_adapter_path(&config.model, &base) {
-        emit_phase(
-            sink,
-            PhaseName::Merge,
-            describe_checkpoint("training adapter", &ta_path),
-        );
-        crate::training_adapter::merge_training_adapter(&mut mmdit, &ta_path, &base_device, sink)
-            .with_context(|| format!("merging training adapter {}", ta_path.display()))?;
-    }
 
     let sites = mmdit.injectable_sites();
     let mut set = build_adapters(&sites, &config.lora, &device)?;

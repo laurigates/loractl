@@ -306,8 +306,8 @@ pub struct ModelConfig {
     /// updated `W += (alpha/rank)·B·A`, nudging the distilled turbo weights back
     /// toward a raw-like state for training (ai-toolkit's distillation-aware
     /// turbo recipe). Absolute paths are used verbatim; relative paths join onto
-    /// `base`. Env: `LORACTL_MODEL__TRAINING_ADAPTER`. Rejected together with
-    /// `compute.quant` (the merge needs a full-precision base). The trained
+    /// `base`. Env: `LORACTL_MODEL__TRAINING_ADAPTER`. With `compute.quant` each
+    /// weight is merged just before it is quantized. The trained
     /// adapter still deploys on **plain** turbo — same interop contract as
     /// ai-toolkit, which inverts this merge before export. See
     /// [`crate::training_adapter`].

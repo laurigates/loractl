@@ -110,6 +110,7 @@ mod run {
             "MMDiT",
             value,
             chunk_bytes,
+            None,
             &device,
             &mut sink,
         )?;

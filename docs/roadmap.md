@@ -206,9 +206,9 @@ VAE, and text encoder were all greenfield in burn.
   This is ai-toolkit's distillation-aware turbo recipe minus the preview
   inversion (loractl never samples during training); the trained LoRA still
   deploys on plain turbo. Golden-pinned merge math plus a producer-contract read
-  test that is loud on any unmatched key. Merge-at-load needs a full-precision
-  base, so it is **rejected with `compute.quant`** — merging into
-  `load_quant_module`'s f32 transient is the remaining follow-up. Dynamic
+  test that is loud on any unmatched key. With `compute.quant` the
+  delta is folded into `load_quant_module`'s f32 transient, just before each
+  weight is quantized; that route has only run on the tiny model. Dynamic
   timestep-shift parity ([#84](https://github.com/laurigates/loractl/issues/84))
   landed as `flow.shift_mode: resolution` — per-batch `exp(μ(gh·gw))` with Krea
   2's ai-toolkit-documented anchors (0.5@256 → 1.15@6400 image tokens),
