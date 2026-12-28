@@ -10,10 +10,10 @@ anchors:
       autodiff.
     at:
       - crates/loractl-core/src/block_ckpt.rs > checkpointed_step
-    hash: 2:77ed3a54a035
+    hash: 2:140d0f9b979b
     id: c_18c63b4af2b909e00003
-    verified_at: 2026-12-23T05:45:46Z
-    verified_commit: d3d22a26d2fb2f23affa91f7c975dec266b11116
+    verified_at: 2026-12-25T18:19:53Z
+    verified_commit: 4043bb9cc287ee9cb61568264d4e0b5a689e77d5
   - claim: >
       Every Mmdit checkpoint load must set `skip_enum_variants(true)` on the SafetensorsStore
       builder, because the `BaseLinear` Plain/Quant module enum injects its active variant name

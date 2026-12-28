@@ -112,7 +112,7 @@ mod wgpu_main {
         let img = patchify(batch.latents.clone(), patch);
         let (gh, gw) = (h / patch, w / patch);
         let txt_len = batch.conditioning.dims()[1];
-        let pos = krea2_positions(txt_len, gh, gw, b, &device);
+        let pos = krea2_positions(txt_len, gh, gw, b);
         let mask = Tensor::cat(
             vec![
                 batch.mask.clone().float(),

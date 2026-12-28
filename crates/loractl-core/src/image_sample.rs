@@ -116,7 +116,7 @@ pub fn denoise(
     let patch = mmdit.config.patch;
     let grid = [h / patch, w / patch];
     let velocity = |img: &Tensor<3>, t: f64, (stack, text_mask): &Conditioning| {
-        let pos = krea2_positions(stack.dims()[1], grid[0], grid[1], b, &device);
+        let pos = krea2_positions(stack.dims()[1], grid[0], grid[1], b);
         let image_mask = Tensor::ones([b, grid[0] * grid[1]], &device);
         mmdit.forward_with_adapters(
             img.clone(),
@@ -185,11 +185,11 @@ pub(crate) struct Sampler {
 }
 
 impl Sampler {
-    /// Render every prompt with `adapters` as they are after `step`, and return
-    /// the files written.
+    /// Render every prompt with `adapters` as they are after `step`, and pass
+    /// each file to `written` once it is complete.
     ///
     /// `mmdit` and `adapters` must be off the autodiff device. `check` syncs the
-    /// device and fails if any of its work did.
+    /// device and fails if any of its work did, or to abandon the preview.
     pub fn sample(
         &self,
         step: u64,
@@ -197,7 +197,8 @@ impl Sampler {
         mut adapters: LoraAdapters,
         device: &Device,
         check: impl Fn(&str) -> Result<()>,
-    ) -> Result<Vec<PathBuf>> {
+        mut written: impl FnMut(PathBuf),
+    ) -> Result<()> {
         let during = format!("sampling at step {step}");
         // The allocator keeps the last step's buffers, which are sized for
         // training and leave a full card no room for a preview's.
@@ -219,8 +220,8 @@ impl Sampler {
         check(&during)?;
         device.memory_cleanup();
 
-        let mut paths = Vec::with_capacity(latents.len());
         for (i, latent) in latents.into_iter().enumerate() {
+            check(&during)?;
             let name = if self.prompts.len() == 1 {
                 format!("sample-{step}.png")
             } else {
@@ -228,9 +229,9 @@ impl Sampler {
             };
             let path = self.output_dir.join(name);
             write_png(self.vae.decode(latent), &path).context(during.clone())?;
-            paths.push(path);
+            written(path);
         }
-        Ok(paths)
+        Ok(())
     }
 
     /// The latents of every prompt, on the CPU.

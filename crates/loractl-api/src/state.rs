@@ -9,7 +9,7 @@
 //! sync code on the blocking thread, readers copy-then-release.
 
 use crate::{ApiConfig, TrainerFactory};
-use loractl_core::{TrainConfig, TrainEvent};
+use loractl_core::{StopSignal, TrainConfig, TrainEvent};
 use serde::Serialize;
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -50,6 +50,8 @@ pub struct RunLog {
 pub struct Run {
     pub log: Mutex<RunLog>,
     pub notify: watch::Sender<()>,
+    /// Raised by `DELETE /runs/{id}`; the trainer reads it between steps.
+    pub stop: StopSignal,
 }
 
 impl Run {
@@ -60,6 +62,7 @@ impl Run {
                 done: false,
             }),
             notify: watch::Sender::new(()),
+            stop: StopSignal::new(),
         }
     }
 }
@@ -89,6 +92,17 @@ pub enum RegisterError {
     Saturated,
     /// The run with this id is still writing to the same output directory.
     OutputDirInUse(u64),
+}
+
+/// What [`AppState::stop_run`] found.
+#[derive(Debug, PartialEq, Eq)]
+pub enum StopRequest {
+    /// The run is in flight and has been asked to stop.
+    Accepted,
+    /// The run had already ended.
+    AlreadyEnded,
+    /// The id was never issued, or its run has been evicted.
+    Unknown,
 }
 
 /// Shared application state: the run registry, the server config, and the
@@ -168,12 +182,26 @@ impl AppState {
         }
     }
 
+    /// Asks an in-flight run to stop after its current step. Asking twice is
+    /// the same as asking once.
+    pub fn stop_run(&self, id: u64) -> StopRequest {
+        let registry = self.runs.lock().unwrap();
+        match registry.runs.get(&id) {
+            None => StopRequest::Unknown,
+            Some(run) if registry.in_flight.contains_key(&id) => {
+                run.stop.request();
+                StopRequest::Accepted
+            }
+            Some(_) => StopRequest::AlreadyEnded,
+        }
+    }
+
     pub fn get_run(&self, id: u64) -> Option<Arc<Run>> {
         self.runs.lock().unwrap().runs.get(&id).cloned()
     }
 }
 
-/// The API-layer terminal event (the 7th `type`; core owns the other six).
+/// The API-layer terminal event; core owns every other `type`.
 #[derive(Serialize)]
 struct FailedEvent {
     r#type: &'static str,
@@ -215,6 +243,7 @@ fn kind_of(event: &TrainEvent) -> &'static str {
         TrainEvent::Checkpoint { .. } => "checkpoint",
         TrainEvent::Sample { .. } => "sample",
         TrainEvent::Warning { .. } => "warning",
+        TrainEvent::Stopped { .. } => "stopped",
         TrainEvent::Finished { .. } => "finished",
     }
 }
@@ -253,13 +282,14 @@ pub fn spawn_run(
 ) {
     tokio::spawn(async move {
         let sink_run = Arc::clone(&run);
+        let stop = run.stop.clone();
         let joined = tokio::task::spawn_blocking(move || {
             // cli.rs `train()` parity: the caller creates the output dir.
             std::fs::create_dir_all(&config.output.dir).map_err(|e| {
                 anyhow::anyhow!("creating output dir {}: {e}", config.output.dir.display())
             })?;
             let mut sink = move |event: TrainEvent| push_event(&sink_run, &event);
-            trainer.train(&config, &mut sink)
+            trainer.run(&config, &stop, &mut sink)
         })
         .await;
         // Retire the run BEFORE `done`: a subscriber that observes the closed
@@ -268,7 +298,7 @@ pub fn spawn_run(
         {
             let mut log = run.log.lock().unwrap();
             match joined {
-                Ok(Ok(_)) => {} // trainer emitted Finished itself
+                Ok(Ok(_)) => {} // trainer emitted Finished or Stopped itself
                 Ok(Err(e)) => log.events.push(failed_event(format!("{e:#}"))),
                 Err(join) => log.events.push(failed_event(panic_message(join))),
             }

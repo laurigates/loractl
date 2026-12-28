@@ -19,7 +19,7 @@ use burn_store::{
 use loractl_core::adapters::{LoraAdapters, build_adapters};
 use loractl_core::config::{LoraConfig, TargetSpec};
 use loractl_core::cpu_device;
-use loractl_core::mmdit::{Mmdit, MmditConfig, krea2_positions, patchify};
+use loractl_core::mmdit::{Mmdit, MmditConfig, Positions, krea2_positions, patchify};
 use std::path::Path;
 use std::process::{Command, Stdio};
 
@@ -182,7 +182,7 @@ pub struct Batch {
     pub img: Tensor<3>,
     pub cond: Tensor<4>,
     pub t: Tensor<1>,
-    pub pos: Tensor<3>,
+    pub pos: Positions,
     pub mask: Tensor<2>,
     pub target: Tensor<3>,
 }
@@ -213,7 +213,7 @@ pub fn det_batch(track_input: bool, device: &Device) -> Batch {
             device,
         ),
         t: Tensor::from_data(TensorData::new(vec![T; b], [b]), device),
-        pos: krea2_positions(16, gh, gw, b, device),
+        pos: krea2_positions(16, gh, gw, b),
         mask: Tensor::ones([b, 16 + gh * gw], device),
         target: patchify(eps - latent.clone(), patch),
         latent,

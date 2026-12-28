@@ -16,7 +16,9 @@ use loractl_core::config::{
 use loractl_core::flow::resolution_shift;
 use loractl_core::image_sample::{Conditioning, SampleSettings, denoise, timesteps};
 use loractl_core::mmdit::{Mmdit, MmditConfig};
-use loractl_core::{DiffusionTrainer, Quant, TrainConfig, TrainEvent, Trainer, cpu_device};
+use loractl_core::{
+    DiffusionTrainer, Quant, RunOutcome, StopSignal, TrainConfig, TrainEvent, Trainer, cpu_device,
+};
 use std::path::{Path, PathBuf};
 
 const GOLDEN: &str = include_str!("golden/krea2_sample.json");
@@ -445,6 +447,45 @@ fn a_resumed_run_samples_only_its_own_steps() {
     let steps = |run: Run| -> Vec<u64> { run.samples.iter().map(|(step, _)| *step).collect() };
     assert_eq!(steps(train(&config)), [4]);
     assert_eq!(steps(train(&config)), [0u64; 0]);
+}
+
+/// A stop raised while a preview renders skips the prompts that are left. Before
+/// step 1 it ends the run there, and later the step that follows ends it.
+#[test]
+fn a_stop_abandons_the_preview() {
+    let _rng = train_lock();
+    for (stop_at, stopped_after) in [(0, 0), (2, 3)] {
+        let dir = TempDir::new("sample-stop");
+        let mut config = config(&dir);
+        config.sample.prompts = vec!["a red square".into(), "a blue square".into()];
+
+        let stop = StopSignal::new();
+        let mut samples = Vec::new();
+        let outcome = DiffusionTrainer
+            .run(&config, &stop, &mut |event| {
+                if let TrainEvent::Sample { step, .. } = event {
+                    samples.push(step);
+                    if step == stop_at {
+                        stop.request();
+                    }
+                }
+            })
+            .unwrap();
+
+        let checkpoint = config
+            .output
+            .dir
+            .join(format!("checkpoint-{stopped_after}.safetensors"));
+        assert_eq!(
+            outcome,
+            RunOutcome::Stopped {
+                step: stopped_after,
+                checkpoint: (stopped_after > 0).then_some(checkpoint),
+            }
+        );
+        assert_eq!(samples.iter().filter(|s| **s == stop_at).count(), 1);
+        assert_eq!(samples.last(), Some(&stop_at));
+    }
 }
 
 #[test]

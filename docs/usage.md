@@ -47,6 +47,14 @@
   golden (`1e-5` tolerance; frozen base bit-exact), plus a black-box
   convergence test. `just test-mnist` adds an opt-in real-MNIST accuracy proof.
 
+## Stopping a run
+
+Ctrl-C ends a run after the step in progress, saves `checkpoint-N.safetensors`
+and exits with code 130. The message names the file and the `--resume` option
+that continues from it. A model load is not interrupted, so stopping can take a
+while before step 1. A sample image being rendered is abandoned, and one more
+step may run after it. A second Ctrl-C quits at once without saving.
+
 ## Extending or resuming a run
 
 This applies to the diffusion trainer. The synthetic and MNIST demo trainers

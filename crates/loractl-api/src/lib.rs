@@ -6,13 +6,15 @@
 //! Server-Sent Events. It contains no training logic and renders nothing
 //! itself.
 //!
-//! Two endpoints only (M5 scope):
+//! Endpoints:
 //!
 //! - `POST /runs` — start a training run from a JSON [`TrainConfig`].
+//! - `DELETE /runs/{id}` — ask a run to stop after its current step.
 //! - `GET /runs/{id}/events` — SSE stream: full replay from event 0, then
-//!   live tail until the run's terminal event (`finished` or `failed`).
+//!   live tail until the run's terminal event (`finished`, `stopped` or
+//!   `failed`).
 //!
-//! Both sit behind an optional bearer-token gate (`LORACTL_API_TOKEN`, #62);
+//! All sit behind an optional bearer-token gate (`LORACTL_API_TOKEN`, #62);
 //! unset, the API is open and loopback-only binding is enforced.
 //!
 //! The wire contract (event shapes, SSE framing, lifecycle rules) is
