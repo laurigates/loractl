@@ -33,8 +33,8 @@ use loractl_core::mmdit::{BaseLinear, Mmdit, MmditConfig};
 use loractl_core::quant::quant_value;
 use loractl_core::training_adapter::AdapterMerge;
 use loractl_core::{
-    BackendKind, BurnTrainer, DiffusionTrainer, PhaseName, Precision, Quant, TrainConfig,
-    TrainEvent, Trainer,
+    BackendKind, BurnTrainer, Device, DiffusionTrainer, PhaseName, Precision, Quant, TrainConfig,
+    TrainEvent, Trainer, cpu_device,
 };
 use std::path::{Path, PathBuf};
 
@@ -873,20 +873,20 @@ fn adapter_and_merged_denoiser(dir: &Path) -> (PathBuf, PathBuf) {
 /// Load a denoiser through the streaming loader and read every base-linear
 /// weight back, dequantized.
 fn quantized_weights(
+    device: &Device,
     denoiser: &Path,
     adapter: Option<&Path>,
     quant: Quant,
     chunk_bytes: u64,
 ) -> anyhow::Result<Vec<(String, Vec<f32>)>> {
-    let device = loractl_core::compute::resolve_device(&ComputeConfig::default())?;
     let value = quant_value(quant).unwrap();
-    let skeleton = Mmdit::init(MmditConfig::tiny_krea2(), &device).into_quantized_chunked(
+    let skeleton = Mmdit::init(MmditConfig::tiny_krea2(), device).into_quantized_chunked(
         value,
         chunk_bytes,
-        &device,
+        device,
     );
     let merge = adapter
-        .map(|path| AdapterMerge::open(path, &device, &mut |_| {}))
+        .map(|path| AdapterMerge::open(path, device, &mut |_| {}))
         .transpose()?;
     let mut module = load_quant_module(
         skeleton,
@@ -896,7 +896,7 @@ fn quantized_weights(
         value,
         chunk_bytes,
         merge,
-        &device,
+        device,
         &mut |_| {},
     )?;
     let sites = module.all_base_linears_mut().into_iter();
@@ -918,19 +918,14 @@ fn quantized_weights(
 /// Merging while quantizing must give what quantizing the merged checkpoint
 /// gives, at every site, for both schemes and with the weights split into
 /// chunks.
-#[test]
-fn a_training_adapter_is_merged_before_the_base_is_quantized() {
-    // Building a model draws from the process-global RNG a training test seeds.
-    let _rng = TRAIN_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+fn assert_merged_before_quantizing(device: &Device) {
     let dir = TempDir::new("quant-adapter-load");
     let (adapter, merged) = adapter_and_merged_denoiser(&dir.0);
     let raw = Path::new(BUNDLE).join("raw.safetensors");
 
     for (quant, chunk_bytes) in [(Quant::Int8, 0), (Quant::Int4, 0), (Quant::Int4, 2048)] {
         let load = |denoiser: &Path, adapter: Option<&Path>| {
-            quantized_weights(denoiser, adapter, quant, chunk_bytes).unwrap()
+            quantized_weights(device, denoiser, adapter, quant, chunk_bytes).unwrap()
         };
         let without = load(&raw, None);
         let got = load(&raw, Some(&adapter));
@@ -941,6 +936,31 @@ fn a_training_adapter_is_merged_before_the_base_is_quantized() {
         let moved = got.iter().zip(&without).filter(|(a, b)| a != b).count();
         assert_eq!(moved, ADAPTED.len(), "only the adapter's sites change");
     }
+}
+
+#[test]
+fn a_training_adapter_is_merged_before_the_base_is_quantized() {
+    // Building a model draws from the process-global RNG a training test seeds.
+    let _rng = TRAIN_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    assert_merged_before_quantizing(&cpu_device());
+}
+
+/// On cuda the weight and the transposed delta reach the kernels with different
+/// memory layouts, which the ndarray test cannot exercise.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "requires an NVIDIA GPU; run via `just test-cuda`"]
+fn a_training_adapter_is_merged_before_the_base_is_quantized_on_cuda() {
+    let _rng = TRAIN_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let compute = ComputeConfig {
+        backend: BackendKind::Cuda,
+        ..ComputeConfig::default()
+    };
+    assert_merged_before_quantizing(&common::gpu_device(&compute, "Cuda"));
 }
 
 /// A key the model has no site for is refused before anything is quantized, and
@@ -963,7 +983,7 @@ fn a_training_adapter_that_does_not_fit_a_quantized_base_is_refused() {
                 (key("lora_B.weight"), vec![d_out, 1], vec![0.5; d_out]),
             ],
         );
-        let err = quantized_weights(&raw, Some(&path), Quant::Int4, 0)
+        let err = quantized_weights(&cpu_device(), &raw, Some(&path), Quant::Int4, 0)
             .expect_err("a misfit adapter must be refused");
         format!("{err:#}")
     };

@@ -1165,6 +1165,10 @@ pub fn load_fp8_encoder(
 /// the base is quantized once, from the merged values. The sites left `Plain`
 /// take their delta after the applier has loaded them.
 ///
+/// This adds to the peak above: at an adapted site the full-size f32 delta is
+/// alive next to the f32 weight (`chunk_bytes` does not split it), and the
+/// factors of the sites still to come are on the device.
+///
 /// ## Weight orientation
 ///
 /// A PyTorch `Linear` checkpoint weight is `[d_out, d_in]` (file layout) —
@@ -1255,7 +1259,8 @@ pub fn load_quant_module(
                         path.display()
                     )
                 })?;
-                // Force ONE transient f32 [d_out, d_in]; quantize (as row
+                // Force ONE transient f32 [d_out, d_in] (plus its delta, when
+                // the adapter targets this site); quantize (as row
                 // chunks under the #128 threshold); drop it.
                 let data = bridge::into_data(snapshot)
                     .map_err(|e| anyhow!("forcing {weight_key} from {}: {e:?}", path.display()))?

@@ -208,7 +208,8 @@ exist, and until it does this checkpoint must not be pointed at
 
 Two further notes on this checkpoint: it is **Turbo**, and ADR-0004 makes
 Krea-2-**Raw** the LoRA-training target — Turbo wants the ostris training
-adapter, which is itself incompatible with `compute.quant` (#83). And it is a
+adapter, which was incompatible with `compute.quant` when this was written (#83;
+they work together since 2026-12-27, see ADR-0004). And it is a
 distinct artifact from same-named community re-uploads: a mirror inspected first
 (`AX1Y2JP/Krea-2-Turbo-INT8-ConvRot`) is 16.17 GB / 816 tensors / 192 quantized
 sites with 4.16 GB left in BF16 — same scheme, materially different content. Pin

@@ -166,14 +166,15 @@ impl TrainingAdapter {
 
         // Collect the down/up pairs keyed by site prefix.
         let mut sites: Vec<MergeSite> = Vec::new();
+        let mut seen: BTreeSet<String> = BTreeSet::new();
         let mut scaling_known = true;
         // Deterministic order: BTreeMap iteration is sorted, and we key sites by
         // the down factor.
-        for (name, down) in tensors
+        for (name, prefix, down) in tensors
             .iter()
-            .filter_map(|(n, t)| down_prefix(n).map(|p| (p, t)))
+            .filter_map(|(n, t)| down_prefix(n).map(|p| (n, p, t)))
         {
-            let prefix = name; // the site key WITH any diffusion_model. prefix
+            // `prefix` is the site key WITH any `diffusion_model.` prefix.
             let up = up_for_prefix(&tensors, &prefix).ok_or_else(|| {
                 anyhow::anyhow!(
                     "training adapter {}: site {prefix} has a down factor but no matching up \
@@ -215,8 +216,18 @@ impl TrainingAdapter {
             // Strip `diffusion_model.`, then apply the MMDiT's own checkpoint
             // remap (the `nn.Sequential` index renames, `.mod.lin`) so the site
             // matches the module paths `all_base_linears_mut` advertises.
+            let site = remap_site_path(strip_prefix(&prefix));
+            // Two key groups for one linear (say, with and without the
+            // `diffusion_model.` prefix) would leave only one of them merged.
+            if !seen.insert(site.clone()) {
+                bail!(
+                    "training adapter {}: more than one pair of factors targets site {site} \
+                     (the second is {name}) — which one to merge is ambiguous",
+                    path.display()
+                );
+            }
             sites.push(MergeSite {
-                path: remap_site_path(strip_prefix(&prefix)),
+                path: site,
                 a,
                 b,
                 scaling,
