@@ -1,5 +1,18 @@
 # Changelog
 
+## [2.1.0](https://github.com/laurigates/loractl/compare/v2.0.0...v2.1.0) (2026-12-28)
+
+
+### Features
+
+* **core:** merge the training adapter into a quantized base ([#319](https://github.com/laurigates/loractl/issues/319)) ([9a2dea6](https://github.com/laurigates/loractl/commit/9a2dea6a41e0ad1638d9b3e67f0c8d87f9242e8a)), refs [#297](https://github.com/laurigates/loractl/issues/297)
+* **trainer:** stop a run between steps and keep its progress ([24f3948](https://github.com/laurigates/loractl/commit/24f39485dcf5403919e04bb8a52096f79e069bd8)), refs [#297](https://github.com/laurigates/loractl/issues/297)
+
+
+### Bug Fixes
+
+* **core:** compute RoPE tables from host positions ([7cddf19](https://github.com/laurigates/loractl/commit/7cddf19bd2de23e41538226f401166663509533d))
+
 ## [2.0.0](https://github.com/laurigates/loractl/compare/v1.3.0...v2.0.0) (2026-12-27)
 
 
