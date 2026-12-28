@@ -243,7 +243,8 @@ export. Golden-pinned against a numpy merge reference on a tiny fixture, with
 a producer-contract read test (real `diffusion_model.*` keys → real sites,
 loud on any unmatched key). With `compute.quant` the merge goes into the
 f32 transient in `load_quant_module`, before each weight is quantized (added
-2026-12-27; no real int4 Turbo run has used it yet).
+2026-12-27; the first real int4 Turbo run, 2026-12-28, is recorded in the
+[roadmap](../roadmap.md)).
 Dynamic resolution-based timestep-shift parity
 ([#84](https://github.com/laurigates/loractl/issues/84)) has since landed as
 `flow.shift_mode: resolution` — per-batch `exp(μ(gh·gw))` with Krea 2's

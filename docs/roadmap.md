@@ -208,7 +208,15 @@ VAE, and text encoder were all greenfield in burn.
   deploys on plain turbo. Golden-pinned merge math plus a producer-contract read
   test that is loud on any unmatched key. With `compute.quant` the
   delta is folded into `load_quant_module`'s f32 transient, just before each
-  weight is quantized; that route has only run on the tiny model. Dynamic
+  weight is quantized. Measured 2026-12-28 on the RTX 4090 (real fp8 Turbo
+  denoiser, 512px, int4 + block checkpointing, 5-image DreamBooth dog set, 196
+  LoRA sites at rank 16, 300 steps): 256 of 256 adapter sites merged, whole-card
+  peak 22,422 of 24,564 MiB while loading, 14.7 GB during the steps of a
+  5-step run before it (`nvidia-smi`, sampled every second), median 4.8 s/step, mean loss 0.053 over the first 50
+  steps and 0.033 over the last 50. In ComfyUI on plain fp8 Turbo all 196 LoRA
+  layers attached, and all five subject renders closely matched the training
+  dog where the same seeds without the LoRA did not; the one unrelated prompt (a cat)
+  shifted a little. That is a judgement by eye on six image pairs. Dynamic
   timestep-shift parity ([#84](https://github.com/laurigates/loractl/issues/84))
   landed as `flow.shift_mode: resolution` — per-batch `exp(μ(gh·gw))` with Krea
   2's ai-toolkit-documented anchors (0.5@256 → 1.15@6400 image tokens),
