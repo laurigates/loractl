@@ -1,5 +1,21 @@
 # Changelog
 
+## [2.0.0](https://github.com/laurigates/loractl/compare/v1.3.0...v2.0.0) (2026-12-27)
+
+
+### ⚠ BREAKING CHANGES
+
+* **core:** the candle backend is gone, use compute.backend: metal for bf16 on Apple Silicon. The minimum Rust version is 1.95. One process can use only one float precision per device.
+
+### Features
+
+* **core:** move to burn 0.22 ([#307](https://github.com/laurigates/loractl/issues/307)) ([f4734f2](https://github.com/laurigates/loractl/commit/f4734f2bff265a0f33f7c92ebd50be43e430cb31)), refs [#79](https://github.com/laurigates/loractl/issues/79)
+
+
+### Bug Fixes
+
+* **core:** load ComfyUI's full-precision Qwen3-VL text encoder ([32aada1](https://github.com/laurigates/loractl/commit/32aada1f7815a6c9067b3dce556c346527da2762))
+
 ## [1.3.0](https://github.com/laurigates/loractl/compare/v1.2.0...v1.3.0) (2026-12-24)
 
 
