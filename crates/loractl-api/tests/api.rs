@@ -10,7 +10,9 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
 use loractl_api::{ApiConfig, TrainerFactory};
-use loractl_core::{MockTrainer, PhaseCounters, PhaseName, TrainConfig, TrainEvent, Trainer};
+use loractl_core::{
+    MockTrainer, PhaseCounters, PhaseName, RunOutcome, StopSignal, TrainConfig, TrainEvent, Trainer,
+};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -132,6 +134,14 @@ fn get_events(id: u64) -> Request<Body> {
         .expect("valid request")
 }
 
+fn delete_run(id: u64) -> Request<Body> {
+    Request::builder()
+        .method("DELETE")
+        .uri(format!("/runs/{id}"))
+        .body(Body::empty())
+        .expect("valid request")
+}
+
 async fn body_string(body: Body) -> String {
     let bytes = timeout(DRAIN_TIMEOUT, body.collect())
         .await
@@ -207,11 +217,12 @@ fn types(events: &[SseEvent]) -> Vec<String> {
 struct FailingTrainer;
 
 impl Trainer for FailingTrainer {
-    fn train(
+    fn run(
         &mut self,
         _: &TrainConfig,
+        _: &StopSignal,
         sink: &mut dyn FnMut(TrainEvent),
-    ) -> anyhow::Result<PathBuf> {
+    ) -> anyhow::Result<RunOutcome> {
         sink(TrainEvent::Started { total_steps: 1 });
         anyhow::bail!("boom")
     }
@@ -221,7 +232,12 @@ impl Trainer for FailingTrainer {
 struct PanickingTrainer;
 
 impl Trainer for PanickingTrainer {
-    fn train(&mut self, _: &TrainConfig, _: &mut dyn FnMut(TrainEvent)) -> anyhow::Result<PathBuf> {
+    fn run(
+        &mut self,
+        _: &TrainConfig,
+        _: &StopSignal,
+        _: &mut dyn FnMut(TrainEvent),
+    ) -> anyhow::Result<RunOutcome> {
         panic!("kaboom")
     }
 }
@@ -230,8 +246,13 @@ impl Trainer for PanickingTrainer {
 struct SilentTrainer;
 
 impl Trainer for SilentTrainer {
-    fn train(&mut self, _: &TrainConfig, _: &mut dyn FnMut(TrainEvent)) -> anyhow::Result<PathBuf> {
-        Ok(PathBuf::from("unused"))
+    fn run(
+        &mut self,
+        _: &TrainConfig,
+        _: &StopSignal,
+        _: &mut dyn FnMut(TrainEvent),
+    ) -> anyhow::Result<RunOutcome> {
+        Ok(RunOutcome::Finished(PathBuf::from("unused")))
     }
 }
 
@@ -245,11 +266,12 @@ struct BurstTrainer {
 }
 
 impl Trainer for BurstTrainer {
-    fn train(
+    fn run(
         &mut self,
         config: &TrainConfig,
+        _: &StopSignal,
         sink: &mut dyn FnMut(TrainEvent),
-    ) -> anyhow::Result<PathBuf> {
+    ) -> anyhow::Result<RunOutcome> {
         sink(TrainEvent::Started {
             total_steps: self.steps,
         });
@@ -264,7 +286,41 @@ impl Trainer for BurstTrainer {
         sink(TrainEvent::Finished {
             adapter_path: adapter_path.clone(),
         });
-        Ok(adapter_path)
+        Ok(RunOutcome::Finished(adapter_path))
+    }
+}
+
+/// Trains step after step until it is asked to stop, or until a deadline, so
+/// that a failing test cannot hang on it.
+struct EndlessTrainer;
+
+impl Trainer for EndlessTrainer {
+    fn run(
+        &mut self,
+        _: &TrainConfig,
+        stop: &StopSignal,
+        sink: &mut dyn FnMut(TrainEvent),
+    ) -> anyhow::Result<RunOutcome> {
+        let deadline = std::time::Instant::now() + DRAIN_TIMEOUT;
+        let mut step = 0;
+        while !stop.is_requested() {
+            anyhow::ensure!(std::time::Instant::now() < deadline, "nobody stopped me");
+            step += 1;
+            sink(TrainEvent::Step {
+                step,
+                loss: 1.0,
+                lr: 1e-4,
+            });
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        sink(TrainEvent::Stopped {
+            step,
+            checkpoint: None,
+        });
+        Ok(RunOutcome::Stopped {
+            step,
+            checkpoint: None,
+        })
     }
 }
 
@@ -311,11 +367,12 @@ struct GatedTrainer {
 }
 
 impl Trainer for GatedTrainer {
-    fn train(
+    fn run(
         &mut self,
         config: &TrainConfig,
+        _: &StopSignal,
         sink: &mut dyn FnMut(TrainEvent),
-    ) -> anyhow::Result<PathBuf> {
+    ) -> anyhow::Result<RunOutcome> {
         self.start_gate.wait();
         sink(TrainEvent::Started { total_steps: 2 });
         self.finish_gate.wait();
@@ -333,7 +390,7 @@ impl Trainer for GatedTrainer {
         sink(TrainEvent::Finished {
             adapter_path: adapter_path.clone(),
         });
-        Ok(adapter_path)
+        Ok(RunOutcome::Finished(adapter_path))
     }
 }
 
@@ -771,11 +828,12 @@ async fn phase_events_stream_under_their_own_sse_event_name() {
     struct PhaseTrainer;
 
     impl Trainer for PhaseTrainer {
-        fn train(
+        fn run(
             &mut self,
             config: &TrainConfig,
+            _: &StopSignal,
             sink: &mut dyn FnMut(TrainEvent),
-        ) -> anyhow::Result<PathBuf> {
+        ) -> anyhow::Result<RunOutcome> {
             sink(TrainEvent::Started {
                 total_steps: config.steps,
             });
@@ -793,7 +851,7 @@ async fn phase_events_stream_under_their_own_sse_event_name() {
             sink(TrainEvent::Finished {
                 adapter_path: path.clone(),
             });
-            Ok(path)
+            Ok(RunOutcome::Finished(path))
         }
     }
 
@@ -1053,6 +1111,47 @@ async fn wait_for_events_status(app: &Router, id: u64, want: StatusCode) {
 async fn events_status(app: &Router, id: u64) -> StatusCode {
     let response = app.clone().oneshot(get_events(id)).await.unwrap();
     response.status()
+}
+
+/// `DELETE` ends an in-flight run: the stream closes on `stopped`, and the
+/// output directory is free for the next run.
+#[tokio::test(flavor = "multi_thread")]
+async fn delete_stops_an_in_flight_run() {
+    let base = test_base("delete");
+    let app = app_with(Arc::new(|_| Box::new(EndlessTrainer)), &base);
+    start_run(&app, RUN_DIR).await;
+
+    for _ in 0..2 {
+        let response = app.clone().oneshot(delete_run(1)).await.unwrap();
+        // The second request can arrive after the run has ended.
+        assert!(
+            [StatusCode::ACCEPTED, StatusCode::CONFLICT].contains(&response.status()),
+            "{}",
+            response.status()
+        );
+    }
+
+    let response = app.clone().oneshot(get_events(1)).await.unwrap();
+    let events = parse_sse(&body_string(response.into_body()).await);
+    assert_eq!(types(&events).last().map(String::as_str), Some("stopped"));
+    assert_eq!(events.last().unwrap().event.as_deref(), Some("stopped"));
+
+    // The stream has closed, so the run has ended: there is nothing to stop,
+    // and its directory is free again.
+    let response = app.clone().oneshot(delete_run(1)).await.unwrap();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    start_run(&app, RUN_DIR).await;
+    let response = app.clone().oneshot(delete_run(2)).await.unwrap();
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+
+    let response = app.oneshot(delete_run(99)).await.unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        body_string(response.into_body()).await,
+        r#"{"error":"unknown run id"}"#
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
 }
 
 /// #36: the runs map is bounded — completed runs beyond `run_retention` are
@@ -1493,9 +1592,9 @@ fn get_events_authed(id: u64, authorization: &str) -> Request<Body> {
 }
 
 /// #62 AC: with a token configured, a request with no `Authorization` header
-/// is `401` on BOTH endpoints — and the rejected POST registers nothing.
+/// is `401` on every endpoint — and the rejected POST registers nothing.
 #[tokio::test(flavor = "multi_thread")]
-async fn missing_token_is_401_on_both_endpoints() {
+async fn missing_token_is_401_on_every_endpoint() {
     let base = test_base("auth-missing");
     let app = app_with_auth(&base);
 
@@ -1518,6 +1617,9 @@ async fn missing_token_is_401_on_both_endpoints() {
     let response = app.clone().oneshot(get_events(1)).await.unwrap();
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
     assert_eq!(body_string(response.into_body()).await, UNAUTHORIZED_BODY);
+
+    let response = app.clone().oneshot(delete_run(1)).await.unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
 
     // The rejected POST left no run behind: an authenticated probe of id 1
     // is a 404 (never issued), not a 200 — and this also proves the correct

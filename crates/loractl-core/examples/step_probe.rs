@@ -228,6 +228,7 @@ fn main() -> Result<()> {
             TrainEvent::Sample { step, path } => {
                 println!("sample at step {step}: {}", path.display());
             }
+            TrainEvent::Stopped { step, .. } => println!("stopped after step {step}"),
             TrainEvent::Finished { adapter_path } => {
                 println!("finished: adapter {}", adapter_path.display());
             }

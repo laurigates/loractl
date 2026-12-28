@@ -13,8 +13,9 @@ GUI (or any HTTP client) builds against. Design rationale lives in
 | `POST /runs` | `Content-Type: application/json`, body = a JSON `TrainConfig` (same schema as the YAML config file) | `201` `{"id":1,"events_url":"/runs/1/events"}` | `401` `{"error":"missing or invalid bearer token"}` — [auth](#authentication) is enabled and the request lacks the token<br>`400` `{"error":"…"}` — a path escapes its base ([output](#output-paths-are-confined), [input](#input-paths-are-confined)), or the config is [refused by the trainer](#configs-are-checked-before-a-run-starts)<br>`409` `{"error":"…"}` — a run that is still training [writes to the same `output.dir`](#one-run-per-output-directory)<br>`422` invalid body — plain-text diagnostic, see below<br>`429` `{"error":"…"}` — the [concurrency cap](#concurrency-cap) is saturated<br>(none of these create a run, and none burn an id) |
 | `GET /runs/{id}/events` | — | `200` `text/event-stream`: full replay from event 0, then live tail, with keep-alive comments | `401` — same [auth](#authentication) gate as `POST /runs`<br>`404` `{"error":"unknown run id"}` — the id was never issued **or its run has been evicted** (see [Run retention](#run-retention)) |
 
-That is the whole M5 surface. There is no run listing, no status endpoint, no
-cancellation — see ADR-0003's cut list and revive triggers. Auth is **optional
+| `DELETE /runs/{id}` | — | `202`, empty body: the run was asked to [stop](#stopping-a-run) | `401` — same auth gate<br>`404` `{"error":"unknown run id"}` — never issued or evicted<br>`409` `{"error":"…"}` — the run has already ended |
+
+There is no run listing and no status endpoint — see ADR-0003's cut list and revive triggers. Auth is **optional
 and off by default** (see [Authentication](#authentication)); the default
 `127.0.0.1` bind is what keeps the unauthenticated default safe, and a
 non-loopback bind without a token now refuses to start. The confinement and
@@ -62,7 +63,7 @@ Auth is a single optional bearer token, gated on one env var (#62):
 | Env var | `LORACTL_API_TOKEN` |
 | Default | unset — **no auth** (the zero-config localhost dev loop) |
 
-With the token set, **every** request — both endpoints, and any endpoint
+With the token set, **every** request — all three endpoints, and any endpoint
 added later — must carry it:
 
 ```sh
@@ -115,7 +116,7 @@ The rules, all enforced before any run is created:
 - **Symlinks may not escape the base**, even ones already on disk.
 
 An accepted request runs against the **resolved absolute path**, which is what
-the `checkpoint` / `sample` / `finished` events report — so `"dir": "demo"`
+the `checkpoint` / `sample` / `stopped` / `finished` events report — so `"dir": "demo"`
 with the default base surfaces as `.../runs/demo/lora.safetensors`, not
 `demo/lora.safetensors`. Nothing outside the base is ever created.
 
@@ -175,10 +176,30 @@ that posts again on the `finished` event itself can still get the `409`. Posting
 same config then continues the finished run when `resume.auto` is on (the
 default); see [Lifecycle contract](#lifecycle-contract).
 
+## Stopping a run
+
+`DELETE /runs/{id}` asks a run to stop. It returns `202` at once, and the run
+ends after the step in progress, or between two examples while the dataset is
+being encoded. A model load is not interrupted, so on a real model this can take
+minutes. Asking again while the run is still going is another `202`.
+
+The run's stream then ends with `stopped`:
+
+- `step` is the last completed step.
+- `checkpoint` is the file that holds the run's progress, whatever
+  `checkpoint_every` is. A `checkpoint` event for the same file precedes it. To
+  continue the run, post the same config with `resume.from` set to that file. It
+  is `null` when the run had not changed the weights yet, and nothing was saved.
+- The demo trainers (`synthetic`, `mnist`) write a checkpoint too, but cannot
+  resume.
+
+A request that arrives during the last step changes nothing: the stream ends with
+`finished`. The run's events stay available as for any other ended run.
+
 ## Event shapes
 
 Every `data:` payload is a flat JSON object whose `type` field is the
-discriminator. Seven event types come from core's `TrainEvent`:
+discriminator. Eight event types come from core's `TrainEvent`:
 
 ```json
 {"type":"started","total_steps":1000}
@@ -188,10 +209,12 @@ discriminator. Seven event types come from core's `TrainEvent`:
 {"type":"checkpoint","step":250,"path":"output/checkpoint-250.safetensors"}
 {"type":"sample","step":500,"path":"output/sample-500.png"}
 {"type":"warning","message":"lr clipped"}
+{"type":"stopped","step":420,"checkpoint":"output/checkpoint-420.safetensors"}
+{"type":"stopped","step":0,"checkpoint":null}
 {"type":"finished","adapter_path":"output/lora.safetensors"}
 ```
 
-**These eight examples are enforced byte-for-byte by the
+**These ten examples are enforced byte-for-byte by the
 `train_event_wire_shapes` golden test**
 (`crates/loractl-core/tests/event_json.rs`) — the strings above are copied
 verbatim from that test. If this document and that test ever disagree, the
@@ -293,7 +316,7 @@ On the diffusion path the final step also emits a `checkpoint`, just before
 adapter that a later, extended run does not overwrite. It is written before the
 final adapter. A rerun that trains no steps emits none.
 
-The eighth type is the API-layer terminal event, produced by `loractl-api`
+The ninth type is the API-layer terminal event, produced by `loractl-api`
 itself (in `crates/loractl-api/src/state.rs`, not by core) when a run fails —
 whether the trainer returned an error or panicked:
 
@@ -329,8 +352,8 @@ data: {"type":"finished","adapter_path":"output/lora.safetensors"}
 
 1. `GET /runs/{id}/events` **always replays from index 0**, then live-tails.
    A reconnect is a full replay; deduplicate by `id:`.
-2. Every stream ends with **exactly one terminal event** — `finished` or
-   `failed` — after which the server closes the connection.
+2. Every stream ends with **exactly one terminal event** — `finished`,
+   `stopped` or `failed` — after which the server closes the connection.
 3. **A stream that closes *without* a terminal event means the server died**
    (or the transport failed) — reconnect and replay.
 4. Evolution: the server only **adds** event types and fields; it never
@@ -371,8 +394,8 @@ indistinguishable from an id that was never issued.
 Two guarantees a client can rely on:
 
 - **An in-flight run is never evicted**, whatever `LORACTL_RUN_RETENTION` is
-  set to — only a run that has emitted its terminal event (`finished` or
-  `failed`) is a candidate.
+  set to — only a run that has emitted its terminal event (`finished`,
+  `stopped` or `failed`) is a candidate.
 - **An open stream is never cut short by eviction.** A subscriber that is
   already streaming an evicted run drains its full history and receives its
   terminal event; eviction only removes the run from the lookup registry, so

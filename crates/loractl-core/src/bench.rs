@@ -547,8 +547,10 @@ impl StepBench {
             TrainEvent::Checkpoint { .. } | TrainEvent::Sample { .. } => self.contaminated = true,
             // Setup/background progress, never mid-step work: it must NOT
             // contaminate the window it lands in.
-            TrainEvent::Phase { .. } | TrainEvent::Warning { .. } | TrainEvent::Finished { .. } => {
-            }
+            TrainEvent::Phase { .. }
+            | TrainEvent::Warning { .. }
+            | TrainEvent::Stopped { .. }
+            | TrainEvent::Finished { .. } => {}
         }
     }
 

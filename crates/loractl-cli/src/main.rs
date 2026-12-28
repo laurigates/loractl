@@ -9,8 +9,9 @@ mod plot;
 mod step_log;
 
 use anyhow::Result;
+use std::process::ExitCode;
 
-fn main() -> Result<()> {
+fn main() -> Result<ExitCode> {
     // Parse first: the `-v`/`-q` flags decide the console log filter, so
     // telemetry cannot be brought up before clap has run. Argument errors are
     // clap's own (it exits with usage), which needs no telemetry anyway.
