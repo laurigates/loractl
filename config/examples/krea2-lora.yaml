@@ -88,7 +88,13 @@ output:
   dir: output/krea2-lora
   name: krea2-lora             # -> output/krea2-lora/krea2-lora.safetensors (kohya-ss)
   checkpoint_every: 100
-  sample_every: 0              # no classifier sample path in the diffusion trainer
+  sample_every: 0              # steps between preview images (0 = off)
+
+# Preview images (#221). Set output.sample_every above, and name what to render.
+# See docs/configuration.md, "Sample images".
+# sample:
+#   prompts:
+#     - "a photo of sks dog on a beach"
 
 # Resume (#180). Optional — omitting this block keeps the historical
 # behaviour: if `{output.dir}/{output.name}.safetensors` already exists it is

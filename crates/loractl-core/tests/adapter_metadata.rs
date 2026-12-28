@@ -144,6 +144,7 @@ fn config() -> TrainConfig {
             grad_checkpointing: true,
             ..ComputeConfig::default()
         },
+        sample: Default::default(),
         flow: FlowConfig {
             shift_mode: ShiftMode::Resolution,
             ..FlowConfig::default()

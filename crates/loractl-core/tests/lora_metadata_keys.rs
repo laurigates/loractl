@@ -168,6 +168,7 @@ fn config() -> TrainConfig {
         },
         resume: Default::default(),
         compute: Default::default(),
+        sample: Default::default(),
         flow: Default::default(),
         metadata: MetadataConfig {
             embed: true,

@@ -149,7 +149,8 @@ adapter. Because `LoraMlp` is a synthetic classifier with no tokenizer, a
 prompt is hashed into a seed that deterministically derives the input — an
 honest, reproducible effect, distinct from text generation (the CLI prints this
 framing). Setting `output.sample_every: N` writes periodic validation samples
-during training. Design and trade-offs:
+during training: a JSON file from the synthetic trainer, and
+[images](configuration.md#sample-images) from a Krea 2 run. Design and trade-offs:
 [ADR-0002](adrs/0002-adapter-format-and-sample-semantics.md).
 
 ```sh

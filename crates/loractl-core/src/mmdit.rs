@@ -607,7 +607,7 @@ impl MmditAttention {
             site(adapters, &format!("{prefix}.wv"), &self.wv, x.clone()),
             kv,
         );
-        let gate = self.gate.forward(x);
+        let gate = site(adapters, &format!("{prefix}.gate"), &self.gate, x);
 
         let q = self.qknorm.qnorm.forward(q);
         let k = self.qknorm.knorm.forward(k);
@@ -760,12 +760,25 @@ impl TextFusionBlock {
 }
 
 impl TextFusionBlock {
-    fn forward(&self, x: Tensor<3>, mask: Option<Tensor<4>>) -> Tensor<3> {
+    fn forward(
+        &self,
+        x: Tensor<3>,
+        mask: Option<Tensor<4>>,
+        adapters: Option<&LoraAdapters>,
+        prefix: &str,
+    ) -> Tensor<3> {
         let x = x.clone()
+            + self.attn.forward(
+                self.prenorm.forward(x),
+                None,
+                mask,
+                adapters,
+                &format!("{prefix}.attn"),
+            );
+        x.clone()
             + self
-                .attn
-                .forward(self.prenorm.forward(x), None, mask, None, "");
-        x.clone() + self.mlp.forward(self.postnorm.forward(x), None, "")
+                .mlp
+                .forward(self.postnorm.forward(x), adapters, &format!("{prefix}.mlp"))
     }
 }
 
@@ -786,17 +799,19 @@ impl TextFusionTransformer {
     /// `x` is the conditioner stack `[b, l, txtlayers, txtdim]`; `mask` the
     /// additive text mask `[b, 1, l, l]` (layerwise blocks run unmasked, like
     /// the reference).
-    fn forward(&self, x: Tensor<4>, mask: Tensor<4>) -> Tensor<3> {
+    fn forward(&self, x: Tensor<4>, mask: Tensor<4>, adapters: Option<&LoraAdapters>) -> Tensor<3> {
         let [b, l, n, d] = x.dims();
         let mut y = x.reshape([b * l, n, d]);
-        for block in &self.layerwise_blocks {
-            y = block.forward(y, None);
+        for (i, block) in self.layerwise_blocks.iter().enumerate() {
+            let prefix = format!("txtfusion.layerwise_blocks.{i}");
+            y = block.forward(y, None, adapters, &prefix);
         }
         // [b·l, n, d] -> [b, l, d, n] -> project the layer axis away.
         let y = y.reshape([b, l, n, d]).swap_dims(2, 3);
         let mut y: Tensor<3> = self.projector.forward(y).squeeze_dim(3);
-        for block in &self.refiner_blocks {
-            y = block.forward(y, Some(mask.clone()));
+        for (i, block) in self.refiner_blocks.iter().enumerate() {
+            let prefix = format!("txtfusion.refiner_blocks.{i}");
+            y = block.forward(y, Some(mask.clone()), adapters, &prefix);
         }
         y
     }
@@ -1335,6 +1350,7 @@ impl Mmdit {
         t: Tensor<1>,
         pos: Tensor<3>,
         mask: Tensor<2>,
+        adapters: Option<&LoraAdapters>,
     ) -> PreTrunk {
         let device = img.device();
         let [b, imglen, _] = img.dims();
@@ -1346,24 +1362,20 @@ impl Mmdit {
         let after_first = img.clone();
 
         // 2. Timestep embedding -> per-sample [b, 1, features] -> 6-way vec.
-        let t = self
-            .tmlp
-            .fc2
-            .forward(gelu.forward(self.tmlp.fc1.forward(temb(t, self.config.tdim, &device))));
-        let tvec = self.tproj.fc.forward(gelu.forward(t.clone()));
+        let t = temb(t, self.config.tdim, &device);
+        let t = gelu.forward(site(adapters, "tmlp.fc1", &self.tmlp.fc1, t));
+        let t = site(adapters, "tmlp.fc2", &self.tmlp.fc2, t);
+        let tvec = gelu.forward(t.clone());
+        let tvec = site(adapters, "tproj.fc", &self.tproj.fc, tvec);
 
         // 3. Fuse the 12-layer conditioner stack, then project to trunk width.
         let txtmask = mask.clone().narrow(1, 0, txtlen);
-        let after_txtfusion = self
-            .txtfusion
-            .forward(context, additive_mask(txtmask, &device));
-        let after_txtmlp = self.txtmlp.fc2.forward(
-            gelu.forward(
-                self.txtmlp
-                    .fc1
-                    .forward(self.txtmlp.norm.forward(after_txtfusion.clone())),
-            ),
-        );
+        let after_txtfusion =
+            self.txtfusion
+                .forward(context, additive_mask(txtmask, &device), adapters);
+        let txt = self.txtmlp.norm.forward(after_txtfusion.clone());
+        let txt = gelu.forward(site(adapters, "txtmlp.fc1", &self.txtmlp.fc1, txt));
+        let after_txtmlp = site(adapters, "txtmlp.fc2", &self.txtmlp.fc2, txt);
 
         // 4. Concatenate text + image and zero-pad to a multiple of 256
         // (mask false, positions zero), exactly like the reference.
@@ -1405,7 +1417,7 @@ impl Mmdit {
         mask: Tensor<2>,
         adapters: Option<&LoraAdapters>,
     ) -> MmditTrace {
-        let pre = self.prepare_trunk(img, context, t, pos, mask);
+        let pre = self.prepare_trunk(img, context, t, pos, mask, adapters);
         let mut combined = pre.combined;
 
         // 5. The trunk.
@@ -1453,7 +1465,7 @@ impl Mmdit {
         mask: Tensor<2>,
         adapters: Option<&LoraAdapters>,
     ) -> TrunkCapture {
-        let pre = self.prepare_trunk(img, context, t, pos, mask);
+        let pre = self.prepare_trunk(img, context, t, pos, mask, adapters);
         let mut x = pre.combined;
         let mut block_inputs = Vec::with_capacity(self.blocks.len());
         for (i, block) in self.blocks.iter().enumerate() {
@@ -1567,6 +1579,18 @@ pub fn patchify(latent: Tensor<4>, patch: usize) -> Tensor<3> {
         .reshape([b, c, gh, patch, gw, patch])
         .permute([0, 2, 4, 1, 3, 5]) // [b, gh, gw, c, p, p]
         .reshape([b, gh * gw, c * patch * patch])
+}
+
+/// The inverse of [`patchify`]: image tokens `[b, gh·gw, c·p²]` back to the
+/// latent `[b, c, gh·p, gw·p]`.
+pub fn unpatchify(tokens: Tensor<3>, [gh, gw]: [usize; 2], patch: usize) -> Tensor<4> {
+    let [b, len, width] = tokens.dims();
+    assert_eq!(len, gh * gw, "{len} tokens do not fill a {gh}x{gw} grid");
+    let c = width / (patch * patch);
+    tokens
+        .reshape([b, gh, gw, c, patch, patch])
+        .permute([0, 3, 1, 4, 2, 5]) // [b, c, gh, p, gw, p]
+        .reshape([b, c, gh * patch, gw * patch])
 }
 
 /// The Krea 2 position grid for a combined text+image sequence
