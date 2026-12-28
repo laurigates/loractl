@@ -260,7 +260,8 @@ target set — a single trained site peaks like all 196, because retention is
 topology-driven; **int4 + block-level gradient checkpointing is the route that fixes
 it**, measured at 19.4 GB peak on burn 0.21 (512px, 196/196 sites). On burn 0.22
 the training steps hold at most 14.6 GB (112 attention sites) and the peak, 21.5 GB,
-comes earlier, while the base is quantized. The full analysis is
+comes earlier, while the base is quantized (22.4 GB for the whole card with the
+Turbo training adapter, all 196 sites). The full analysis is
 [ADR-0005](adrs/0005-int4-training-vram-bound.md); the precision-accuracy
 trade-off is [ADR-0006](adrs/0006-reduced-precision-accuracy-gate.md).
 

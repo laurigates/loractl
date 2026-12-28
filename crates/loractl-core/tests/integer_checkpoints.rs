@@ -252,6 +252,7 @@ fn the_quantized_loader_refuses_an_int8_denoiser() {
         "MMDiT",
         value,
         0,
+        None,
         &device,
         &mut |_| {},
     );

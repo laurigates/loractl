@@ -295,6 +295,50 @@ fn unknown_site_key_fails_loud() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// Two pairs of factors for one linear used to leave only the last one merged.
+#[test]
+fn a_site_targeted_twice_fails_loud() {
+    let device = cpu_device();
+    let dir = std::env::temp_dir().join(format!("loractl-ta-twice-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("twice.safetensors");
+
+    // The same site with and without the ComfyUI prefix, and in both spellings.
+    let refusal = |first: [&str; 2], second: [&str; 2]| {
+        let mut entries = Vec::new();
+        for [down, up] in [first, second] {
+            entries.push((down.to_string(), vec![2, 96], ramp(2 * 96, 0.1)));
+            entries.push((up.to_string(), vec![96, 2], ramp(96 * 2, 0.1)));
+        }
+        write_st(&path, &entries);
+        let mut model = Mmdit::init(MmditConfig::tiny(), &device);
+        let err = merge_training_adapter(&mut model, &path, &device, &mut |_| {})
+            .expect_err("a doubly targeted site must error");
+        format!("{err:#}")
+    };
+    let bare = [
+        "blocks.0.attn.wq.lora_A.weight",
+        "blocks.0.attn.wq.lora_B.weight",
+    ];
+    let prefixed = [
+        "diffusion_model.blocks.0.attn.wq.lora_A.weight",
+        "diffusion_model.blocks.0.attn.wq.lora_B.weight",
+    ];
+    let kohya = [
+        "blocks.0.attn.wq.lora_down.weight",
+        "blocks.0.attn.wq.lora_up.weight",
+    ];
+    for second in [prefixed, kohya] {
+        let msg = refusal(bare, second);
+        assert!(
+            msg.contains("more than one pair of factors targets site blocks.0.attn.wq"),
+            "got: {msg}"
+        );
+    }
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// Teeth: a factor whose shape does not match the target site's base weight
 /// must fail loud rather than merge garbage.
 #[test]

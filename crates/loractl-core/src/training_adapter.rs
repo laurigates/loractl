@@ -35,24 +35,26 @@
 //! delta this crate writes is unaffected in its keys or layout, so the exported
 //! adapter drops onto stock turbo unchanged.
 //!
-//! ## Scope
+//! ## Quantized bases
 //!
-//! The merge folds into full-precision (`BaseLinear::Plain`) sites only. It is
-//! rejected up front in the trainer's validation when combined with
-//! `compute.quant` (int8/int4), where the base is stored quantized and an
-//! in-place additive merge is not available — a documented follow-up (the seam
-//! is the f32 transient in `diffusion_trainer::load_quant_module`).
+//! With `compute.quant` there is no stored f32 weight to add to, and merging
+//! into a dequantized one would round twice. So
+//! [`load_quant_module`](crate::diffusion_trainer::load_quant_module) takes the
+//! adapter and folds each delta into the f32 weight it holds for a moment, just
+//! before quantizing it. The result is what quantizing a pre-merged checkpoint
+//! gives.
 
 use crate::event::TrainEvent;
 use crate::fp8::WeightFile;
 use crate::mmdit::{BaseLinear, Mmdit};
 use anyhow::{Context, Result, bail};
 use burn::module::Param;
+use burn::nn::Linear;
 use burn::tensor::Device;
 use burn::tensor::{DType, Tensor};
 use regex::Regex;
-use std::collections::BTreeMap;
-use std::path::Path;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 
 /// The four on-disk factor-key suffixes we accept, mapping to `(is_up, suffix)`.
 /// diffusers/PEFT names factors `lora_A`/`lora_B`; kohya-ss names them
@@ -164,14 +166,15 @@ impl TrainingAdapter {
 
         // Collect the down/up pairs keyed by site prefix.
         let mut sites: Vec<MergeSite> = Vec::new();
+        let mut seen: BTreeSet<String> = BTreeSet::new();
         let mut scaling_known = true;
         // Deterministic order: BTreeMap iteration is sorted, and we key sites by
         // the down factor.
-        for (name, down) in tensors
+        for (name, prefix, down) in tensors
             .iter()
-            .filter_map(|(n, t)| down_prefix(n).map(|p| (p, t)))
+            .filter_map(|(n, t)| down_prefix(n).map(|p| (n, p, t)))
         {
-            let prefix = name; // the site key WITH any diffusion_model. prefix
+            // `prefix` is the site key WITH any `diffusion_model.` prefix.
             let up = up_for_prefix(&tensors, &prefix).ok_or_else(|| {
                 anyhow::anyhow!(
                     "training adapter {}: site {prefix} has a down factor but no matching up \
@@ -213,8 +216,18 @@ impl TrainingAdapter {
             // Strip `diffusion_model.`, then apply the MMDiT's own checkpoint
             // remap (the `nn.Sequential` index renames, `.mod.lin`) so the site
             // matches the module paths `all_base_linears_mut` advertises.
+            let site = remap_site_path(strip_prefix(&prefix));
+            // Two key groups for one linear (say, with and without the
+            // `diffusion_model.` prefix) would leave only one of them merged.
+            if !seen.insert(site.clone()) {
+                bail!(
+                    "training adapter {}: more than one pair of factors targets site {site} \
+                     (the second is {name}) — which one to merge is ambiguous",
+                    path.display()
+                );
+            }
             sites.push(MergeSite {
-                path: remap_site_path(strip_prefix(&prefix)),
+                path: site,
                 a,
                 b,
                 scaling,
@@ -247,6 +260,127 @@ impl TrainingAdapter {
     }
 }
 
+/// A parsed adapter being folded into a base, one site at a time.
+///
+/// Both merge routes drive this: [`merge_training_adapter`] over a loaded
+/// full-precision base, and
+/// [`load_quant_module`](crate::diffusion_trainer::load_quant_module), which
+/// folds each delta into the weight just before quantizing it. A site leaves the
+/// map when its delta is taken, so its factors are freed as the merge proceeds.
+pub struct AdapterMerge {
+    path: PathBuf,
+    pending: BTreeMap<String, MergeSite>,
+    site_count: usize,
+}
+
+impl AdapterMerge {
+    /// Parse the adapter at `path`, with its factors on `device`.
+    ///
+    /// Warns when the file carries no scaling: an adapter trained with
+    /// `alpha != rank` would then merge at the wrong strength, a quality
+    /// regression nothing else would show.
+    pub fn open(path: &Path, device: &Device, sink: &mut dyn FnMut(TrainEvent)) -> Result<Self> {
+        let adapter = TrainingAdapter::from_file(path, device)?;
+        if !adapter.scaling_known {
+            sink(TrainEvent::Warning {
+                message: format!(
+                    "training adapter {}: no `.alpha` scalar and no `ss_network_alpha`/\
+                     `ss_network_dim` metadata — some site(s) merged at unit scaling (alpha = \
+                     rank). If this adapter was trained with alpha != rank, its strength is wrong.",
+                    path.display()
+                ),
+            });
+        }
+        let site_count = adapter.sites.len();
+        Ok(Self {
+            path: path.to_path_buf(),
+            pending: adapter
+                .sites
+                .into_iter()
+                .map(|s| (s.path.clone(), s))
+                .collect(),
+            site_count,
+        })
+    }
+
+    /// Fail if the adapter names a site that is not among `sites`.
+    ///
+    /// Called before the first weight is touched: an unmatched LoRA key must
+    /// never be a silent no-op (`.claude/rules/testing.md`), and quantizing the
+    /// real base first would delay the error by minutes.
+    pub(crate) fn check_sites<'a>(&self, sites: impl Iterator<Item = &'a str>) -> Result<()> {
+        let known: BTreeSet<&str> = sites.collect();
+        let unmatched: Vec<&String> = self
+            .pending
+            .keys()
+            .filter(|site| !known.contains(site.as_str()))
+            .collect();
+        if !unmatched.is_empty() {
+            bail!(
+                "training adapter {} names sites the MMDiT has no base linear for: {:?} — the \
+                 model's base linears are blocks.<i>.{{attn.<wq|wk|wv|gate|wo>,\
+                 mlp.<gate|up|down>}}, txtfusion.<layerwise|refiner>_blocks.<i>.*, and \
+                 tmlp/tproj/txtmlp",
+                self.path.display(),
+                unmatched
+            );
+        }
+        Ok(())
+    }
+
+    /// The delta for `site` in burn's `[d_in, d_out]` layout, or `None` when the
+    /// adapter does not target it. `dims` is the base weight's `[d_in, d_out]`.
+    pub(crate) fn take_delta(&mut self, site: &str, dims: [usize; 2]) -> Result<Option<Tensor<2>>> {
+        let Some(factors) = self.pending.remove(site) else {
+            return Ok(None);
+        };
+        let [d_in, d_out] = dims;
+        let a_dims = factors.a.dims();
+        let b_dims = factors.b.dims();
+        if a_dims[0] != d_in || b_dims[1] != d_out {
+            bail!(
+                "training adapter {}: site {site} shape mismatch — base weight is \
+                 [{d_in}, {d_out}] but adapter factors give A {a_dims:?} · B {b_dims:?}",
+                self.path.display()
+            );
+        }
+        Ok(Some(merge_delta(factors.a, factors.b, factors.scaling)))
+    }
+
+    /// Fold the delta for `site`, if there is one, into a full-precision linear.
+    pub(crate) fn fold_into(&mut self, site: &str, linear: &mut Linear) -> Result<()> {
+        let weight = linear.weight.val();
+        if let Some(delta) = self.take_delta(site, weight.dims())? {
+            // `Param::from_tensor` always rebuilds the param with
+            // `require_grad = true`, whatever the tensor's own flag, so the base
+            // has to be frozen again here.
+            linear.weight = Param::from_tensor(weight + delta).set_require_grad(false);
+        }
+        Ok(())
+    }
+
+    /// Report the merge. Returns the number of sites merged; a site that was
+    /// never taken is an error.
+    pub(crate) fn finish(self, sink: &mut dyn FnMut(TrainEvent)) -> Result<usize> {
+        if !self.pending.is_empty() {
+            bail!(
+                "training adapter {}: sites were not merged: {:?}",
+                self.path.display(),
+                self.pending.keys().collect::<Vec<_>>()
+            );
+        }
+        sink(TrainEvent::Warning {
+            message: format!(
+                "training adapter: merged {0}/{0} assistant-LoRA site(s) into the frozen base \
+                 from {1}",
+                self.site_count,
+                self.path.display()
+            ),
+        });
+        Ok(self.site_count)
+    }
+}
+
 /// Merge an external training adapter at `path` into `mmdit`'s frozen base,
 /// folding `(alpha/rank)·B·A` into each targeted full-precision site.
 ///
@@ -256,99 +390,30 @@ impl TrainingAdapter {
 /// `attn.gate`, the fusion blocks, or the `t*`/`txt*` projections) folds in
 /// fully rather than blocking the run. Every site the adapter names must still
 /// resolve to one of those base linears with matching shapes; a stray or
-/// misshaped key is a hard error (never a silent no-op — an unmatched LoRA key
-/// is the worst failure shape, see `.claude/rules/testing.md`). A quantized
-/// (`BaseLinear::Quant`) target is also a hard error: the merge needs full
-/// precision. Returns the number of sites merged and emits a summary
-/// [`TrainEvent::Warning`].
+/// misshaped key is a hard error. So is a site that is already quantized
+/// (`BaseLinear::Quant`): that base takes its adapter while it loads. Returns
+/// the number of sites merged and emits a summary [`TrainEvent::Warning`].
 pub fn merge_training_adapter(
     mmdit: &mut Mmdit,
     path: &Path,
     device: &Device,
     sink: &mut dyn FnMut(TrainEvent),
 ) -> Result<usize> {
-    let adapter = TrainingAdapter::from_file(path, device)?;
-    let site_count = adapter.sites.len();
-
-    // No scaling info at all (no per-site `.alpha`, no `__metadata__`
-    // alpha/dim) → at least one site defaulted to unit scaling. Surface it: an
-    // adapter trained with `alpha != rank` would then merge at the wrong
-    // strength — a quiet quality regression, the hardest kind to notice.
-    if !adapter.scaling_known {
-        sink(TrainEvent::Warning {
-            message: format!(
-                "training adapter {}: no `.alpha` scalar and no `ss_network_alpha`/`ss_network_dim` \
-                 metadata — some site(s) merged at unit scaling (alpha = rank). If this adapter was \
-                 trained with alpha != rank, its strength is wrong.",
-                path.display()
-            ),
-        });
-    }
-
-    // Index the parsed sites by path; drain as we consume so leftovers = keys
-    // that matched no base linear.
-    let mut by_path: BTreeMap<String, MergeSite> = adapter
-        .sites
-        .into_iter()
-        .map(|s| (s.path.clone(), s))
-        .collect();
-
-    let mut merged = 0usize;
-    for (site_path, base) in mmdit.all_base_linears_mut() {
-        let Some(site) = by_path.remove(&site_path) else {
-            continue;
-        };
+    let mut merge = AdapterMerge::open(path, device, sink)?;
+    let bases = mmdit.all_base_linears_mut();
+    merge.check_sites(bases.iter().map(|(site, _)| site.as_str()))?;
+    for (site, base) in bases {
         match base {
-            BaseLinear::Plain(lin) => {
-                let weight = lin.weight.val();
-                let [d_in, d_out] = weight.dims();
-                let a_dims = site.a.dims();
-                let b_dims = site.b.dims();
-                if a_dims[0] != d_in || b_dims[1] != d_out {
-                    bail!(
-                        "training adapter {}: site {site_path} shape mismatch — base weight is \
-                         [{d_in}, {d_out}] but adapter factors give A {a_dims:?} · B {b_dims:?}",
-                        path.display()
-                    );
-                }
-                let delta = merge_delta(site.a, site.b, site.scaling);
-                // Keep the base frozen. `Param::from_tensor` unconditionally
-                // rebuilds the param with `require_grad = true` (burn
-                // `param/tensor.rs`) — it ignores the tensor's own flag — so an
-                // explicit `set_require_grad(false)` at the Param level is
-                // required to preserve the upstream `.no_grad()` and not turn
-                // the merged base weight into a tracked leaf.
-                lin.weight = Param::from_tensor(weight + delta).set_require_grad(false);
-                merged += 1;
-            }
-            BaseLinear::Quant(_) => bail!(
-                "training adapter {}: site {site_path} is quantized — merge-at-load requires a \
-                 full-precision base; drop compute.quant for training-adapter runs (quant-path \
-                 merge is the tracked #83 follow-up)",
+            BaseLinear::Plain(linear) => merge.fold_into(&site, linear)?,
+            BaseLinear::Quant(_) if merge.pending.contains_key(&site) => bail!(
+                "training adapter {}: site {site} is already quantized — pass the adapter to \
+                 load_quant_module, which merges before it quantizes",
                 path.display()
             ),
+            BaseLinear::Quant(_) => {}
         }
     }
-
-    if !by_path.is_empty() {
-        let unmatched: Vec<&String> = by_path.keys().collect();
-        bail!(
-            "training adapter {} names sites the MMDiT has no base linear for: {:?} — the model's \
-             base linears are blocks.<i>.{{attn.<wq|wk|wv|gate|wo>,mlp.<gate|up|down>}}, \
-             txtfusion.<layerwise|refiner>_blocks.<i>.*, and tmlp/tproj/txtmlp",
-            path.display(),
-            unmatched
-        );
-    }
-
-    sink(TrainEvent::Warning {
-        message: format!(
-            "training adapter: merged {merged}/{site_count} assistant-LoRA site(s) into the \
-             frozen base from {}",
-            path.display()
-        ),
-    });
-    Ok(merged)
+    merge.finish(sink)
 }
 
 /// If `name` is a down-factor key (`*.lora_A.weight` / `*.lora_down.weight`),

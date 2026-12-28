@@ -18,6 +18,8 @@
 //! 3. **The fp8 → int8 requant path** — the M15 scaled-fp8 tiny checkpoint
 //!    loaded with `quant: int8` trains e2e, exercising `load_quant_module`'s
 //!    fp8-snapshot branch (fp8 → f32 → int8).
+//! 4. **The training adapter on a quantized base** — merging while quantizing
+//!    gives exactly what quantizing an already merged checkpoint gives.
 
 #[cfg(feature = "cuda")]
 mod common;
@@ -26,9 +28,13 @@ use loractl_core::config::{
     BucketMode, ComputeConfig, DatasetConfig, LoraConfig, ModelConfig, ModelVariant, OptimConfig,
     OutputConfig, TargetSpec, TaskKind,
 };
+use loractl_core::diffusion_trainer::load_quant_module;
+use loractl_core::mmdit::{BaseLinear, Mmdit, MmditConfig};
+use loractl_core::quant::quant_value;
+use loractl_core::training_adapter::AdapterMerge;
 use loractl_core::{
-    BackendKind, BurnTrainer, DiffusionTrainer, PhaseName, Precision, Quant, TrainConfig,
-    TrainEvent, Trainer,
+    BackendKind, BurnTrainer, Device, DiffusionTrainer, PhaseName, Precision, Quant, TrainConfig,
+    TrainEvent, Trainer, cpu_device,
 };
 use std::path::{Path, PathBuf};
 
@@ -240,29 +246,6 @@ fn quant_int4_with_non_f32_precision_is_rejected() {
     assert!(
         message.contains("dequantizes to f32") && message.contains("f32"),
         "int4+f16 must say quantization dequantizes to f32, got: {message}"
-    );
-}
-
-/// #83: `model.training_adapter` needs a full-precision base — combining it with
-/// `compute.quant` must bail up front (a quantized base stores no weight the
-/// `W += (alpha/rank)·B·A` merge can fold into; silently loading an unmerged
-/// base is exactly the failure this guard prevents). Reaches the guard on the
-/// otherwise-legal ndarray/f32/int8 path, so no dataset is needed.
-#[test]
-fn quant_with_training_adapter_is_rejected() {
-    let out = TempDir::new("quant-ta-guard");
-    let mut cfg = config(&out, PathBuf::from("unused-dataset"), 4);
-    cfg.compute.backend = BackendKind::Ndarray;
-    cfg.compute.precision = Precision::F32;
-    cfg.compute.quant = Quant::Int8;
-    cfg.model.training_adapter = Some(PathBuf::from("some/assistant.safetensors"));
-    let err = DiffusionTrainer
-        .train(&cfg, &mut |_event| {})
-        .expect_err("training_adapter + quant must refuse");
-    let message = format!("{err:#}");
-    assert!(
-        message.contains("training_adapter") && message.contains("int8"),
-        "must name training_adapter and the quant scheme, got: {message}"
     );
 }
 
@@ -796,4 +779,267 @@ fn quantized_load_reports_per_site_progress() {
         "the per-site cadence must stay bounded: {} reports",
         sites.len()
     );
+}
+
+// ---------------------------------------------------------------------------
+// 4. The training adapter (#83) on a quantized base.
+// ---------------------------------------------------------------------------
+
+type Matrices = Vec<(String, Vec<usize>, Vec<f32>)>;
+
+fn write_safetensors(path: &Path, tensors: &Matrices) {
+    let bytes: Vec<Vec<u8>> = tensors
+        .iter()
+        .map(|(_, _, values)| values.iter().flat_map(|v| v.to_le_bytes()).collect())
+        .collect();
+    let views = tensors.iter().zip(&bytes).map(|((key, shape, _), data)| {
+        let view =
+            safetensors::tensor::TensorView::new(safetensors::Dtype::F32, shape.clone(), data);
+        (key.clone(), view.unwrap())
+    });
+    safetensors::serialize_to_file(views, None, path).unwrap();
+}
+
+/// Checkpoint sites the test adapter targets: a trunk site LoRA also trains, two
+/// non-square ones (a transposed delta cannot fit), a gate and a fusion site
+/// LoRA leaves alone, and `tmlp.0`, whose 16 inputs keep it full precision.
+const ADAPTED: [&str; 6] = [
+    "blocks.0.attn.wq",
+    "blocks.0.mlp.down",
+    "blocks.1.attn.wk",
+    "blocks.1.attn.gate",
+    "txtfusion.refiner_blocks.0.mlp.up",
+    "tmlp.0",
+];
+
+/// Write a training adapter, and the denoiser with that adapter already merged
+/// in. Returns `(adapter, merged denoiser)`.
+///
+/// The merged file is computed here, from the on-disk layouts, so it is an
+/// independent answer. Every factor is a small multiple of 1/64, which makes
+/// each delta exact in f32: the two routes must agree bit for bit, and a
+/// difference is never rounding.
+fn adapter_and_merged_denoiser(dir: &Path) -> (PathBuf, PathBuf) {
+    const RANK: usize = 2;
+    const ALPHA: f32 = 4.0;
+    let bytes = std::fs::read(Path::new(BUNDLE).join("raw.safetensors")).unwrap();
+    let checkpoint = safetensors::SafeTensors::deserialize(&bytes).unwrap();
+    let mut merged: Matrices = checkpoint
+        .iter()
+        .map(|(key, view)| {
+            assert_eq!(view.dtype(), safetensors::Dtype::F32, "{key}");
+            let (values, _) = view.data().as_chunks::<4>();
+            let values = values.iter().map(|v| f32::from_le_bytes(*v)).collect();
+            (key.to_string(), view.shape().to_vec(), values)
+        })
+        .collect();
+
+    let factor = |n: usize, seed: usize| -> Vec<f32> {
+        (0..n)
+            .map(|i| ((i * 7 + seed * 5) % 17) as f32 / 64.0 - 0.125)
+            .collect()
+    };
+    let mut adapter: Matrices = Vec::new();
+    for (seed, site) in ADAPTED.iter().enumerate() {
+        let weight = format!("{site}.weight");
+        let (_, shape, values) = merged
+            .iter_mut()
+            .find(|(key, _, _)| *key == weight)
+            .unwrap_or_else(|| panic!("no {weight} in the fixture"));
+        let (d_out, d_in) = (shape[0], shape[1]);
+        let down = factor(RANK * d_in, seed);
+        let up = factor(d_out * RANK, seed + 3);
+        for row in 0..d_out {
+            for col in 0..d_in {
+                let delta: f32 = (0..RANK)
+                    .map(|r| up[row * RANK + r] * down[r * d_in + col])
+                    .sum();
+                values[row * d_in + col] += ALPHA / RANK as f32 * delta;
+            }
+        }
+        let key = |suffix: &str| format!("diffusion_model.{site}.{suffix}");
+        adapter.push((key("lora_A.weight"), vec![RANK, d_in], down));
+        adapter.push((key("lora_B.weight"), vec![d_out, RANK], up));
+        adapter.push((key("alpha"), vec![1], vec![ALPHA]));
+    }
+
+    let adapter_path = dir.join("assistant.safetensors");
+    let merged_path = dir.join("merged.safetensors");
+    write_safetensors(&adapter_path, &adapter);
+    write_safetensors(&merged_path, &merged);
+    (adapter_path, merged_path)
+}
+
+/// Load a denoiser through the streaming loader and read every base-linear
+/// weight back, dequantized.
+fn quantized_weights(
+    device: &Device,
+    denoiser: &Path,
+    adapter: Option<&Path>,
+    quant: Quant,
+    chunk_bytes: u64,
+) -> anyhow::Result<Vec<(String, Vec<f32>)>> {
+    let value = quant_value(quant).unwrap();
+    let skeleton = Mmdit::init(MmditConfig::tiny_krea2(), device).into_quantized_chunked(
+        value,
+        chunk_bytes,
+        device,
+    );
+    let merge = adapter
+        .map(|path| AdapterMerge::open(path, device, &mut |_| {}))
+        .transpose()?;
+    let mut module = load_quant_module(
+        skeleton,
+        denoiser,
+        &Mmdit::key_remap(),
+        "MMDiT",
+        value,
+        chunk_bytes,
+        merge,
+        device,
+        &mut |_| {},
+    )?;
+    let sites = module.all_base_linears_mut().into_iter();
+    Ok(sites
+        .map(|(site, base)| {
+            let parts = match base {
+                BaseLinear::Plain(linear) => vec![linear.weight.val()],
+                BaseLinear::Quant(q) => q.weight.iter().map(|w| w.val().dequantize()).collect(),
+            };
+            let values = parts
+                .into_iter()
+                .flat_map(|w| w.into_data().try_into_vec::<f32>().unwrap())
+                .collect();
+            (site, values)
+        })
+        .collect())
+}
+
+/// Merging while quantizing must give what quantizing the merged checkpoint
+/// gives, at every site, for both schemes and with the weights split into
+/// chunks.
+fn assert_merged_before_quantizing(device: &Device) {
+    let dir = TempDir::new("quant-adapter-load");
+    let (adapter, merged) = adapter_and_merged_denoiser(&dir.0);
+    let raw = Path::new(BUNDLE).join("raw.safetensors");
+
+    for (quant, chunk_bytes) in [(Quant::Int8, 0), (Quant::Int4, 0), (Quant::Int4, 2048)] {
+        let load = |denoiser: &Path, adapter: Option<&Path>| {
+            quantized_weights(device, denoiser, adapter, quant, chunk_bytes).unwrap()
+        };
+        let without = load(&raw, None);
+        let got = load(&raw, Some(&adapter));
+        let want = load(&merged, None);
+        for ((site, got), (_, want)) in got.iter().zip(&want) {
+            assert_eq!(got, want, "{site} at {quant:?}, chunks of {chunk_bytes}");
+        }
+        let moved = got.iter().zip(&without).filter(|(a, b)| a != b).count();
+        assert_eq!(moved, ADAPTED.len(), "only the adapter's sites change");
+    }
+}
+
+#[test]
+fn a_training_adapter_is_merged_before_the_base_is_quantized() {
+    // Building a model draws from the process-global RNG a training test seeds.
+    let _rng = TRAIN_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    assert_merged_before_quantizing(&cpu_device());
+}
+
+/// On cuda the weight and the transposed delta reach the kernels with different
+/// memory layouts, which the ndarray test cannot exercise.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "requires an NVIDIA GPU; run via `just test-cuda`"]
+fn a_training_adapter_is_merged_before_the_base_is_quantized_on_cuda() {
+    let _rng = TRAIN_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let compute = ComputeConfig {
+        backend: BackendKind::Cuda,
+        ..ComputeConfig::default()
+    };
+    assert_merged_before_quantizing(&common::gpu_device(&compute, "Cuda"));
+}
+
+/// A key the model has no site for is refused before anything is quantized, and
+/// a factor of the wrong shape names its site.
+#[test]
+fn a_training_adapter_that_does_not_fit_a_quantized_base_is_refused() {
+    // Building a model draws from the process-global RNG a training test seeds.
+    let _rng = TRAIN_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let dir = TempDir::new("quant-adapter-misfit");
+    let raw = Path::new(BUNDLE).join("raw.safetensors");
+    let refusal = |site: &str, d_in: usize, d_out: usize| {
+        let path = dir.0.join("misfit.safetensors");
+        let key = |suffix: &str| format!("diffusion_model.{site}.{suffix}");
+        write_safetensors(
+            &path,
+            &vec![
+                (key("lora_A.weight"), vec![1, d_in], vec![0.5; d_in]),
+                (key("lora_B.weight"), vec![d_out, 1], vec![0.5; d_out]),
+            ],
+        );
+        let err = quantized_weights(&cpu_device(), &raw, Some(&path), Quant::Int4, 0)
+            .expect_err("a misfit adapter must be refused");
+        format!("{err:#}")
+    };
+
+    let unknown = refusal("blocks.9.attn.wq", 64, 64);
+    assert!(
+        unknown.contains("no base linear for") && unknown.contains("blocks.9.attn.wq"),
+        "got: {unknown}"
+    );
+    // `mlp.down` is 256 in, 64 out: these factors are the transpose.
+    let transposed = refusal("blocks.0.mlp.down", 64, 256);
+    assert!(
+        transposed.contains("shape mismatch") && transposed.contains("blocks.0.mlp.down"),
+        "got: {transposed}"
+    );
+}
+
+/// The whole run: `model.training_adapter` with `compute.quant: int4` trains
+/// exactly like a run on the merged checkpoint, and unlike one without it.
+#[test]
+fn a_training_adapter_with_int4_trains_like_the_merged_base() {
+    let _rng = TRAIN_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let out = TempDir::new("quant-adapter-e2e");
+    let (adapter, merged) = adapter_and_merged_denoiser(&out.0);
+    let dataset = staged_dataset(&out);
+    let cwd = std::env::current_dir().unwrap();
+    let raw = cwd.join(BUNDLE).join("raw.safetensors");
+
+    let run = |name: &str, denoiser: &Path, adapter: Option<&Path>| {
+        let mut cfg = config(&out, dataset.clone(), 3);
+        cfg.output.dir = out.0.join(name);
+        cfg.compute.quant = Quant::Int4;
+        cfg.model.denoiser = Some(denoiser.to_path_buf());
+        cfg.model.training_adapter = adapter.map(Path::to_path_buf);
+        let mut losses = Vec::new();
+        let mut merges = 0;
+        DiffusionTrainer
+            .train(&cfg, &mut |event| match event {
+                TrainEvent::Step { loss, .. } => losses.push(loss),
+                TrainEvent::Phase {
+                    name: PhaseName::Merge,
+                    ..
+                } => merges += 1,
+                _ => {}
+            })
+            .unwrap_or_else(|err| panic!("{name}: {err:#}"));
+        (losses, merges)
+    };
+
+    let (with_adapter, merges) = run("adapter", &raw, Some(&adapter));
+    let (on_merged, _) = run("merged", &merged, None);
+    let (without, _) = run("without", &raw, None);
+    assert_eq!(merges, 1, "the merge is reported as a phase");
+    assert_eq!(with_adapter.len(), 3);
+    assert_eq!(with_adapter, on_merged);
+    assert_ne!(with_adapter, without);
 }

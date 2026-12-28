@@ -241,11 +241,10 @@ doesn't need (it never samples during training). The trained LoRA still
 deploys on **plain** turbo, exactly as ai-toolkit inverts the merge before
 export. Golden-pinned against a numpy merge reference on a tiny fixture, with
 a producer-contract read test (real `diffusion_model.*` keys → real sites,
-loud on any unmatched key). It needs a full-precision base — rejected with
-`compute.quant`; the quant-path merge (into the f32 transient in
-`load_quant_module`) is an **untracked** follow-up
-([#83](https://github.com/laurigates/loractl/issues/83), which originally
-carried it, is closed), which the eventual int4 real-turbo run will want.
+loud on any unmatched key). With `compute.quant` the merge goes into the
+f32 transient in `load_quant_module`, before each weight is quantized (added
+2026-12-27; the first real int4 Turbo run, 2026-12-28, is recorded in the
+[roadmap](../roadmap.md)).
 Dynamic resolution-based timestep-shift parity
 ([#84](https://github.com/laurigates/loractl/issues/84)) has since landed as
 `flow.shift_mode: resolution` — per-batch `exp(μ(gh·gw))` with Krea 2's

@@ -223,7 +223,7 @@ client may key on it:
 | `dataset` | Reading the prepared cache back, then the example / bucket / batch summary for the run. |
 | `load` | A checkpoint load: the VAE, the text encoder, the MMDiT. `detail` names the component and, when readable, its size. |
 | `quantize` | Building and streaming the int8/int4 frozen-base skeleton. Countable: one report per base-linear site (261 on the real Krea 2 denoiser). |
-| `merge` | Folding an optional training adapter into the frozen base before LoRA injection. |
+| `merge` | Folding an optional training adapter into the frozen base before LoRA injection. With `compute.quant` it comes before `quantize`: the adapter is read then, and merged as each site is quantized. |
 | `inject` | Building the LoRA adapter set across the matched injectable sites. |
 
 Three properties a client should rely on, all pinned by tests:

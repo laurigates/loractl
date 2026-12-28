@@ -25,8 +25,8 @@ model:
   # training_adapter: for Krea-2-Turbo (variant: krea2-turbo) only — an optional
   #   assistant LoRA (ostris/krea2_turbo_training_adapter) merged into the frozen
   #   base at load (`W += (alpha/rank)·B·A`), ai-toolkit's distillation-aware
-  #   turbo recipe. The trained adapter still deploys on plain turbo. Needs a
-  #   full-precision base — incompatible with compute.quant. See issue #83.
+  #   turbo recipe. The trained adapter still deploys on plain turbo. Works
+  #   with compute.quant too: each weight is merged before it is quantized.
   # training_adapter: diffusion_models/krea2/krea2_turbo_training_adapter.safetensors
 
 dataset:
