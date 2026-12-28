@@ -165,7 +165,7 @@ break the byte-for-byte golden strings and a GUI can timestamp on receipt.
 |---|---|
 | `GET /runs` (run listing) | The first multi-run GUI view |
 | `GET /runs/{id}` (status) | Not expected — replay-from-start makes the stream the status; revisit only if replay cost ever matters |
-| `DELETE /runs/{id}` (cancel) | Needs a core cancellation hook first — `Trainer::train` has no way to be interrupted; wrong milestone to change that contract |
+| `DELETE /runs/{id}` (cancel) | Needs a core cancellation hook first — `Trainer::train` has no way to be interrupted; wrong milestone to change that contract — **revived and landed** (#297): core has a `StopSignal`, a run ends between steps with a checkpoint and a `stopped` event, and `DELETE /runs/{id}` raises the signal; semantics in `docs/api/events.md` |
 | CORS | The first browser-origin GUI (a non-localhost `Origin`) |
 | Auth / TLS | The first non-localhost bind (`LORACTL_API_ADDR` beyond 127.0.0.1) — **auth revived and landed** (#62): optional `LORACTL_API_TOKEN` bearer gate on every route, and a non-loopback bind without a token refuses to start. TLS remains cut — front with a reverse proxy for genuinely remote use |
 | History eviction / persistence | A long-lived server deployment — today history is process-local (dev tool; restart clears it) — **eviction revived and landed** (#36): the registry retains at most `run_retention` *completed* runs (default 32, `LORACTL_RUN_RETENTION`; in-flight runs are never evicted) — `loractl-api/src/state.rs::complete_run`, semantics in `docs/api/events.md`. Persistence remains cut |
@@ -223,8 +223,9 @@ replay also deletes the need for a status endpoint.
   Run *count* is bounded — the registry retains at most `run_retention`
   completed runs (default 32, #36). Persistence is still cut: everything is
   process-local, and restart clears it.
-- A POSTed run commits a blocking-pool thread to completion — there is no
-  cancellation until core grows a cancellation hook.
+- A POSTed run commits a blocking-pool thread until it ends. Stopping it
+  (`DELETE /runs/{id}`, #297) takes effect between steps, so a trainer stuck
+  inside one still holds the thread.
 - `loractl-api` adds axum/tokio to the workspace's dependency tree (the CLI
   path is unaffected; the API crate is a separate binary).
 
@@ -237,7 +238,7 @@ replay also deletes the need for a status endpoint.
   reshape; `crates/loractl-core/tests/event_json.rs` — the byte-for-byte
   golden.
 - `crates/loractl-api/src/state.rs` — history, watch wake, supervisor,
-  `failed` event; `crates/loractl-api/src/routes.rs` — the two handlers and
+  `failed` event; `crates/loractl-api/src/routes.rs` — the handlers and
   SSE framing; `crates/loractl-api/tests/api.rs` — the 11 offline
   integration tests.
 - `docs/adrs/0001-first-real-target-model.md`,

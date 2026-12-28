@@ -17,12 +17,13 @@ use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
 use loractl_core::history::RUN_HISTORY_KEY;
 use loractl_core::metadata::rfc3339_utc;
 use loractl_core::{
-    BackendKind, Precision, Quant, RunRecord, TaskKind, TrainConfig, TrainEvent, Trainer,
-    read_history, select_trainer,
+    BackendKind, Precision, Quant, RunOutcome, RunRecord, StopSignal, TaskKind, TrainConfig,
+    TrainEvent, Trainer, is_builtin_demo_base, read_history, select_trainer,
 };
 use sentry::integrations::tracing::{BreadcrumbLayer, ErrorLayer, SpanLayer};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 use std::time::Duration;
 use tracing::Level;
 use tracing_subscriber::Layer;
@@ -527,9 +528,9 @@ pub fn parse() -> Cli {
 }
 
 /// Dispatch a parsed command line. Called by `main`.
-pub fn run(cli: Cli) -> Result<()> {
+pub fn run(cli: Cli) -> Result<ExitCode> {
     match cli.command {
-        Command::Train(cmd) => train(cmd),
+        Command::Train(cmd) => return train(cmd),
         Command::Captions(CaptionsCommand::Check {
             dataset,
             trigger_words,
@@ -551,6 +552,7 @@ pub fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
     }
+    .map(|()| ExitCode::SUCCESS)
 }
 
 fn captions_draft(
@@ -1051,33 +1053,89 @@ fn render_event(bar: &ProgressBar, phase_log: &mut PhaseLog, event: TrainEvent) 
         TrainEvent::Warning { message } => {
             bar.suspend(|| tracing::warn!("{message}"));
         }
+        TrainEvent::Stopped { step, .. } => {
+            bar.abandon_with_message(format!("stopped after step {step}"));
+        }
         TrainEvent::Finished { adapter_path } => {
             bar.finish_with_message(format!("done → {}", adapter_path.display()));
         }
     }
 }
 
-fn train(cmd: TrainCmd) -> Result<()> {
+/// The conventional exit code of a process ended by SIGINT (128 + 2).
+const INTERRUPTED: u8 = 130;
+
+fn train(cmd: TrainCmd) -> Result<ExitCode> {
     let config = resolve_config(&cmd)?;
 
     std::fs::create_dir_all(&config.output.dir)
         .with_context(|| format!("creating output dir {}", config.output.dir.display()))?;
 
     let bar = build_progress_bar(config.steps, ProgressDrawTarget::stderr());
+    let stop = StopSignal::new();
+    stop_on_ctrl_c(stop.clone(), bar.clone())?;
 
     // The trainer factory — the constructor seam the load-bearing invariant
     // protects. Routing on `model.base` lives in core (`select_trainer`) so
     // the CLI and the API cannot drift apart.
     let mut trainer = select_trainer(&config);
-    let adapter = run_with(trainer.as_mut(), &config, &bar)?;
+    match run_with(trainer.as_mut(), &config, &stop, &bar)? {
+        RunOutcome::Finished(adapter) => {
+            println!("adapter: {}", adapter.display());
+            Ok(ExitCode::SUCCESS)
+        }
+        RunOutcome::Stopped { step, checkpoint } => {
+            // stderr: stdout is reserved for `adapter: <path>`.
+            eprintln!(
+                "{}",
+                stopped_message(
+                    step,
+                    checkpoint.as_deref(),
+                    !is_builtin_demo_base(&config.model.base)
+                )
+            );
+            Ok(ExitCode::from(INTERRUPTED))
+        }
+    }
+}
 
-    println!("adapter: {}", adapter.display());
-    Ok(())
+/// The first Ctrl-C asks the run to stop after its current step; the second
+/// ends the process at once.
+fn stop_on_ctrl_c(stop: StopSignal, bar: ProgressBar) -> Result<()> {
+    ctrlc::set_handler(move || {
+        if !stop.request() {
+            std::process::exit(INTERRUPTED.into());
+        }
+        bar.suspend(|| {
+            eprintln!("stopping after the current step; press Ctrl-C again to quit without saving")
+        });
+    })
+    .context("installing the Ctrl-C handler")
+}
+
+/// What a stopped run leaves behind and, when its trainer can resume, how to
+/// continue it.
+fn stopped_message(step: u64, checkpoint: Option<&Path>, resumable: bool) -> String {
+    let Some(path) = checkpoint else {
+        return "stopped before the weights changed; nothing was saved".into();
+    };
+    let path = path.display();
+    let saved = format!("stopped after step {step}; saved {path}");
+    if resumable {
+        format!("{saved}\nTo continue, run the same command with `--resume {path}`.")
+    } else {
+        saved
+    }
 }
 
 /// Run `trainer` and render its events. Split from [`train`] so a test can
 /// drive the renderers with a trainer `select_trainer` never returns.
-fn run_with(trainer: &mut dyn Trainer, config: &TrainConfig, bar: &ProgressBar) -> Result<PathBuf> {
+fn run_with(
+    trainer: &mut dyn Trainer,
+    config: &TrainConfig,
+    stop: &StopSignal,
+    bar: &ProgressBar,
+) -> Result<RunOutcome> {
     // Scrollback throttle for `Phase`, kept across the whole run — see
     // `PhaseLog`. Only the transient bar message is updated per event.
     let mut phase_log = PhaseLog::default();
@@ -1089,7 +1147,7 @@ fn run_with(trainer: &mut dyn Trainer, config: &TrainConfig, bar: &ProgressBar) 
     #[cfg(feature = "plot")]
     let mut curve = crate::plot::CurveRecorder::new(config);
 
-    let result = trainer.train(config, &mut |event| {
+    let result = trainer.run(config, stop, &mut |event| {
         // Observe before `render_event` consumes the event.
         #[cfg(feature = "plot")]
         curve.observe(&event);
@@ -1098,7 +1156,7 @@ fn run_with(trainer: &mut dyn Trainer, config: &TrainConfig, bar: &ProgressBar) 
 
     // After the trainer returns, not from the callback: the progress bar has
     // finished, so the recorder's `tracing` lines cannot tear a live bar. Also
-    // on a failed run, which has no curve but may have step-log problems.
+    // on a failed or stopped run, which has no curve but may have step-log problems.
     #[cfg(feature = "plot")]
     curve.finish();
 
@@ -2111,6 +2169,19 @@ mod tests {
         });
     }
 
+    #[test]
+    fn a_stopped_run_says_how_to_continue_only_when_it_can() {
+        let path = Path::new("out/checkpoint-7.safetensors");
+        let resumable = stopped_message(7, Some(path), true);
+        assert!(resumable.contains("after step 7"), "{resumable}");
+        assert!(
+            resumable.contains("`--resume out/checkpoint-7.safetensors`"),
+            "{resumable}"
+        );
+        assert!(!stopped_message(7, Some(path), false).contains("--resume"));
+        assert!(stopped_message(0, None, true).contains("nothing was saved"));
+    }
+
     /// `run_with` driven by trainers `select_trainer` never returns, so the
     /// `plot` renderer's wiring is tested without the real training loop. The
     /// binary-level half is `tests/plot_wiring.rs`.
@@ -2160,11 +2231,12 @@ mod tests {
         }
 
         impl Trainer for Scripted {
-            fn train(
+            fn run(
                 &mut self,
                 config: &TrainConfig,
+                _: &StopSignal,
                 sink: &mut dyn FnMut(TrainEvent),
-            ) -> Result<PathBuf> {
+            ) -> Result<RunOutcome> {
                 for step in self.steps.clone() {
                     sink(TrainEvent::Step {
                         step,
@@ -2177,16 +2249,21 @@ mod tests {
                 sink(TrainEvent::Finished {
                     adapter_path: adapter_path.clone(),
                 });
-                Ok(adapter_path)
+                Ok(RunOutcome::Finished(adapter_path))
             }
         }
 
         #[test]
         fn a_finished_run_writes_the_curve_beside_the_returned_adapter() {
             let out = OutDir::new("finished");
-            let adapter = run_with(&mut MockTrainer, &out.config(), &ProgressBar::hidden())
-                .expect("mock run");
-            assert_eq!(adapter, out.0.join("run.safetensors"));
+            let adapter = run_with(
+                &mut MockTrainer,
+                &out.config(),
+                &StopSignal::new(),
+                &ProgressBar::hidden(),
+            )
+            .expect("mock run");
+            assert_eq!(adapter, RunOutcome::Finished(out.0.join("run.safetensors")));
             assert!(out.0.join("run.curve.png").is_file());
         }
 
@@ -2197,11 +2274,32 @@ mod tests {
                 steps: 1..=2,
                 fail: true,
             };
-            let err = run_with(&mut trainer, &out.config(), &ProgressBar::hidden())
-                .expect_err("the trainer's error must propagate");
+            let err = run_with(
+                &mut trainer,
+                &out.config(),
+                &StopSignal::new(),
+                &ProgressBar::hidden(),
+            )
+            .expect_err("the trainer's error must propagate");
             assert!(err.to_string().contains("scripted failure"), "{err:#}");
             assert!(!out.0.join("run.curve.png").exists());
             assert_eq!(out.logged_steps(), [1, 2]);
+        }
+
+        #[test]
+        fn a_stopped_run_writes_no_curve() {
+            let out = OutDir::new("stopped");
+            let stop = StopSignal::new();
+            stop.request();
+            let outcome = run_with(
+                &mut MockTrainer,
+                &out.config(),
+                &stop,
+                &ProgressBar::hidden(),
+            )
+            .expect("mock run");
+            assert!(matches!(outcome, RunOutcome::Stopped { .. }));
+            assert!(!out.0.join("run.curve.png").exists());
         }
 
         #[test]
@@ -2209,7 +2307,13 @@ mod tests {
             let out = OutDir::new("resumed");
             for steps in [1..=4, 5..=6] {
                 let mut trainer = Scripted { steps, fail: false };
-                run_with(&mut trainer, &out.config(), &ProgressBar::hidden()).expect("run");
+                run_with(
+                    &mut trainer,
+                    &out.config(),
+                    &StopSignal::new(),
+                    &ProgressBar::hidden(),
+                )
+                .expect("run");
             }
             assert_eq!(out.logged_steps(), [1, 2, 3, 4, 5, 6]);
         }

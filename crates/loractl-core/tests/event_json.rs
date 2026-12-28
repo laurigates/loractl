@@ -61,6 +61,20 @@ fn train_event_wire_shapes() {
             r#"{"type":"warning","message":"lr clipped"}"#,
         ),
         (
+            TrainEvent::Stopped {
+                step: 420,
+                checkpoint: Some(PathBuf::from("output/checkpoint-420.safetensors")),
+            },
+            r#"{"type":"stopped","step":420,"checkpoint":"output/checkpoint-420.safetensors"}"#,
+        ),
+        (
+            TrainEvent::Stopped {
+                step: 0,
+                checkpoint: None,
+            },
+            r#"{"type":"stopped","step":0,"checkpoint":null}"#,
+        ),
+        (
             TrainEvent::Finished {
                 adapter_path: PathBuf::from("output/lora.safetensors"),
             },
