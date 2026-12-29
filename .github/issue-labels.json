@@ -1,0 +1,46 @@
+{
+  "$comment": "Label taxonomy read by .github/workflows/issue-labels.yml (git-plugin/scripts/issue-labels.py in laurigates/claude-plugins). area entries own their label's colour and description; core entries replace the script's built-in globs key by key.",
+  "area": {
+    "core": {
+      "description": "loractl-core: pipeline, models, dataset, trainers",
+      "color": "0e8a16",
+      "paths": ["crates/loractl-core/**"],
+      "scopes": ["trainer", "dataset", "config"]
+    },
+    "cli": {
+      "description": "loractl binary: arguments, config layering, rendering",
+      "color": "0e8a16",
+      "paths": ["crates/loractl-cli/**"]
+    },
+    "api": {
+      "description": "loractl-api: HTTP/SSE server and its wire contract",
+      "color": "0e8a16",
+      "paths": ["crates/loractl-api/**", "docs/api/**"]
+    },
+    "bench": {
+      "description": "Benchmarks and measurement primitives",
+      "color": "0e8a16",
+      "paths": ["crates/loractl-bench/**"]
+    },
+    "gpu": {
+      "description": "GPU CI, hosting and hardware checks",
+      "color": "0e8a16",
+      "paths": [".github/workflows/gpu.yml", "docs/gpu-hosting/**"],
+      "scopes": ["gpu-hosting"]
+    }
+  },
+  "core": {
+    "ci": {
+      "paths": [".github/**", "renovate.json", "release-please-config.json", "dist-workspace.toml"],
+      "scopes": ["release"]
+    },
+    "agent": {
+      "paths": [".claude/**", ".mcp.json", "CLAUDE.md"],
+      "scopes": ["claude", "rules", "mcp"]
+    },
+    "docs": {
+      "paths": ["docs/**", "hubs/**"],
+      "scopes": ["adr", "adrs", "blueprint"]
+    }
+  }
+}
