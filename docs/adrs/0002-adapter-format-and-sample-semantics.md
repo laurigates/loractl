@@ -144,6 +144,11 @@ prediction/logits evolve as training progresses across the successive
 "validation sample," and it would be lost if each sample used a different
 random input.
 
+*Addendum (2026-12, #221):* the Krea 2 trainer writes images instead,
+`sample-{step}.png`, under the same rule of one fixed input per run. The prompts
+and settings come from the config's `sample` section, and `loractl sample` still
+reads synthetic adapters only.
+
 ## Alternatives Considered
 
 **Keep the M2 `.mpk` full-model checkpoint.** Rejected outright — issue #3

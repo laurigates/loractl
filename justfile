@@ -647,6 +647,12 @@ qwen3vl-real-reference:
 mmdit-reference:
     uv run reference/mmdit_reference.py --out crates/loractl-core/tests/fixtures
 
+# Regenerate the checked-in Krea 2 sampler golden from the tiny MMDiT weights
+# (downloads krea-ai/krea-2's sampling.py at a pinned commit; torch via uv).
+[group('maintenance')]
+krea2-sample-reference:
+    uv run reference/krea2_sample_reference.py
+
 # Download krea/Krea-2-Raw's raw.safetensors (26.3 GB, kept for M14) +
 # generate the (uncommitted) depth-truncated real-width fixture + golden.
 [group('maintenance')]

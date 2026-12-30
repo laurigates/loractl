@@ -52,7 +52,8 @@
 Ctrl-C ends a run after the step in progress, saves `checkpoint-N.safetensors`
 and exits with code 130. The message names the file and the `--resume` option
 that continues from it. A model load is not interrupted, so stopping can take a
-while before step 1. A second Ctrl-C quits at once without saving.
+while before step 1. A sample image being rendered is abandoned, and one more
+step may run after it. A second Ctrl-C quits at once without saving.
 
 ## Extending or resuming a run
 
@@ -156,7 +157,8 @@ adapter. Because `LoraMlp` is a synthetic classifier with no tokenizer, a
 prompt is hashed into a seed that deterministically derives the input — an
 honest, reproducible effect, distinct from text generation (the CLI prints this
 framing). Setting `output.sample_every: N` writes periodic validation samples
-during training. Design and trade-offs:
+during training: a JSON file from the synthetic trainer, and
+[images](configuration.md#sample-images) from a Krea 2 run. Design and trade-offs:
 [ADR-0002](adrs/0002-adapter-format-and-sample-semantics.md).
 
 ```sh

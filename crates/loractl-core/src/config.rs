@@ -5,6 +5,7 @@
 //! fields (e.g. a `--lr` flag), but the config — not code paths — is the
 //! source of truth for what a run does.
 
+use crate::dataset::BUCKET_ALIGN;
 pub use crate::schedule::{ScheduleConfig, ScheduleKind};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -66,6 +67,11 @@ pub struct TrainConfig {
     #[serde(default)]
     pub flow: FlowConfig,
 
+    /// What the preview images of a Krea 2 run show and how they are sampled
+    /// (#221). [`OutputConfig::sample_every`] switches them on.
+    #[serde(default)]
+    pub sample: SampleConfig,
+
     /// Author-supplied provenance embedded in the exported LoRA's
     /// safetensors `__metadata__` header (trigger words, title, license, …).
     /// Everything a *run* already knows — rank, alpha, lr, steps, buckets,
@@ -84,7 +90,7 @@ impl TrainConfig {
     /// is still an error. Pinned to the struct by a test.
     pub const TOP_LEVEL_KEYS: &[&str] = &[
         "steps", "seed", "task", "model", "lora", "dataset", "optim", "output", "resume",
-        "compute", "flow", "metadata",
+        "compute", "flow", "sample", "metadata",
     ];
 
     /// Whether a `LORACTL_`-stripped env key (`optim__lr` before figment's
@@ -112,6 +118,7 @@ impl TrainConfig {
         self.optim.validate(self.steps)?;
         self.dataset.validate()?;
         self.lora.validate()?;
+        self.sample.validate()?;
         if self.task == TaskKind::FlowMatching {
             self.flow.validate()?;
         }
@@ -163,6 +170,7 @@ impl Default for TrainConfig {
             resume: ResumeConfig::default(),
             compute: ComputeConfig::default(),
             flow: FlowConfig::default(),
+            sample: SampleConfig::default(),
             metadata: MetadataConfig::default(),
         }
     }
@@ -795,7 +803,10 @@ pub struct OutputConfig {
     /// trainer also writes one for the final step, whatever N is, so extending
     /// the run does not lose it.
     pub checkpoint_every: u64,
-    /// Write a validation sample every N steps (0 = disabled).
+    /// Write a validation sample every N steps (0 = disabled): preview images
+    /// of [`TrainConfig::sample`]'s prompts from a Krea 2 run, a JSON file from
+    /// the synthetic one. A Krea 2 run also samples before its first step and
+    /// after its last.
     pub sample_every: u64,
 }
 
@@ -807,6 +818,62 @@ impl Default for OutputConfig {
             checkpoint_every: 250,
             sample_every: 0,
         }
+    }
+}
+
+/// The preview images a Krea 2 run writes while it trains (#221).
+///
+/// Every preview uses the same prompts, seed and settings, so two images of one
+/// prompt differ only by what the adapter learned between them. Settings left
+/// out follow [`ModelConfig::variant`] the way Krea's own `inference.py` does.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SampleConfig {
+    /// One image per prompt. Required when `output.sample_every` is above 0.
+    pub prompts: Vec<String>,
+    /// What guidance steers away from. Unused at `guidance: 0`.
+    pub negative_prompt: String,
+    /// Image width in pixels, a multiple of [`BUCKET_ALIGN`]. Defaults to
+    /// `dataset.resolution`, rounded down to one.
+    pub width: Option<u32>,
+    /// Image height in pixels. Same rule and default as `width`.
+    pub height: Option<u32>,
+    /// Denoising steps. Defaults to 28, or 8 for `krea2-turbo`.
+    pub steps: Option<u32>,
+    /// Guidance strength as Krea defines it: `v = cond + guidance · (cond −
+    /// uncond)`, so 0 is off and ComfyUI's CFG is this plus 1. Any other value
+    /// runs the denoiser twice per step. Defaults to 4.5, or 0 for
+    /// `krea2-turbo`.
+    pub guidance: Option<f64>,
+    /// Seed of the starting noise; prompt `i`, counted from 0, uses `seed + i`.
+    /// Defaults to the run's `seed`.
+    pub seed: Option<u64>,
+}
+
+impl SampleConfig {
+    /// Reject a size, step count or guidance that cannot be sampled, and a
+    /// blank prompt.
+    pub fn validate(&self) -> anyhow::Result<()> {
+        for (key, side) in [("width", self.width), ("height", self.height)] {
+            if let Some(side) = side
+                && (side == 0 || !side.is_multiple_of(BUCKET_ALIGN))
+            {
+                anyhow::bail!("sample.{key} = {side} must be a multiple of {BUCKET_ALIGN} above 0");
+            }
+        }
+        if self.steps == Some(0) {
+            anyhow::bail!("sample.steps = 0 must be at least 1");
+        }
+        if let Some(guidance) = self.guidance {
+            require_finite("sample.guidance", guidance)?;
+            if guidance < 0.0 {
+                anyhow::bail!("sample.guidance = {guidance} must not be negative (0 disables it)");
+            }
+        }
+        if let Some(i) = self.prompts.iter().position(|p| p.trim().is_empty()) {
+            anyhow::bail!("sample.prompts[{i}] is empty");
+        }
+        Ok(())
     }
 }
 

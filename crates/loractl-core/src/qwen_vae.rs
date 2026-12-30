@@ -58,7 +58,7 @@ use burn::nn::PaddingConfig2d;
 use burn::nn::conv::{Conv2d, Conv2dConfig};
 use burn::tensor::Device;
 use burn::tensor::activation::{silu, softmax};
-use burn::tensor::module::{conv3d, interpolate};
+use burn::tensor::module::{conv2d, conv3d, interpolate};
 use burn::tensor::ops::{ConvOptions, InterpolateMode, InterpolateOptions, PadMode};
 use burn::tensor::{Tensor, TensorData};
 
@@ -183,6 +183,21 @@ impl CausalConv3d {
     /// Causal forward: `[b, c, t, h, w]` → `[b, c', t', h', w']`.
     pub fn forward(&self, x: Tensor<5>) -> Tensor<5> {
         let [pt, ph, pw] = self.padding;
+        let kernel_t = self.weight.dims()[2];
+        // One frame against a kernel that only reaches into the past: every
+        // slice of the kernel but the last meets the zero padding. The 2-D
+        // convolution with that last slice gives the same values, and on the CPU
+        // backend it is about ten times as fast as the 3-D one.
+        if x.dims()[2] == 1 && kernel_t == 2 * pt + 1 {
+            let kernel = self.weight.val().narrow(2, kernel_t - 1, 1);
+            return conv2d(
+                x.squeeze_dim::<4>(2),
+                kernel.squeeze_dim::<4>(2),
+                Some(self.bias.val()),
+                ConvOptions::new([self.stride[1], self.stride[2]], [ph, pw], [1, 1], 1),
+            )
+            .unsqueeze_dim(2);
+        }
         let x = if pt + ph + pw > 0 {
             // Causality: the whole temporal budget (2·pt) goes on the left
             // (the "past"); nothing on the right (the "future"). Spatial
@@ -1041,6 +1056,40 @@ impl QwenVae {
             after_conv_in,
             after_mid,
             image,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::compute::cpu_device;
+    use burn::tensor::Distribution;
+
+    /// A lone frame takes the 2-D path. Two copies of the padding in front of it
+    /// force the 3-D one, whose last output frame must be the same.
+    #[test]
+    fn one_frame_convolves_the_same_in_2d_and_3d() {
+        let device = cpu_device();
+        for (kernel, stride, padding) in [
+            ([3, 3, 3], [1, 1, 1], [1, 1, 1]),
+            ([1, 1, 1], [1, 1, 1], [0, 0, 0]),
+        ] {
+            let random = |shape| Tensor::<5>::random(shape, Distribution::Default, &device);
+            let conv = CausalConv3d {
+                weight: Param::from_tensor(random([6, 4, kernel[0], kernel[1], kernel[2]])),
+                bias: Param::from_tensor(Tensor::random([6], Distribution::Default, &device)),
+                stride,
+                padding,
+            };
+            let frame = random([2, 4, 1, 8, 10]);
+            let zeros = Tensor::zeros([2, 4, 2, 8, 10], &device);
+            let long = conv.forward(crate::compute::cat(vec![zeros, frame.clone()], 2));
+            let last = long.dims()[2] - 1;
+            conv.forward(frame).into_data().assert_approx_eq::<f32>(
+                &long.narrow(2, last, 1).into_data(),
+                burn::tensor::Tolerance::default(),
+            );
         }
     }
 }

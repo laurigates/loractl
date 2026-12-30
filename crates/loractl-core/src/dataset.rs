@@ -54,6 +54,7 @@
 //! {file_name}.{w}x{h}.{hash}.{fingerprint}.latent.safetensors  "latent"        [1, z, h', w']
 //! {stem}.{hash}.{fingerprint}.cond.safetensors                 "conditioning"  [1, s, n, d]
 //!                                                              "mask"          [1, s] (f32 0/1)
+//! {hash}.{fingerprint}.sample.safetensors                      the same, for a preview prompt
 //! ```
 //!
 //! So an image or caption edited *in place* misses and is re-encoded, and
@@ -1789,6 +1790,53 @@ fn write_conditioning(
         ],
     )?;
     Ok(shapes)
+}
+
+/// The cached conditioning of a preview prompt.
+///
+/// Its file ends in `.sample.safetensors`: no caption reads one, and
+/// [`prune_cache`] leaves them alone because it cannot tell which prompts a
+/// config still names.
+pub(crate) struct SampleConditioning {
+    path: PathBuf,
+    cond_shape: [usize; 4],
+    mask_shape: [usize; 2],
+}
+
+impl SampleConditioning {
+    /// Find `prompt` in the dataset's cache, or `encode` it into there.
+    pub(crate) fn prepare(
+        dataset_dir: &Path,
+        fingerprint: &str,
+        prompt: &str,
+        encode: impl FnOnce(&str) -> Result<(Tensor<4>, Tensor<2, Int>)>,
+    ) -> Result<Self> {
+        let prompt = prompt.trim();
+        let cache = DatasetCache::new(dataset_dir, fingerprint)?;
+        let path = cache.dir.join(format!(
+            "{}.{}.sample.safetensors",
+            caption_hash(prompt),
+            cache.fingerprint
+        ));
+        let (cond_shape, mask_shape) = match cached_cond_shapes(&path)? {
+            Some(shapes) => shapes,
+            None => {
+                let encoded = encode(prompt)
+                    .with_context(|| format!("encoding the sample prompt {prompt:?}"))?;
+                write_conditioning(&cache, &path, encoded)?
+            }
+        };
+        Ok(Self {
+            path,
+            cond_shape,
+            mask_shape,
+        })
+    }
+
+    /// The stack `[1, s, n, d]` and its mask `[1, s]`.
+    pub(crate) fn load(&self, device: &Device) -> Result<(Tensor<4>, Tensor<2, Int>)> {
+        load_conditioning(&self.path, &self.cond_shape, &self.mask_shape, device)
+    }
 }
 
 /// Where one entry's latent comes from — the **single** hit/miss decision, made

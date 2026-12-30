@@ -80,9 +80,10 @@ pub enum TrainEvent {
 
     /// A validation sample was written to disk.
     Sample {
-        /// Step at which the validation sample was taken.
+        /// Step at which the validation sample was taken; 0 is before the first.
         step: u64,
-        /// Path of the sample JSON just written.
+        /// Path of the file just written: a PNG from the diffusion trainer, JSON
+        /// from the synthetic one.
         path: PathBuf,
     },
 

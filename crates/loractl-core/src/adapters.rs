@@ -70,19 +70,22 @@ impl LoraAdapters {
     /// Add this site's low-rank update to a base layer's output.
     ///
     /// `base_out` is the output the target `Linear` already produced from `x`;
-    /// `x` is that same input. If a delta targets `path`, the result is
-    /// `base_out + delta.forward(x)`; otherwise `base_out` is returned unchanged
-    /// (and `x` is dropped). This is the single call every injection site makes.
+    /// `x` is that same input. The result is `base_out` plus `delta.forward(x)`
+    /// for every delta that targets `path`; with none it is `base_out` unchanged.
+    /// [`build_adapters`] registers at most one per path, and the preview sampler
+    /// adds a second ([`crate::image_sample`]). This is the single call every
+    /// injection site makes.
     pub fn apply<const D: usize>(
         &self,
         path: &str,
         x: Tensor<D>,
         base_out: Tensor<D>,
     ) -> Tensor<D> {
-        match self.get(path) {
-            Some(delta) => base_out + delta.forward(x),
-            None => base_out,
-        }
+        self.targets
+            .iter()
+            .zip(&self.deltas)
+            .filter(|(target, _)| *target == path)
+            .fold(base_out, |out, (_, delta)| out + delta.forward(x.clone()))
     }
 }
 

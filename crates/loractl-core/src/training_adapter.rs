@@ -11,10 +11,10 @@
 //! `-1.0` only for preview sampling to restore true turbo weights
 //! (`krea2.py::load_training_adapter`).
 //!
-//! loractl does **not** sample during training, so only the one-time
-//! merge-at-load applies here — a much smaller port than ai-toolkit's live
-//! adapter machinery. For each targeted site the frozen base weight `W` is
-//! updated in place:
+//! loractl merges once, at load. A preview image cancels the merge with
+//! `TrainingAdapter::into_inverse` while it is being sampled
+//! ([`crate::image_sample`]). For each targeted site the frozen base weight `W`
+//! is updated in place:
 //!
 //! ```text
 //! W += (alpha / rank) · B · A
@@ -44,12 +44,14 @@
 //! before quantizing it. The result is what quantizing a pre-merged checkpoint
 //! gives.
 
+use crate::adapters::LoraAdapters;
 use crate::event::TrainEvent;
 use crate::fp8::WeightFile;
+use crate::lora::LoraDelta;
 use crate::mmdit::{BaseLinear, Mmdit};
 use anyhow::{Context, Result, bail};
 use burn::module::Param;
-use burn::nn::Linear;
+use burn::nn::{DropoutConfig, Linear};
 use burn::tensor::Device;
 use burn::tensor::{DType, Tensor};
 use regex::Regex;
@@ -246,6 +248,33 @@ impl TrainingAdapter {
             sites,
             scaling_known,
         })
+    }
+
+    /// The deltas that cancel a merge of this adapter: the same factors with the
+    /// scaling negated, for a forward to add at each site.
+    ///
+    /// A LoRA trained on Turbo with the adapter merged in is used on plain
+    /// Turbo, so a preview has to run without the adapter. Taking it out of the
+    /// weights instead would re-quantize an int8/int4 base for every preview.
+    pub(crate) fn into_inverse(self) -> LoraAdapters {
+        let factor = |weight: Tensor<2>| Linear {
+            weight: Param::from_tensor(weight).set_require_grad(false),
+            bias: None,
+        };
+        let (targets, deltas) = self
+            .sites
+            .into_iter()
+            .map(|site| {
+                let delta = LoraDelta {
+                    lora_a: factor(site.a),
+                    lora_b: factor(site.b),
+                    scaling: -site.scaling,
+                    dropout: DropoutConfig::new(0.0).init(),
+                };
+                (site.path, delta)
+            })
+            .unzip();
+        LoraAdapters { deltas, targets }
     }
 
     /// Number of parsed sites (targets present in the file).

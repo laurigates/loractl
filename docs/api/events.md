@@ -180,7 +180,8 @@ default); see [Lifecycle contract](#lifecycle-contract).
 
 `DELETE /runs/{id}` asks a run to stop. It returns `202` at once, and the run
 ends after the step in progress, or between two examples while the dataset is
-being encoded. A model load is not interrupted, so on a real model this can take
+being encoded. A sample image being rendered is abandoned, and one more step may
+run after it. A model load is not interrupted, so on a real model this can take
 minutes. Asking again while the run is still going is another `202`.
 
 The run's stream then ends with `stopped`:

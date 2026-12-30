@@ -203,6 +203,50 @@ The pipeline itself — bucket generation, the cache layout and its fingerprint
 keying, and the encode-once-per-example contract — is documented in
 [`crates/loractl-core/src/dataset.rs`](../crates/loractl-core/src/dataset.rs).
 
+## Sample images
+
+A Krea 2 run can render images from the adapter while it trains, so a run that
+overfits or never learns the subject shows before it ends:
+
+```yaml
+output:
+  sample_every: 100            # steps between previews; 0 (default) is off
+
+sample:
+  prompts:                     # one image each
+    - "a photo of sks dog on a beach"
+  # negative_prompt: ""        # used only with guidance
+  # width: 512                 # multiples of 16; default dataset.resolution
+  # height: 512
+  # steps: 28                  # default 28, or 8 for krea2-turbo
+  # guidance: 4.5              # default 4.5, or 0 (off) for krea2-turbo
+  # seed: 42                   # default: the run's seed; prompt i uses seed + i
+```
+
+The files are `sample-{step}.png` in `output.dir`, or `sample-{step}-{i}.png`
+with several prompts, counted from 0. A new run first writes step 0, the model
+without the LoRA, to compare the rest with. The last step is always sampled.
+
+- **Guidance is Krea's scale**: ComfyUI's CFG value is this plus 1, so
+  `guidance: 4.5` is CFG 5.5 and `guidance: 0` is CFG 1. Anything above 0 runs
+  the denoiser twice per step.
+- **Same noise every time.** Images of one prompt differ only by what the
+  adapter learned. The noise is not ComfyUI's, so the same seed gives another
+  picture there.
+- **Training is unaffected.** The losses and the adapter are the same with
+  previews on or off.
+- **Turbo with a training adapter** is previewed without that adapter, because
+  the LoRA is used without it.
+- **Time.** Training waits for each preview: `steps` denoiser passes (twice that
+  with guidance), then a decode on the CPU. The decode took 8 s at 256px, 35 s at
+  512px and 3 minutes at 1024px on four cloud CPU cores.
+- **GPU memory.** Denoising has no backward pass, but the text and image tokens
+  attend to each other all at once, so memory grows steeply with image size.
+  Step 0 runs before any training, so a size that does not fit fails there.
+- **Prompt cache.** Each prompt is encoded once and kept in the dataset's
+  `.loractl-cache/` (60 MiB each on Krea 2). `loractl cache prune` leaves these
+  alone; delete them with `rm <dataset>/.loractl-cache/*.sample.safetensors`.
+
 ## Compute backend
 
 An optional `compute:` block selects the backend and device at run time:
