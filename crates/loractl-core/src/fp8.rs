@@ -12,19 +12,22 @@
 //! float cast, `module.apply` — is the exact machinery
 //! `SafetensorsStore::apply_to` uses, reused by the trainer's fp8 load path.
 //!
-//! Memory: one `Arc<Mmap>` shared by every closure; each closure
-//! re-deserializes the (cheap, mmap-backed) header and materializes exactly
-//! one f32 tensor when the applier asks — mirroring burn-store's own lazy
-//! file path. Peak stays ≈ the resident module + one
-//! tensor (plus its lazy transpose copy inside `PyTorchToBurnAdapter`).
+//! Memory: one `Arc<Mmap>` shared by every closure; each closure holds the byte
+//! range of its tensor and materializes exactly one f32 tensor when the applier
+//! asks. Peak stays ≈ the resident module + one tensor (plus its lazy transpose
+//! copy inside `PyTorchToBurnAdapter`). The dequant splits one tensor across the
+//! rayon pool, all writing into that tensor's single buffer, so the thread count
+//! does not change the peak.
 
 use anyhow::{Context, Result, bail};
 use burn::tensor::{BoolStore, DType, TensorData};
 use burn_store::bridge;
 use burn_store::burn_pack::{Error as PackError, Tensor as PackTensor};
 use memmap2::Mmap;
+use rayon::prelude::*;
 use safetensors::{Dtype, SafeTensors};
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -323,11 +326,16 @@ pub(crate) fn load_fp8_snapshots_of(path: &Path, kind: WeightFile) -> Result<Vec
             continue;
         }
         if view.dtype() == Dtype::F8_E4M3 {
+            let scale_name = format!("{name}_scale");
+            let scale = st
+                .tensor(&scale_name)
+                .with_context(|| format!("reading '{scale_name}' from {}", path.display()))?;
             snapshots.push(dequant_snapshot(
                 Arc::clone(&mmap),
+                byte_range(&mmap, view.data()),
                 Arc::clone(&lut),
                 name.to_string(),
-                format!("{name}_scale"),
+                f32_values(scale.data()),
                 scale_kinds[name],
                 view.shape().to_vec(),
             ));
@@ -335,6 +343,7 @@ pub(crate) fn load_fp8_snapshots_of(path: &Path, kind: WeightFile) -> Result<Vec
             let dtype = map_dtype(view.dtype()).expect("unmapped dtypes errored in pass 1");
             snapshots.push(plain_snapshot(
                 Arc::clone(&mmap),
+                byte_range(&mmap, view.data()),
                 name.to_string(),
                 dtype,
                 view.shape().to_vec(),
@@ -378,6 +387,7 @@ pub(crate) fn load_plain_snapshots(path: &Path, kind: WeightFile) -> Result<Vec<
         };
         snapshots.push(plain_snapshot(
             Arc::clone(&mmap),
+            byte_range(&mmap, view.data()),
             name.to_string(),
             dtype,
             view.shape().to_vec(),
@@ -386,71 +396,94 @@ pub(crate) fn load_plain_snapshots(path: &Path, kind: WeightFile) -> Result<Vec<
     Ok(snapshots)
 }
 
+/// Where `data`, a slice of `mmap`, sits in it. A lazy closure keeps this range
+/// instead of parsing the header again.
+fn byte_range(mmap: &Mmap, data: &[u8]) -> Range<usize> {
+    let start = data.as_ptr() as usize - mmap.as_ptr() as usize;
+    start..start + data.len()
+}
+
+/// Decode little-endian f32 bytes.
+fn f32_values(bytes: &[u8]) -> Vec<f32> {
+    bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| f32::from_le_bytes(*c))
+        .collect()
+}
+
+/// Elements one rayon task dequantizes at a minimum.
+const DEQUANT_TASK_LEN: usize = 1 << 16;
+
+/// `LUT[byte] * scale` over a whole weight, split across the rayon pool.
+///
+/// Every element is one multiplication of the same two operands whatever the
+/// split, so the result does not depend on the thread count.
+fn dequantize(bytes: &[u8], scale: &[f32], kind: ScaleKind, lut: &[f32; 256]) -> Vec<f32> {
+    let mut out = vec![0f32; bytes.len()];
+    let fill = |out: &mut [f32], bytes: &[u8], scale: f32| {
+        for (o, &b) in out.iter_mut().zip(bytes) {
+            *o = lut[b as usize] * scale;
+        }
+    };
+    match kind {
+        ScaleKind::Scalar => out
+            .par_chunks_mut(DEQUANT_TASK_LEN)
+            .zip(bytes.par_chunks(DEQUANT_TASK_LEN))
+            .for_each(|(out, bytes)| fill(out, bytes, scale[0])),
+        ScaleKind::PerChannel => {
+            // Row-major [out, in, …]: `scale.len()` == out_features rows of
+            // `row` contiguous elements each. `max(1)`: a weight with a zero
+            // inner dim has no elements, and a chunk size of 0 panics.
+            let row = (bytes.len() / scale.len()).max(1);
+            out.par_chunks_mut(row)
+                .zip(bytes.par_chunks(row))
+                .zip(scale)
+                .with_min_len(DEQUANT_TASK_LEN.div_ceil(row))
+                .for_each(|((out, bytes), &scale)| fill(out, bytes, scale));
+        }
+    }
+    out
+}
+
 /// One lazily-dequantizing snapshot: materializes `LUT[byte] * scale` as f32
 /// only when the applier calls `to_data()`.
 fn dequant_snapshot(
     mmap: Arc<Mmap>,
+    range: Range<usize>,
     lut: Arc<[f32; 256]>,
     name: String,
-    scale_name: String,
+    scale: Vec<f32>,
     kind: ScaleKind,
     shape: Vec<usize>,
 ) -> PackTensor {
-    let key = name.clone();
     let data_shape = shape.clone();
     let data_fn = move || -> Result<TensorData, PackError> {
-        let st = SafeTensors::deserialize(&mmap)
-            .map_err(|e| PackError::IoError(format!("re-parsing safetensors header: {e}")))?;
-        let w = st.tensor(&name).map_err(|e| {
-            PackError::ValidationError(format!("fp8 tensor '{name}' not found: {e}"))
-        })?;
-        let s = st.tensor(&scale_name).map_err(|e| {
-            PackError::ValidationError(format!("scale tensor '{scale_name}' not found: {e}"))
-        })?;
-        let scale: Vec<f32> = s
-            .data()
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-            .collect();
-        let bytes = w.data();
-        let out: Vec<f32> = match kind {
-            ScaleKind::Scalar => bytes.iter().map(|&b| lut[b as usize] * scale[0]).collect(),
-            ScaleKind::PerChannel => {
-                // Row-major [out, in, …]: `scale.len()` == out_features rows
-                // of `row` contiguous elements each.
-                let row = bytes.len() / scale.len();
-                bytes
-                    .iter()
-                    .enumerate()
-                    .map(|(i, &b)| lut[b as usize] * scale[i / row])
-                    .collect()
-            }
-        };
+        let out = dequantize(&mmap[range.clone()], &scale, kind, &lut);
         Ok(TensorData::new(out, data_shape.clone()))
     };
-    bridge::deferred(key, DType::F32, shape.into(), None, data_fn)
+    bridge::deferred(name, DType::F32, shape.into(), None, data_fn)
 }
 
 /// The non-fp8 passthrough: a lazy byte-copy snapshot, byte-for-byte the
 /// shape of burn-store's own lazy-file closure.
-fn plain_snapshot(mmap: Arc<Mmap>, name: String, dtype: DType, shape: Vec<usize>) -> PackTensor {
-    let key = name.clone();
+fn plain_snapshot(
+    mmap: Arc<Mmap>,
+    range: Range<usize>,
+    name: String,
+    dtype: DType,
+    shape: Vec<usize>,
+) -> PackTensor {
     let data_shape = shape.clone();
     let data_fn = move || -> Result<TensorData, PackError> {
-        let st = SafeTensors::deserialize(&mmap)
-            .map_err(|e| PackError::IoError(format!("re-parsing safetensors header: {e}")))?;
-        let t = st
-            .tensor(&name)
-            .map_err(|e| PackError::ValidationError(format!("tensor '{name}' not found: {e}")))?;
         Ok(TensorData::from_bytes_vec(
-            t.data().to_vec(),
+            mmap[range.clone()].to_vec(),
             data_shape.clone(),
             dtype,
         ))
     };
-    bridge::deferred(key, dtype, shape.into(), None, data_fn)
+    bridge::deferred(name, dtype, shape.into(), None, data_fn)
 }
 
 /// The same 12-dtype safetensors→burn map burn-store's loader supports

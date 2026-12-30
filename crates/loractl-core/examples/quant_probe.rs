@@ -13,7 +13,9 @@
 //! 2. **Resident VRAM** — read from `nvidia-smi` after the load. int8 ≈ 13–15 GB
 //!    (12.8 GB int8 + ~1.6 GB f32 scales); int4 ≈ 8 GB (6.4 GB int4 + the same
 //!    ~1.6 GB f32 scales) — the ~6 GB int4 saves is what unblocks a 24 GB step.
-//! 3. **Dequant error** — for a sample of sites, `max`/`mean` relative error of
+//! 3. **Load time** — wall time of the streamed load. It depends on whether the
+//!    checkpoint is in the page cache, so compare runs in the same cache state.
+//! 4. **Dequant error** — for a sample of sites, `max`/`mean` relative error of
 //!    `dequantize(qN(W))` vs the checkpoint's own f32 `W`. int8 sits well under
 //!    1% (bitsandbytes-int8 / Q8_0 regime); int4's 15 levels are coarser.
 //!
@@ -44,6 +46,7 @@ mod run {
     use loractl_core::quant::quant_value;
     use std::path::PathBuf;
     use std::str::FromStr;
+    use std::time::Instant;
 
     /// `max` and `mean` relative error of `dequant(int8(w))` vs the f32 `w`,
     /// over the block-scale-normalized magnitude (guards against a
@@ -103,6 +106,7 @@ mod run {
         // Same default row-chunk threshold as `into_quantized` above, so the
         // skeleton and the streamed load agree on the chunk layout (#128).
         let chunk_bytes = u64::from(loractl_core::config::DEFAULT_DEQUANT_CHUNK_MIB) << 20;
+        let started = Instant::now();
         let mut module = load_quant_module(
             module,
             &denoiser,
@@ -114,6 +118,12 @@ mod run {
             &device,
             &mut sink,
         )?;
+        // Uploads and quantize kernels are queued, so drain them before reading
+        // the clock.
+        device
+            .sync()
+            .map_err(|e| anyhow!("post-load sync: {e:?}"))?;
+        println!("load time: {} ms", started.elapsed().as_millis());
 
         // Coverage.
         let sites = module.all_base_linears_mut();
@@ -135,9 +145,6 @@ mod run {
         // difference is the streaming transients (identical for int8/int4, so
         // int4's win is the smaller reclaimed base, not smaller transients).
         let after_load = resident_vram_mib();
-        device
-            .sync()
-            .map_err(|e| anyhow!("post-load sync: {e:?}"))?;
         device.memory_cleanup();
         device
             .sync()
