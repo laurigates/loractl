@@ -307,7 +307,7 @@ impl AdapterMerge {
     ///
     /// Called before the first weight is touched: an unmatched LoRA key must
     /// never be a silent no-op (`.claude/rules/testing.md`), and quantizing the
-    /// real base first would delay the error by minutes.
+    /// real base first would delay the error by the whole load.
     pub(crate) fn check_sites<'a>(&self, sites: impl Iterator<Item = &'a str>) -> Result<()> {
         let known: BTreeSet<&str> = sites.collect();
         let unmatched: Vec<&String> = self

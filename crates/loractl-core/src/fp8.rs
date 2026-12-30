@@ -16,8 +16,8 @@
 //! range of its tensor and materializes exactly one f32 tensor when the applier
 //! asks. Peak stays ≈ the resident module + one tensor (plus its lazy transpose
 //! copy inside `PyTorchToBurnAdapter`). The dequant splits one tensor across the
-//! rayon pool, all writing into that tensor's single buffer, so the thread count
-//! does not change the peak.
+//! rayon pool, all writing into that tensor's single buffer, so more threads do
+//! not mean more f32 copies.
 
 use anyhow::{Context, Result, bail};
 use burn::tensor::{BoolStore, DType, TensorData};

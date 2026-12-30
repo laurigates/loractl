@@ -286,9 +286,11 @@ them are already shipped (M12's latent cache; cubecl's own pinned H2D staging;
 zune-jpeg via `image` 0.25), which are dead at loractl's layer, and the two that
 are real: **`fusion` is compiled off on the CUDA path** (burn declares burn-cuda
 `default-features = false`, so `burn::backend::Cuda` is the raw `CubeBackend`,
-not `Fusion<CubeBackend>`), and the quantized load walks its sites strictly
-serially with a single-threaded CPU dequant. Both are gated on the same
-dispatch. It also recorded a *fit* finding the memory work had not accounted
+not `Fusion<CubeBackend>`), which still
+needs a dispatch, and the quantized load's single-threaded CPU dequant. **#176
+closed the second**: the dequant uses all cores, and the int4 load of the fp8
+denoiser went from 33.6 s to 13.8 s on the RTX 4090 host (ADR-0010's 2026-12-30
+addendum). It also recorded a *fit* finding the memory work had not accounted
 for — `prepare_dataset` held every example's conditioning on the device for the
 whole run, at a fixed `[1, 512, 12, 2560]` f32 = 60 MiB per example, so VRAM
 scaled with **dataset size** against ADR-0005's ~4 GB of headroom. **#175 closed

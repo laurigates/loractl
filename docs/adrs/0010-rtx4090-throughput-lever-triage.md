@@ -310,3 +310,43 @@ order stand. Three statements above no longer hold:
   #178.
 
 An A/B needs a 0.22 baseline first; ADR-0005's peak was measured on 0.21.
+
+## Addendum (2026-12-30): Decision 4 measured and taken (#176)
+
+`load_quant_module`, int4, `krea2_raw_fp8_scaled.safetensors` (13.1 GB), RTX 4090
+with a Ryzen 9 3900X (12 cores), checkpoint already in the page cache, two runs
+each:
+
+| | before | after |
+|---|---|---|
+| Whole load | 33.5 s, 33.7 s | 13.9 s, 13.8 s |
+| Dequant alone, no GPU | 34.8 s, 35.0 s | 9.4 s, 9.5 s |
+| Peak anonymous host memory during the load | 1470 MiB, 1465 MiB | 1601 MiB, 1607 MiB |
+| VRAM after the load, whole card | 14,987 MiB | 14,987 MiB |
+
+With the file dropped from the page cache first, one run each took 45.4 s before
+and 21.0 s after.
+
+Of the three costs Decision 4 lists:
+
+- **The single-threaded dequant was nearly the whole load.** Each tensor is now
+  split across the rayon pool, writing into that tensor's one output buffer.
+- **The repeated header parse cost about 0.2 s in total** (0.5 ms for each of 430
+  tensors). It is gone, because a snapshot now keeps its byte range.
+- **CPU and GPU overlap: not built.** The load minus the dequant alone leaves about
+  4.4 s for a prefetch thread to save, and it would keep a second f32 weight in host
+  memory. This is an estimate from separate runs: the same subtraction on the
+  "before" column gives -1.3 s, so it can be off by a second or two.
+
+Peak host memory went up by about 140 MiB. The cause was not looked for; it is less
+than one large f32 weight (about 400 MB).
+
+The remaining 9.4 s is mostly the kernel handing out fresh pages for the output
+buffers: 68 s of system time against 13 s of user time over all threads, and 12.6
+million page faults. Asking glibc for huge pages
+(`GLIBC_TUNABLES=glibc.malloc.hugetlb=1`) brought the dequant alone to 5.6 s in one
+run.
+
+That bounds ledger #2, the GPU dequant (#177): it can save at most those 9.4 s plus
+part of the upload, once per run. One training step takes 4.5 to 4.8 s
+([roadmap](../roadmap.md)).
