@@ -55,11 +55,21 @@ def main() -> None:
     )
     try:
         with urllib.request.urlopen(request, timeout=600) as response:
-            print(json.load(response)["choices"][0]["message"]["content"])
+            choice = json.load(response)["choices"][0]
     except urllib.error.HTTPError as e:
         # The body says why. One line, so loractl's summary shows all of it.
         reason = " ".join(e.read().decode(errors="replace").split())
         sys.exit(f"caption-openai.py: HTTP {e.code} from {e.url}: {reason}")
+
+    message = choice["message"]
+    finish = choice.get("finish_reason")
+    if refusal := message.get("refusal"):
+        sys.exit(f"caption-openai.py: the model refused: {refusal}")
+    if finish in ("content_filter", "length"):
+        sys.exit(f"caption-openai.py: incomplete reply (finish_reason: {finish})")
+    if not message.get("content"):
+        sys.exit("caption-openai.py: the reply has no text")
+    print(message["content"])
 
 
 if __name__ == "__main__":

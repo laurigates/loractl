@@ -51,10 +51,11 @@ without it: `a photo of sks woman with tight braids, outdoors`.
 loractl captions check path/to/my-images --trigger-word "sks woman"
 ```
 
-This reports missing and empty captions, captions without the trigger, image
-files that training skips, caption files with no image, and phrases that at least
-80% of the captions share. A shared phrase is a trait the captions cannot
-separate well, so it needs more varied photos. The command changes nothing.
+This reports missing and empty captions, refusals and other chat replies saved as
+captions, captions without the trigger, image files that training skips, caption
+files with no image, and phrases that at least 80% of the captions share. A
+shared phrase is a trait the captions cannot separate well, so it needs more
+varied photos. The command changes nothing.
 
 `captions draft` writes a first version for images that have no caption file,
 using any program you supply:
@@ -72,6 +73,11 @@ If the captioner fails on an image, loractl goes on to the next one. It lists
 the failures at the end, exits non-zero, and appends each one with the
 captioner's full error output to `captions-draft.log` in the dataset folder.
 Run the command again to retry only those images.
+
+A refusal ("I can't provide a caption for this image") or other chat reply counts
+as a failure and is not saved. It is recognised by its wording, so read the
+drafts anyway. To redo one that `captions check` finds in an existing `.txt` file,
+delete the file and run `captions draft` again.
 
 [`scripts/caption-openai.py`](../scripts/caption-openai.py) is a ready-made
 captioner for any OpenAI-compatible vision server, such as a local Ollama:
