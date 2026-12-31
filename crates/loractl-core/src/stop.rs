@@ -29,11 +29,11 @@ impl StopSignal {
         self.0.load(Ordering::Relaxed)
     }
 
-    /// An error of type [`StoppedInSetup`] once a stop was requested, for the
-    /// phases before the first step.
-    pub(crate) fn check_setup(&self) -> Result<()> {
+    /// An error of type [`StopRequested`] once a stop was requested, for work
+    /// outside the step loop: the phases before the first step, and previews.
+    pub(crate) fn check(&self) -> Result<()> {
         if self.is_requested() {
-            return Err(StoppedInSetup.into());
+            return Err(StopRequested.into());
         }
         Ok(())
     }
@@ -55,15 +55,15 @@ pub enum RunOutcome {
     },
 }
 
-/// Carries a stop out of the setup phases, through callbacks that can only
+/// Carries a stop out of work between steps, through callbacks that can only
 /// return an error.
 #[derive(Debug)]
-pub(crate) struct StoppedInSetup;
+pub(crate) struct StopRequested;
 
-impl std::fmt::Display for StoppedInSetup {
+impl std::fmt::Display for StopRequested {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("stopped before the first step")
+        f.write_str("stopped on request")
     }
 }
 
-impl std::error::Error for StoppedInSetup {}
+impl std::error::Error for StopRequested {}

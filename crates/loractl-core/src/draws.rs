@@ -13,10 +13,11 @@ use crate::flow::logit_to_t;
 use burn::tensor::Device;
 use burn::tensor::{Tensor, TensorData};
 
-/// Domain separators: the two streams are unrelated to each other and to
+/// Domain separators: the streams are unrelated to each other and to
 /// caption dropout's under the same seed.
 const TIMESTEP_DOMAIN: u64 = 0x7469_6d65_7374_6570; // "timestep"
 const NOISE_DOMAIN: u64 = 0x666c_6f77_6e6f_6973; // "flownois"
+const SAMPLE_DOMAIN: u64 = 0x7072_6576_6965_7773; // "previews"
 
 /// `len` standard-normal values for one row: a splitmix64 stream whose start
 /// is hashed from the key, through Box-Muller.
@@ -53,6 +54,13 @@ pub(crate) fn step_draws(
         logit_to_t(u, flow),
         latent_noise(seed, step, latents, device),
     )
+}
+
+/// The starting noise of a preview image, `[1, z, h, w]`. It depends on `seed`
+/// and the shape only, so every preview of a prompt starts from the same noise.
+pub(crate) fn sample_noise(seed: u64, [z, h, w]: [usize; 3], device: &Device) -> Tensor<4> {
+    let values = normals(SAMPLE_DOMAIN, seed, 0, 0, z * h * w);
+    Tensor::from_data(TensorData::new(values, [1, z, h, w]), device)
 }
 
 /// The standard-normal draws behind a batch's timesteps, `[batch]`.

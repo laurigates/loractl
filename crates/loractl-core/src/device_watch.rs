@@ -182,7 +182,8 @@ pub(crate) fn explain(
             "the GPU ran out of memory",
             "Free GPU memory first. If nothing else is using the card, this config does not \
              fit: lower dataset.resolution or dataset.batch_size, or set compute.quant: int4 \
-             with compute.grad_checkpointing: true.",
+             with compute.grad_checkpointing: true. If it ran out while sampling, lower \
+             sample.width and sample.height, or set output.sample_every to 0.",
         )
     } else {
         (

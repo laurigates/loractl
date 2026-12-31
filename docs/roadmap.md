@@ -205,9 +205,8 @@ VAE, and text encoder were all greenfield in burn.
   `lora_A`/`lora_B` or kohya `lora_down`/`lora_up`, `diffusion_model.*`-prefixed)
   merged into the frozen base *before* LoRA injection — `W += (alpha/rank)·B·A`
   per targeted base-linear site, rank auto-detected (`src/training_adapter.rs`).
-  This is ai-toolkit's distillation-aware turbo recipe minus the preview
-  inversion (loractl never samples during training); the trained LoRA still
-  deploys on plain turbo. Golden-pinned merge math plus a producer-contract read
+  This is ai-toolkit's distillation-aware turbo recipe; the trained LoRA still
+  deploys on plain turbo, so preview images cancel the adapter. Golden-pinned merge math plus a producer-contract read
   test that is loud on any unmatched key. With `compute.quant` the
   delta is folded into `load_quant_module`'s f32 transient, just before each
   weight is quantized. Measured 2026-12-28 on the RTX 4090 (real fp8 Turbo
@@ -783,6 +782,23 @@ conditioning.
   entries.
 - Proof: `tests/dataset_pipeline.rs` (in-place edits, revert, mid-encode edit,
   stale listing) and `loractl-cli`'s `tests/cache_cmd.rs`.
+
+## Sample images during Krea 2 training (#221)
+
+`output.sample_every` works on the diffusion trainer: `src/image_sample.rs`
+renders the config's `sample.prompts` from the live adapter, at step 0, at the
+cadence and after the last step ([settings](configuration.md#sample-images)).
+
+- **The loop is Krea's sampler**, golden-pinned against `sampling.py` on the tiny
+  denoiser, with guidance (Raw) and without (Turbo).
+- **Only the denoiser runs on the GPU.** Prompts go through the text encoder in
+  the encode phase and are cached; the VAE decodes on the CPU in f32.
+- **The VAE got faster on the CPU.** A single frame now takes a 2-D convolution
+  instead of a zero-padded 3-D one, with identical values. That also applies to
+  encoding a dataset.
+- **Training is bit-identical with previews on or off**, LoRA dropout included.
+- Proof: `tests/image_sample.rs`. Not yet run on the RTX 4090, so its time and
+  memory cost on the real model is unmeasured.
 
 ## burn 0.22 (#79, 2026-12-23)
 

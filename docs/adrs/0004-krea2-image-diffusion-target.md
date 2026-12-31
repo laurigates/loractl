@@ -236,8 +236,8 @@ frozen base before LoRA injection (`W += (alpha/rank)·B·A` over every matched
 base linear — trunk, text-fusion, and projections, `src/training_adapter.rs`),
 rank auto-detected (per-site `.alpha` or the file's `ss_network_alpha`/`_dim`
 metadata) — ai-toolkit's
-distillation-aware turbo recipe, minus the live/preview inversion loractl
-doesn't need (it never samples during training). The trained LoRA still
+distillation-aware turbo recipe. Preview images (#221) cancel the merge in the
+forward, as ai-toolkit's do. The trained LoRA still
 deploys on **plain** turbo, exactly as ai-toolkit inverts the merge before
 export. Golden-pinned against a numpy merge reference on a tiny fixture, with
 a producer-contract read test (real `diffusion_model.*` keys → real sites,

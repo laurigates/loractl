@@ -45,7 +45,8 @@
 //! The VAE and text encoder run only during dataset preparation (everything
 //! they produce is cached by M12), so they are loaded, used, and **dropped
 //! before the MMDiT loads** — peak memory holds either the encoders or the
-//! denoiser, never both.
+//! denoiser, never both. Preview images ([`crate::image_sample`]) are the one
+//! exception: they keep the small VAE in host memory for the whole run.
 //!
 //! The encode phase **always runs on the CPU ndarray backend in f32,
 //! regardless of `compute.backend`/`compute.precision`** — the exact path
@@ -72,34 +73,36 @@
 
 use crate::adamw::lora_adamw;
 use crate::adapters::{LoraAdapters, build_adapters, validate_targets};
+use crate::compute::cpu_device;
 use crate::config::{
     BackendKind, ComputeConfig, ModelConfig, ModelVariant, Precision, Quant, TaskKind, TrainConfig,
 };
 use crate::dataset::{
-    TagDropoutCost, plan_dataset, plan_for_step, prepare_dataset, reachable_tag_variants,
-    tag_dropout_cost,
+    SampleConditioning, TagDropoutCost, plan_dataset, plan_for_step, prepare_dataset,
+    reachable_tag_variants, tag_dropout_cost,
 };
 use crate::device_watch::{DeviceFailure, DeviceWatch, explain};
 use crate::event::{PhaseCounters, PhaseName, TrainEvent};
 use crate::export::{ExportFormat, export_adapters_checked, import_adapters};
 use crate::flow::{interpolate, resolve_shift, velocity_target};
 use crate::fp8::WeightFile;
+use crate::image_sample::{SampleSettings, Sampler};
 use crate::loss_scale::LossScale;
 use crate::metadata::LoraMetadata;
 use crate::mmdit::{BaseLinear, Mmdit, MmditConfig, krea2_positions, patchify};
 use crate::quant::{quant_value, quantize_linear_weight_chunked};
 use crate::qwen_vae::{QwenVae, QwenVaeConfig};
 use crate::qwen3vl::{Qwen3VlConditioner, Qwen3VlConfig, Qwen3VlEncoder};
-use crate::stop::{RunOutcome, StopSignal, StoppedInSetup};
+use crate::stop::{RunOutcome, StopRequested, StopSignal};
 use crate::tag_dropout::CaptionPolicy;
 use crate::train::{Trainer, stopped};
 use crate::training_adapter::{AdapterMerge, merge_training_adapter};
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use burn::module::{Module, Param};
 use burn::optim::GradientsParams;
 use burn::tensor::Device;
 use burn::tensor::quantization::QuantValue;
-use burn::tensor::{DType, Tensor, TensorReadError};
+use burn::tensor::{DType, Int, Tensor, TensorReadError};
 use burn_store::burn_pack::{Error as PackError, Tensor as PackTensor};
 use burn_store::{
     FloatCastAdapter, KeyRemapper, ModuleAdapter, ModuleContext, ModuleSnapshot,
@@ -320,10 +323,11 @@ impl Trainer for DiffusionTrainer {
                 config.task
             );
         }
-        if config.output.sample_every > 0 {
+        if config.output.sample_every > 0 && config.sample.prompts.is_empty() {
             bail!(
-                "output.sample_every is classification-specific; the diffusion \
-                 trainer has no sample path — set it to 0"
+                "output.sample_every is {} but sample.prompts is empty; add a prompt to preview, \
+                 or set output.sample_every to 0",
+                config.output.sample_every
             );
         }
         if config.lora.targets.is_empty() {
@@ -520,9 +524,9 @@ impl DiffusionTrainer {
         // → ~1e32 magnitudes → NaN across identical calls). The cache makes
         // this a one-time cost per dataset.
         let encoded = encode_phase(config, crate::compute::cpu_device(), stop, sink)
-            .and_then(|()| stop.check_setup());
+            .and_then(|()| stop.check());
         if let Err(err) = encoded {
-            if err.is::<StoppedInSetup>() {
+            if err.is::<StopRequested>() {
                 let step = plan.as_ref().map_or(0, |plan| plan.start_step() - 1);
                 return Ok(stopped(step, None, sink));
             }
@@ -615,91 +619,68 @@ fn encode_phase(
         }
         Ok(tokenizer.get().expect("just resolved").as_path())
     };
+    let mut encode_caption = |caption: &str| {
+        stop.check()?;
+        if conditioner.is_none() {
+            // Before the encoder load below — see `ensure_tokenizer`.
+            let tokenizer_path = ensure_tokenizer()?;
+            // A ComfyUI fp8 text encoder (F8_E4M3 text weights) is
+            // auto-detected from the file header and goes through the fp8
+            // snapshot loader; a bf16/f32 file takes the burn-store path.
+            // Both rename the keys and drop the vision tower.
+            let enc_path = text_encoder_path(&config.model, &base);
+            emit(
+                PhaseName::Load,
+                describe_checkpoint("text encoder", &enc_path),
+                None,
+            );
+            let encoder = if crate::fp8::is_fp8_checkpoint(&enc_path)? {
+                load_fp8_encoder(
+                    Qwen3VlEncoder::init(enc_cfg.clone(), &device),
+                    &enc_path,
+                    "text encoder",
+                    &device,
+                )?
+            } else {
+                load_module(
+                    Qwen3VlEncoder::init(enc_cfg.clone(), &device),
+                    &enc_path,
+                    &Qwen3VlEncoder::key_remap(),
+                    true,
+                    Some(Qwen3VlEncoder::load_filter()),
+                    false,
+                    WeightFile::TextEncoder,
+                    &device,
+                )?
+            }
+            .no_grad();
+            conditioner = Some(Qwen3VlConditioner::new(
+                encoder,
+                tokenizer_path,
+                max_length,
+            )?);
+        }
+        conditioner
+            .as_ref()
+            .expect("just initialized")
+            .encode_caption_packed(caption, &device)
+    };
     let prepared = prepare_dataset(
         &config.dataset,
         &fingerprint,
         &device,
         |image| {
-            stop.check_setup()?;
+            stop.check()?;
             if vae.is_none() {
                 // Before the VAE load below — see `ensure_tokenizer`.
                 ensure_tokenizer()?;
-                // A ComfyUI-native (Qwen/WAN) keyed VAE names the same weights
-                // under a different *scheme* than the diffusers file this port
-                // mirrors — auto-detected from the header (like the fp8-vs-bf16
-                // dispatch) so no config flag is needed. Native → the
-                // `native_key_remap` (which reproduces diffusers'
-                // `convert_wan_vae_to_diffusers` then flattens `resample.1`),
-                // diffusers → the existing `key_remap`.
                 let path = vae_path(&config.model, &base);
                 emit(PhaseName::Load, describe_checkpoint("VAE", &path), None);
-                let remap: Vec<(&str, &str)> = if vae_is_native_keyed(&path)? {
-                    QwenVae::native_key_remap()
-                } else {
-                    QwenVae::key_remap().to_vec()
-                };
-                vae = Some(
-                    load_module(
-                        QwenVae::init(vae_cfg.clone(), &device),
-                        &path,
-                        &remap,
-                        false,
-                        None,
-                        false,
-                        WeightFile::Vae,
-                        &device,
-                    )?
-                    .no_grad(),
-                );
+                vae = Some(load_vae(&path, vae_cfg.clone(), &device)?);
             }
             Ok(vae.as_ref().expect("just initialized").encode(image))
         },
-        |caption| {
-            stop.check_setup()?;
-            if conditioner.is_none() {
-                // Before the encoder load below — see `ensure_tokenizer`.
-                let tokenizer_path = ensure_tokenizer()?;
-                // A ComfyUI fp8 text encoder (F8_E4M3 text weights) is
-                // auto-detected from the file header and goes through the fp8
-                // snapshot loader; a bf16/f32 file takes the burn-store path.
-                // Both rename the keys and drop the vision tower.
-                let enc_path = text_encoder_path(&config.model, &base);
-                emit(
-                    PhaseName::Load,
-                    describe_checkpoint("text encoder", &enc_path),
-                    None,
-                );
-                let encoder = if crate::fp8::is_fp8_checkpoint(&enc_path)? {
-                    load_fp8_encoder(
-                        Qwen3VlEncoder::init(enc_cfg.clone(), &device),
-                        &enc_path,
-                        "text encoder",
-                        &device,
-                    )?
-                } else {
-                    load_module(
-                        Qwen3VlEncoder::init(enc_cfg.clone(), &device),
-                        &enc_path,
-                        &Qwen3VlEncoder::key_remap(),
-                        true,
-                        Some(Qwen3VlEncoder::load_filter()),
-                        false,
-                        WeightFile::TextEncoder,
-                        &device,
-                    )?
-                }
-                .no_grad();
-                conditioner = Some(Qwen3VlConditioner::new(
-                    encoder,
-                    tokenizer_path,
-                    max_length,
-                )?);
-            }
-            conditioner
-                .as_ref()
-                .expect("just initialized")
-                .encode_caption_packed(caption, &device)
-        },
+        &mut encode_caption,
         |p| {
             seen = p.total as u64;
             // A miss is the expensive case (minutes on the real encoders), so
@@ -731,6 +712,30 @@ fn encode_phase(
             }
         },
     )?;
+    if config.output.sample_every > 0 {
+        // With every latent cached nothing has opened the VAE yet, so look for it
+        // before the prompt encode and the denoiser load.
+        let vae = vae_path(&config.model, &base);
+        ensure!(
+            vae.is_file(),
+            "sample images need the VAE, and there is no file at {}",
+            vae.display()
+        );
+        prepare_sample_prompts(config, &fingerprint, |prompt| {
+            emit(
+                PhaseName::Encode,
+                format!("encoding sample prompt {prompt:?}"),
+                None,
+            );
+            encode_caption(prompt)
+        })?;
+    } else if !config.sample.prompts.is_empty() {
+        (sink.borrow_mut())(TrainEvent::Warning {
+            message: "sample.prompts is set but output.sample_every is 0, so this run writes \
+                      no sample images"
+                .to_string(),
+        });
+    }
     // Rank is all the cache reader checks, so a stack written under a
     // different conditioning build reads back clean and misaligned
     // (`crate::cache_guard`). Checked here as well as in the training phase:
@@ -774,6 +779,81 @@ fn encode_phase(
         Some(PhaseCounters::new(seen, seen)),
     );
     Ok(())
+}
+
+/// Load the VAE at `path`.
+///
+/// A ComfyUI-native (Qwen/WAN) keyed VAE names the same weights under a
+/// different *scheme* than the diffusers file this port mirrors, auto-detected
+/// from the header (like the fp8-vs-bf16 dispatch) so no config flag is needed.
+/// Native keys take `native_key_remap`, which reproduces diffusers'
+/// `convert_wan_vae_to_diffusers` then flattens `resample.1`; diffusers keys
+/// take `key_remap`.
+fn load_vae(path: &Path, config: QwenVaeConfig, device: &Device) -> Result<QwenVae> {
+    let remap: Vec<(&str, &str)> = if vae_is_native_keyed(path)? {
+        QwenVae::native_key_remap()
+    } else {
+        QwenVae::key_remap().to_vec()
+    };
+    Ok(load_module(
+        QwenVae::init(config, device),
+        path,
+        &remap,
+        false,
+        None,
+        false,
+        WeightFile::Vae,
+        device,
+    )?
+    .no_grad())
+}
+
+/// Look up or `encode` every preview prompt of `config`: the prompts, and the
+/// negative one when guidance uses it.
+fn prepare_sample_prompts(
+    config: &TrainConfig,
+    fingerprint: &str,
+    mut encode: impl FnMut(&str) -> Result<(Tensor<4>, Tensor<2, Int>)>,
+) -> Result<(Vec<SampleConditioning>, Option<SampleConditioning>)> {
+    let mut prepare = |prompt: &str| {
+        SampleConditioning::prepare(&config.dataset.path, fingerprint, prompt, &mut encode)
+    };
+    let prompts = config
+        .sample
+        .prompts
+        .iter()
+        .map(|prompt| prepare(prompt))
+        .collect::<Result<_>>()?;
+    let negative = (SampleSettings::resolve(config).guidance > 0.0)
+        .then(|| prepare(&config.sample.negative_prompt))
+        .transpose()?;
+    Ok((prompts, negative))
+}
+
+/// Everything a run needs to write previews, or `None` when it writes none.
+fn load_sampler(
+    config: &TrainConfig,
+    fingerprint: &str,
+    sink: &mut dyn FnMut(TrainEvent),
+) -> Result<Option<Sampler>> {
+    if config.output.sample_every == 0 {
+        return Ok(None);
+    }
+    let base = Path::new(&config.model.base);
+    let (prompts, negative) = prepare_sample_prompts(config, fingerprint, |prompt| {
+        bail!("{prompt:?} has gone missing from the dataset cache since the encode phase")
+    })?;
+    let vae = vae_path(&config.model, base);
+    emit_phase(sink, PhaseName::Load, describe_checkpoint("VAE", &vae));
+    let (_, _, vae_cfg, _) = variant_configs(config.model.variant);
+    Ok(Some(Sampler {
+        settings: SampleSettings::resolve(config),
+        prompts,
+        negative,
+        vae: load_vae(&vae, vae_cfg, &cpu_device())?,
+        training_adapter: training_adapter_path(&config.model, base),
+        output_dir: config.output.dir.clone(),
+    }))
 }
 
 /// Should item `done` of `total` report? Caps a countable phase at ~100
@@ -1613,14 +1693,18 @@ fn run_diffusion(
     device: Device,
     sink: &mut dyn FnMut(TrainEvent),
 ) -> Result<RunOutcome> {
-    // Seeds the adapter init and LoRA dropout. Timesteps and noise come from
-    // `crate::draws`, which is keyed by the step.
-    device.seed(config.seed);
-
     let total = config.steps.max(1);
     let base = PathBuf::from(&config.model.base);
     let variant = config.model.variant;
     let (mmdit_cfg, _, _, max_length) = variant_configs(variant);
+    let fingerprint = encoder_fingerprint(variant, max_length);
+    let sampler = load_sampler(config, &fingerprint, sink)?;
+
+    // Seeds the adapter init and LoRA dropout. Timesteps and noise come from
+    // `crate::draws`, which is keyed by the step. It follows the sampler's
+    // load, so that sampling cannot move these draws.
+    device.seed(config.seed);
+
     let patch = mmdit_cfg.patch;
 
     // ---- Phase 1: PLAN over the cache the f32 encode phase just wrote —
@@ -1630,7 +1714,6 @@ fn run_diffusion(
     // this split exists to prevent); a missing cache file after
     // `encode_phase` means the dataset changed mid-run and is its error to
     // report.
-    let fingerprint = encoder_fingerprint(variant, max_length);
     let prepared = plan_dataset(&config.dataset, &fingerprint, |p| {
         // Pure header reads here (the encode phase already ran), so this is
         // throttled unconditionally — it exists to prove the run is moving
@@ -1931,12 +2014,50 @@ fn run_diffusion(
     }
 
     // #134: the block-checkpointed step runs the frozen denoiser on the
-    // plain inner backend. `valid()` is an Arc rewrap (no copy) and the base
-    // never changes, so hoist it once. `None` when the knob is off.
-    let mmdit_inner = config.compute.grad_checkpointing.then(|| mmdit.valid());
+    // plain inner backend, and so does a preview. `valid()` is an Arc rewrap (no
+    // copy) and the base never changes, so hoist it once. `None` when neither
+    // needs it.
+    let mmdit_inner =
+        (config.compute.grad_checkpointing || sampler.is_some()).then(|| mmdit.valid());
 
     check_device(watch, &device, "loading the model")?;
 
+    let sample =
+        |step: u64, adapters: LoraAdapters, sink: &mut dyn FnMut(TrainEvent)| -> Result<()> {
+            let (Some(sampler), Some(mmdit)) = (&sampler, &mmdit_inner) else {
+                return Ok(());
+            };
+            let outcome = sampler.sample(
+                step,
+                mmdit,
+                adapters,
+                &base_device,
+                |during| {
+                    check_device(watch, &base_device, during)?;
+                    stop.check()
+                },
+                |path| sink(TrainEvent::Sample { step, path }),
+            );
+            match outcome {
+                // A preview can take minutes, so a stop abandons it. The caller
+                // ends the run.
+                Err(err) if err.is::<StopRequested>() => Ok(()),
+                outcome => outcome,
+            }
+        };
+    // The untouched model, to compare every later preview with. It also finds
+    // out before any training whether a preview fits in GPU memory.
+    //
+    // A new adapter adds exactly zero, so it is left out. Running it would also
+    // draw its lazily initialized factors here instead of in step 1, between
+    // that step's dropout masks, and change what the run trains.
+    if plan.is_none() {
+        let none = LoraAdapters {
+            deltas: Vec::new(),
+            targets: Vec::new(),
+        };
+        sample(0, none, sink)?;
+    }
     if start_step <= total && stop.is_requested() {
         return Ok(stopped(start_step - 1, None, sink));
     }
@@ -2001,7 +2122,10 @@ fn run_diffusion(
             1,
         );
 
-        let grads = if let Some(mmdit_inner) = &mmdit_inner {
+        let grads = if let Some(mmdit_inner) = mmdit_inner
+            .as_ref()
+            .filter(|_| config.compute.grad_checkpointing)
+        {
             // #134 block-checkpointed step: capture the trunk on the plain
             // inner backend (no autodiff graph — nothing pinned), then head
             // loss + a reverse per-block sweep on standalone graphs. The
@@ -2165,6 +2289,11 @@ fn run_diffusion(
             let checkpoint = written.filter(|_| updates_applied > 0);
             return Ok(stopped(step, checkpoint, sink));
         }
+        // After the checkpoint, so that a failed preview does not cost it.
+        if config.output.sample_every > 0 && step % config.output.sample_every == 0 && step != total
+        {
+            sample(step, set.valid(), sink)?;
+        }
     }
 
     // A zero-step resume runs no step and is not a failure. A warmup step at
@@ -2222,6 +2351,9 @@ fn run_diffusion(
     let unchanged = start_step > total && plan.is_some_and(|p| p.source_is(&adapter_path));
     if !unchanged {
         save_final(&adapter_path)?;
+    }
+    if start_step <= total {
+        sample(total, set.valid(), sink)?;
     }
     sink(TrainEvent::Finished {
         adapter_path: adapter_path.clone(),
