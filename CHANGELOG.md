@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.2.0](https://github.com/laurigates/loractl/compare/v2.1.0...v2.2.0) (2026-12-30)
+
+
+### Features
+
+* **core:** sample images while a Krea 2 LoRA trains ([#321](https://github.com/laurigates/loractl/issues/321)) ([4924b3b](https://github.com/laurigates/loractl/commit/4924b3b6b190da930e5a41bb6f4156ee55383545))
+
 ## [2.1.0](https://github.com/laurigates/loractl/compare/v2.0.0...v2.1.0) (2026-12-28)
 
 

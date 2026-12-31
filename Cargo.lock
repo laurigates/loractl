@@ -4387,7 +4387,7 @@ dependencies = [
 
 [[package]]
 name = "loractl-api"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -4406,11 +4406,11 @@ dependencies = [
 
 [[package]]
 name = "loractl-bench"
-version = "2.1.0"
+version = "2.2.0"
 
 [[package]]
 name = "loractl-cli"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -4428,7 +4428,7 @@ dependencies = [
 
 [[package]]
 name = "loractl-core"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "anyhow",
  "burn",
