@@ -347,6 +347,13 @@ million page faults. Asking glibc for huge pages
 (`GLIBC_TUNABLES=glibc.malloc.hugetlb=1`) brought the dequant alone to 5.6 s in one
 run.
 
+**The whole-card VRAM peak during the load did not change, and it is near the
+limit.** `step_probe` at 512px int4 on a warm encode cache, two alternating runs per
+arm: 23,717 MiB in all four, with the same 906 MB allocation failing once and then
+succeeding on cubecl's retry. Other processes held 4,610 MiB. Because the runs reach
+the limit, equal peaks do not prove equal demand. The steps themselves used
+18,645 MiB. The four runs took 39 and 40 s before, 17 and 17 s after.
+
 That bounds ledger #2, the GPU dequant (#177): it can save at most those 9.4 s plus
 part of the upload, once per run. One training step takes 4.5 to 4.8 s
 ([roadmap](../roadmap.md)).

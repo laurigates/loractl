@@ -160,8 +160,10 @@ VAE, and text encoder were all greenfield in burn.
   and the same in `prepare_dataset`'s bounded rayon window. The absolute
   per-image deltas, in the `loractl-bench` `RESULT` schema, separate the rewrite
   from the pool. Its offline arm (generated synthetic images)
-  keeps the harness runnable anywhere; the figure over the pinned Tuxemon set
-  (`just dataset-fetch`) is still to be recorded here.
+  keeps the harness runnable anywhere. Measured 2026-12-30 on the RTX 4090 host
+  (Ryzen 9 3900X, 24 threads, 32 Tuxemon images averaging 2.57 Mpx, 512x512
+  bucket, every arm `sanity=ok`): 54.2 ms/image before the rewrite, 51.9 ms
+  serial, 6.6 ms in the window. The pool gives 45.3 ms of the 47.6 ms saved.
 - **M13 — Single-GPU 12B fit** ([#24](https://github.com/laurigates/loractl/issues/24)).
   Two config-toggleable memory knobs, both overridable per layer:
   **`compute.precision: f16`** (wgpu only; any other backend fails loudly)
