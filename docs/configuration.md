@@ -68,6 +68,11 @@ putting the trigger in front if it is missing. Existing `.txt` files are never
 changed, and arguments after `--` are passed to the program. Read the drafts
 before training: anything they leave out is learned as part of the trigger.
 
+If the captioner fails on an image, loractl goes on to the next one. It lists
+the failures at the end, exits non-zero, and appends each one with the
+captioner's full error output to `captions-draft.log` in the dataset folder.
+Run the command again to retry only those images.
+
 [`scripts/caption-openai.py`](../scripts/caption-openai.py) is a ready-made
 captioner for any OpenAI-compatible vision server, such as a local Ollama:
 
