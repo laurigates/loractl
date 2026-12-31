@@ -393,10 +393,10 @@ struct TrainCmd {
 
 #[derive(Subcommand)]
 enum CaptionsCommand {
-    /// Report missing or empty captions, captions without the trigger, files
-    /// training skips, and phrases that nearly every caption shares. Changes
-    /// nothing. Findings do not change the exit code; a folder with no images
-    /// is an error.
+    /// Report missing or empty captions, refusals and other chat replies saved
+    /// as captions, captions without the trigger, files training skips, and
+    /// phrases that nearly every caption shares. Changes nothing. Findings do
+    /// not change the exit code; a folder with no images is an error.
     Check {
         /// The dataset folder (`dataset.path`).
         dataset: PathBuf,
@@ -411,10 +411,11 @@ enum CaptionsCommand {
     /// captioning program you supply. Existing caption files are never changed.
     ///
     /// The program runs once per image, as `PROGRAM [ARGS]... IMAGE`, and
-    /// prints the caption to stdout. An image it fails on is skipped; failures
-    /// are listed at the end, make the exit code non-zero, and are appended
-    /// with the program's stderr to `captions-draft.log` in the dataset folder.
-    /// Running again retries them.
+    /// prints the caption to stdout. An image it fails on, or answers with a
+    /// refusal or other chat reply, is skipped; failures are listed at the end,
+    /// make the exit code non-zero, and are appended with the program's stderr
+    /// to `captions-draft.log` in the dataset folder. Running again retries
+    /// them.
     Draft {
         /// The dataset folder (`dataset.path`).
         dataset: PathBuf,
@@ -656,8 +657,12 @@ fn caption_from(output: &std::process::Output) -> Result<String, String> {
         output.status.to_string()
     } else {
         match std::str::from_utf8(&output.stdout) {
-            Ok(caption) if !caption.trim().is_empty() => return Ok(caption.to_string()),
-            Ok(_) => "captioner printed nothing".to_string(),
+            Ok(caption) if caption.trim().is_empty() => "captioner printed nothing".to_string(),
+            Ok(caption) if loractl_core::captions::is_chat_reply(caption) => {
+                let reply = loractl_core::captions::with_trigger(caption, None);
+                return Err(format!("captioner sent a reply, not a caption: {reply}"));
+            }
+            Ok(caption) => return Ok(caption.to_string()),
             Err(_) => "captioner output is not UTF-8".to_string(),
         }
     };
@@ -693,6 +698,7 @@ fn captions_check(dataset: &Path, trigger_words: &[String]) -> Result<()> {
     let sections = [
         ("no caption file (trains unconditioned)", &report.missing),
         ("empty caption (trains unconditioned)", &report.empty),
+        ("reply from the captioner, not a caption", &report.replies),
         ("caption without a trigger word", &report.without_trigger),
         ("image format training skips", &report.skipped),
         ("caption file with no image", &report.orphaned),
