@@ -17,6 +17,7 @@ import json
 import mimetypes
 import os
 import sys
+import urllib.error
 import urllib.request
 
 # Traits the caption names stay separate from the subject; traits it omits are
@@ -52,8 +53,13 @@ def main() -> None:
     request = urllib.request.Request(
         f"{url}/chat/completions", json.dumps(body).encode(), headers
     )
-    with urllib.request.urlopen(request, timeout=600) as response:
-        print(json.load(response)["choices"][0]["message"]["content"])
+    try:
+        with urllib.request.urlopen(request, timeout=600) as response:
+            print(json.load(response)["choices"][0]["message"]["content"])
+    except urllib.error.HTTPError as e:
+        # The body says why. One line, so loractl's summary shows all of it.
+        reason = " ".join(e.read().decode(errors="replace").split())
+        sys.exit(f"caption-openai.py: HTTP {e.code} from {e.url}: {reason}")
 
 
 if __name__ == "__main__":
