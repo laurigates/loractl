@@ -27,7 +27,8 @@ concurrency:
 
 jobs:
   labels:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim
+    timeout-minutes: 10
     outputs:
       labels: ${{ steps.labels.outputs.labels }}
     steps:
@@ -55,7 +56,8 @@ jobs:
     name: every release runner starts
     needs: [labels, start]
     if: always()
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim
+    timeout-minutes: 10
     steps:
       - env:
           LABELS: ${{ needs.labels.result }}
