@@ -53,11 +53,12 @@
 //!
 //! Every field is named after its key segment, so [`H3Dit::load`] needs no
 //! rename table; the `nn.Linear` weights go through the `PyTorchToBurnAdapter`
-//! transpose and every float tensor is cast to the device's precision. The
-//! file's `rope.inv_freq` buffer is not a parameter: the frequencies are
-//! recomputed from the config ([`H3DitConfig::rope_inv_freq`]) and the loader
-//! refuses a file whose buffer disagrees. The diffusers converter describes
-//! the raw `FL2VA/transformer` shards as storing `qkv_proj` per head
+//! transpose and every float tensor is cast to the device's precision, except
+//! the pruned AdaLN ones, which are held in f32. The file's `rope.inv_freq`
+//! buffer is not a parameter: the frequencies are recomputed from the config
+//! ([`H3DitConfig::rope_inv_freq`]) and the loader refuses a file whose buffer
+//! disagrees. The diffusers converter describes the raw
+//! `FL2VA/transformer` shards as storing `qkv_proj` per head
 //! (`[head: q, k, v]`); this loader does not reorder them.
 //!
 //! ## The two AdaLN forms
@@ -70,8 +71,10 @@
 //! on a grid (`adaln_t_table [grid, rank]`), drop the timestep MLP and hold
 //! each projection folded to `[out, rank]`. The forward interpolates the table
 //! at `clamp(t, 0, 1) · (grid − 1)` and feeds the coordinates to the
-//! projection with no SiLU. Everything after the projection is the same code.
-//! [`H3Dit::load`] picks the form from the file.
+//! projection with no SiLU. The table, the projections and both steps are f32
+//! on a device of any precision, as in ComfyUI; the modulation is cast to the
+//! sequence's precision where it is applied. Everything after the projection
+//! is the same code. [`H3Dit::load`] picks the form from the file.
 //!
 //! ## LoRA attach and quantization
 //!
@@ -81,9 +84,10 @@
 //! attach seam as the Krea 2 denoiser, so [`H3Dit::into_quantized`] swaps them
 //! for int8 or int4 twins without touching the adapters.
 //!
-//! The forward runs at the device's float precision and is proven in f32.
-//! Like the rest of `loractl-core`, this module emits no output and imports no
-//! CLI. Parity: `tests/h3_dit_parity.rs` vs `reference/h3_dit_reference.py`.
+//! The rest of the forward runs at the device's float precision and is proven
+//! in f32. Like the rest of `loractl-core`, this module emits no output and
+//! imports no CLI. Parity: `tests/h3_dit_parity.rs` vs
+//! `reference/h3_dit_reference.py`.
 
 use crate::adapters::{LoraAdapters, LoraSite};
 use crate::compute::cat;
@@ -96,9 +100,11 @@ use burn::module::{Module, Param};
 use burn::nn::{Linear, LinearConfig};
 use burn::tensor::activation::{silu, softmax};
 use burn::tensor::quantization::QuantValue;
-use burn::tensor::{Device, Int, Tensor, TensorData};
+use burn::tensor::{DType, Device, Int, Tensor, TensorData};
+use burn_store::burn_pack::Tensor as PackTensor;
 use burn_store::{
-    FloatCastAdapter, ModuleAdapter, ModuleSnapshot, PyTorchToBurnAdapter, SafetensorsStore,
+    FloatCastAdapter, ModuleAdapter, ModuleContext, ModuleSnapshot, PyTorchToBurnAdapter,
+    SafetensorsStore,
 };
 use std::path::Path;
 
@@ -722,6 +728,21 @@ pub struct H3AdaLnProj {
     pub linear: Linear,
 }
 
+impl H3AdaLnProj {
+    /// At the device's precision in the full form, f32 in the pruned one.
+    fn init(config: &H3DitConfig, d_out: usize, device: &Device) -> Self {
+        let linear = LinearConfig::new(config.adaln_in_dim(), d_out).init(device);
+        let linear = match config.adaln {
+            AdaLn::Full => linear,
+            AdaLn::Pruned { .. } => Linear {
+                weight: linear.weight.map(|w| w.cast(DType::F32)),
+                bias: linear.bias.map(|bias| bias.map(|b| b.cast(DType::F32))),
+            },
+        };
+        Self { linear }
+    }
+}
+
 /// One block: attention and MLP residuals, each modulated per row.
 #[derive(Module, Debug)]
 pub struct H3Block {
@@ -745,9 +766,7 @@ impl H3Block {
             norm2: rms_norm(h, config.norm_eps, device),
             attn: H3Attention::init(config, device),
             mlp: H3Mlp::init(config, device),
-            adaln_proj: H3AdaLnProj {
-                linear: LinearConfig::new(config.adaln_in_dim(), 6 * MODALITIES * h).init(device),
-            },
+            adaln_proj: H3AdaLnProj::init(config, 6 * MODALITIES * h, device),
         }
     }
 
@@ -767,7 +786,8 @@ impl H3Block {
         let pairs = table.dims()[0] * MODALITIES;
         let rows = table
             .reshape([pairs, 6 * h])
-            .select(0, shared.adaln_index.clone());
+            .select(0, shared.adaln_index.clone())
+            .cast(x.dtype());
         let chunk = |i: usize| rows.clone().narrow(1, i * h, h).unsqueeze::<3>();
         let [
             shift_msa,
@@ -813,7 +833,8 @@ impl H3FinalLayer {
             .adaln_proj
             .linear
             .forward(shared.adaln_in.clone())
-            .select(0, shared.timestep_index.clone());
+            .select(0, shared.timestep_index.clone())
+            .cast(x.dtype());
         let shift = rows.clone().narrow(1, 0, h).unsqueeze::<3>();
         let scale = rows.narrow(1, h, h).unsqueeze::<3>();
         self.norm.forward(x) * (scale + 1.0) + shift
@@ -864,8 +885,8 @@ impl H3TimeEmbedder {
     }
 }
 
-/// The curve coordinates of `timesteps`: `table` interpolated linearly at
-/// `clamp(t, 0, 1) · (grid − 1)`.
+/// The curve coordinates of `timesteps`: the f32 `table` interpolated linearly
+/// at `clamp(t, 0, 1) · (grid − 1)`.
 fn curve_coordinates(table: Tensor<2>, timesteps: &[f32], device: &Device) -> Tensor<2> {
     let grid = table.dims()[0];
     let (lower, weight): (Vec<usize>, Vec<f32>) = timesteps
@@ -883,7 +904,7 @@ fn curve_coordinates(table: Tensor<2>, timesteps: &[f32], device: &Device) -> Te
         .select(0, index_tensor(lower.iter().copied(), device));
     let end = table.select(0, index_tensor(upper, device));
     let count = timesteps.len();
-    let weight = Tensor::<2>::from_data(TensorData::new(weight, [count, 1]), device);
+    let weight = Tensor::<2>::from_data(TensorData::new(weight, [count, 1]), (device, DType::F32));
     start.clone() + (end - start) * weight
 }
 
@@ -891,8 +912,8 @@ fn curve_coordinates(table: Tensor<2>, timesteps: &[f32], device: &Device) -> Te
 /// for one forward, so blocks can be replayed one at a time.
 pub struct H3Shared {
     /// The input of every AdaLN projection, one row per timestep: the
-    /// activated timestep embedding, or the curve coordinates in the pruned
-    /// form.
+    /// activated timestep embedding, or the curve coordinates (f32) in the
+    /// pruned form.
     pub adaln_in: Tensor<2>,
     /// For every row, its row in a block's modulation table:
     /// `timestep_index · 3 + tag`.
@@ -956,7 +977,7 @@ pub struct H3Dit {
     pub condition_proj: Linear,
     /// The timestep MLP. Present in the full AdaLN form only.
     pub time_embedder: Option<H3TimeEmbedder>,
-    /// The curve table `[grid, rank]`. Present in the pruned form only.
+    /// The curve table `[grid, rank]`, f32. Present in the pruned form only.
     pub adaln_t_table: Option<Param<Tensor<2>>>,
     /// The text refiner.
     pub token_refiner: H3TokenRefiner,
@@ -997,7 +1018,7 @@ impl H3Dit {
             }
             AdaLn::Pruned { grid, rank } => {
                 assert!(grid >= 2, "a curve table needs two rows, not {grid}");
-                let table = Param::from_tensor(Tensor::zeros([grid, rank], device));
+                let table = Param::from_tensor(Tensor::zeros([grid, rank], (device, DType::F32)));
                 (None, Some(table))
             }
         };
@@ -1018,9 +1039,7 @@ impl H3Dit {
                 .collect(),
             final_layer: H3FinalLayer {
                 norm: rms_norm(h, config.final_norm_eps, device),
-                adaln_proj: H3AdaLnProj {
-                    linear: linear(config.adaln_in_dim(), 2 * h),
-                },
+                adaln_proj: H3AdaLnProj::init(&config, 2 * h, device),
                 video_out: linear(h, config.video_patch_dim()),
                 audio_out: linear(h, config.audio_in_channels),
             },
@@ -1032,10 +1051,11 @@ impl H3Dit {
     ///
     /// The AdaLN form is read from the file's header (an `adaln_t_table`
     /// makes it pruned, with the table's shape) and replaces `config.adaln`.
-    /// Float tensors of any precision are cast to the device's. The load
-    /// fails if a parameter has no tensor, a tensor has no parameter, a weight
-    /// is stored as integers, or the file's `rope.inv_freq` is not the buffer
-    /// this config computes.
+    /// Float tensors of any precision are cast to the device's, and the pruned
+    /// AdaLN ones to f32. The load fails if a parameter has no tensor, a
+    /// tensor has no parameter or the wrong shape, a weight is stored as
+    /// integers, or the file's `rope.inv_freq` is not the buffer this config
+    /// computes.
     pub fn load(config: H3DitConfig, path: &Path, device: &Device) -> Result<Self> {
         let context = || format!("loading the H3 denoiser from {}", path.display());
         refuse_integer_weights(path, WeightFile::Denoiser).with_context(context)?;
@@ -1058,8 +1078,11 @@ impl H3Dit {
             );
         }
 
+        let cast = H3CastAdapter {
+            pruned: matches!(config.adaln, AdaLn::Pruned { .. }),
+            device: device.settings().float_dtype.into(),
+        };
         let mut model = Self::init(config, device);
-        let cast = FloatCastAdapter::to(device.settings().float_dtype.into());
         // `BaseLinear` is an enum in the module tree; without this its variant
         // name would sit in every key path.
         let mut store = SafetensorsStore::from_file(path)
@@ -1322,6 +1345,33 @@ fn push_sites<'a>(
     ];
     for (name, base) in SITE_NAMES.iter().zip(bases) {
         out.push((format!("{prefix}.{name}"), base));
+    }
+}
+
+/// Casts float tensors on load: the pruned AdaLN tensors to f32, every other
+/// one to the device's precision.
+#[derive(Clone)]
+struct H3CastAdapter {
+    pruned: bool,
+    device: DType,
+}
+
+impl ModuleAdapter for H3CastAdapter {
+    fn adapt(&self, tensor: PackTensor, ctx: ModuleContext<'_>) -> PackTensor {
+        let adaln = tensor
+            .name
+            .split('.')
+            .any(|segment| segment == TABLE_KEY || segment == "adaln_proj");
+        let target = if self.pruned && adaln {
+            DType::F32
+        } else {
+            self.device
+        };
+        FloatCastAdapter::to(target).adapt(tensor, ctx)
+    }
+
+    fn clone_box(&self) -> Box<dyn ModuleAdapter> {
+        Box::new(self.clone())
     }
 }
 
