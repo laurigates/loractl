@@ -1058,7 +1058,7 @@ impl H3Dit {
     /// computes.
     pub fn load(config: H3DitConfig, path: &Path, device: &Device) -> Result<Self> {
         let context = || format!("loading the H3 denoiser from {}", path.display());
-        refuse_integer_weights(path, WeightFile::Denoiser).with_context(context)?;
+        refuse_integer_weights(path, WeightFile::H3Denoiser).with_context(context)?;
         let header = NativeHeader::read(path).with_context(context)?;
         let config = config.with_adaln(header.adaln);
         if let Some(stored) = &header.rope_inv_freq {

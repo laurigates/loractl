@@ -638,6 +638,12 @@ fn loader_refuses_missing_foreign_and_inconsistent_tensors() {
     });
     let err = format!("{:#}", load(&int8).expect_err("int8 weights"));
     assert!(err.contains("integer-quantized"), "{err}");
+    // The advice is about this loader, not the Krea 2 one.
+    assert!(err.contains("only bf16, f16 and f32"), "{err}");
+    assert!(
+        !err.contains("fp8") && !err.contains("compute.quant"),
+        "{err}"
+    );
 }
 
 /// The two fused weights have a row order that the shape cannot show. Both
