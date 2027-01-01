@@ -647,6 +647,14 @@ qwen3vl-real-reference:
 mmdit-reference:
     uv run reference/mmdit_reference.py --out crates/loractl-core/tests/fixtures
 
+# Regenerate the checked-in tiny MiniMax H3 denoiser fixtures (#204): the full
+# and the pruned AdaLN form, each with its golden. Installs diffusers at a
+# pinned commit and downloads its layout converter at the same commit; torch
+# via uv. No model weights are downloaded.
+[group('maintenance')]
+h3-dit-reference:
+    uv run reference/h3_dit_reference.py --out crates/loractl-core/tests/fixtures
+
 # Regenerate the checked-in Krea 2 sampler golden from the tiny MMDiT weights
 # (downloads krea-ai/krea-2's sampling.py at a pinned commit; torch via uv).
 [group('maintenance')]
