@@ -24,12 +24,13 @@ permissions:
 
 concurrency:
   group: docs-drift-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   surface:
     name: surf lint + check
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7.0.1
       - name: surf lint (every anchor resolves)
