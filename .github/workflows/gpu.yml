@@ -19,12 +19,19 @@ name: GPU
 # runner fails at "Set up job"). Hosted CI cannot exercise this file, so a
 # `gh workflow run gpu.yml` dispatch is the only check after bumping an action.
 #
-#   gh workflow run gpu.yml                          # cuda smokes (default)
-#   gh workflow run gpu.yml -f suite=all             # cuda + wgpu smokes
-#   gh workflow run gpu.yml -f int8_probe=true       # + the #96 int8 proof
-#   gh workflow run gpu.yml -f bench=true            # + the #110 throughput bench
-#   gh workflow run gpu.yml -f quant_footprint="krea2 h3-pruned"
-#                                                    # + the #204 footprint probe
+# `bench_dataset` is a required input without a default, so every dispatch passes
+# it. Only the bench reads it; the other dispatches pass a placeholder.
+#
+#   # cuda smokes (default)
+#   gh workflow run gpu.yml -f bench_dataset=unused
+#   # cuda + wgpu smokes
+#   gh workflow run gpu.yml -f bench_dataset=unused -f suite=all
+#   # + the #96 int8 proof
+#   gh workflow run gpu.yml -f bench_dataset=unused -f int8_probe=true
+#   # + the #110 throughput bench
+#   gh workflow run gpu.yml -f bench_dataset=/path/on/the/runner -f bench=true
+#   # + the #204 footprint probe
+#   gh workflow run gpu.yml -f bench_dataset=unused -f quant_footprint="krea2 h3-pruned"
 
 on:
   workflow_dispatch:
