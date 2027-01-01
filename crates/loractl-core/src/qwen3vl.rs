@@ -126,12 +126,78 @@ impl Qwen3VlConfig {
         }
     }
 
+    /// MiniMax H3's conditioner (#204): Qwen3-VL-32B's text trunk, tapped once
+    /// at `hidden_states[50]`. Fields are `text_config` of the checkpoint's
+    /// `config.json`; the tap is diffusers' `text_encoder_layer`. The
+    /// checkpoint has 64 decoder layers, of which the tap needs the first 50.
+    /// Used by [`crate::h3_cond`].
+    pub fn h3_32b() -> Self {
+        Self {
+            hidden_size: 5120,
+            num_heads: 64,
+            num_kv_heads: 8,
+            head_dim: 128,
+            intermediate_size: 25_600,
+            vocab_size: 151_936,
+            rms_norm_eps: 1e-6,
+            rope_theta: 5_000_000.0,
+            select_layers: vec![50],
+        }
+    }
+
+    /// The tiny H3 fixture config: [`tiny`](Self::tiny) with the vocabulary of
+    /// the fixture's tokenizer and one tap, at layer 3 of the fixture's 4.
+    /// Must match `reference/h3_cond_reference.py`.
+    pub fn tiny_h3() -> Self {
+        Self {
+            vocab_size: 310,
+            select_layers: vec![3],
+            ..Self::tiny()
+        }
+    }
+
     /// Decoder layers the trunk must build/load: `max(select_layers)`.
     pub fn num_layers(&self) -> usize {
         *self
             .select_layers
             .last()
             .expect("select_layers is non-empty")
+    }
+
+    /// The tensors of one decoder layer as a checkpoint stores them: each
+    /// name relative to the layer (`self_attn.q_proj.weight`) with its shape,
+    /// projections in PyTorch's `[out, in]` order.
+    pub fn layer_tensors(&self) -> Vec<(&'static str, Vec<usize>)> {
+        let (h, hd, mlp) = (self.hidden_size, self.head_dim, self.intermediate_size);
+        let (q, kv) = (self.num_heads * hd, self.num_kv_heads * hd);
+        vec![
+            ("input_layernorm.weight", vec![h]),
+            ("post_attention_layernorm.weight", vec![h]),
+            ("self_attn.q_proj.weight", vec![q, h]),
+            ("self_attn.k_proj.weight", vec![kv, h]),
+            ("self_attn.v_proj.weight", vec![kv, h]),
+            ("self_attn.o_proj.weight", vec![h, q]),
+            ("self_attn.q_norm.weight", vec![hd]),
+            ("self_attn.k_norm.weight", vec![hd]),
+            ("mlp.gate_proj.weight", vec![mlp, h]),
+            ("mlp.up_proj.weight", vec![mlp, h]),
+            ("mlp.down_proj.weight", vec![h, mlp]),
+        ]
+    }
+
+    /// Parameters in one decoder layer.
+    pub fn layer_param_count(&self) -> u64 {
+        self.layer_tensors()
+            .iter()
+            .map(|(_, shape)| shape.iter().map(|&d| d as u64).product::<u64>())
+            .sum()
+    }
+
+    /// Parameters the trunk loads: the embedding table and
+    /// [`num_layers`](Self::num_layers) decoder layers.
+    pub fn text_param_count(&self) -> u64 {
+        self.vocab_size as u64 * self.hidden_size as u64
+            + self.num_layers() as u64 * self.layer_param_count()
     }
 }
 
@@ -296,7 +362,7 @@ pub struct DecoderLayer {
 }
 
 impl DecoderLayer {
-    fn init(config: &Qwen3VlConfig, device: &Device) -> Self {
+    pub(crate) fn init(config: &Qwen3VlConfig, device: &Device) -> Self {
         Self {
             input_layernorm: RmsNorm::init(config.hidden_size, config.rms_norm_eps, device),
             self_attn: SelfAttention::init(config, device),
@@ -309,7 +375,7 @@ impl DecoderLayer {
         }
     }
 
-    fn forward(
+    pub(crate) fn forward(
         &self,
         x: Tensor<3>,
         rope: &(Tensor<2>, Tensor<2>),
@@ -541,7 +607,7 @@ fn attention_masks(attention_mask: Tensor<2, Int>, device: &Device) -> Tensor<4>
 }
 
 /// The additive causal mask `[1, 1, s, s]`: [`MASK_NEG`] above the diagonal.
-fn causal_mask(s: usize, device: &Device) -> Tensor<4> {
+pub(crate) fn causal_mask(s: usize, device: &Device) -> Tensor<4> {
     let mut causal = vec![0.0f32; s * s];
     for i in 0..s {
         for j in (i + 1)..s {
@@ -552,7 +618,12 @@ fn causal_mask(s: usize, device: &Device) -> Tensor<4> {
 }
 
 /// [`rope_tables_at`] for the plain positions `0..seq`.
-fn rope_tables(seq: usize, head_dim: usize, theta: f64, device: &Device) -> (Tensor<2>, Tensor<2>) {
+pub(crate) fn rope_tables(
+    seq: usize,
+    head_dim: usize,
+    theta: f64,
+    device: &Device,
+) -> (Tensor<2>, Tensor<2>) {
     let positions: Vec<usize> = (0..seq).collect();
     rope_tables_at(&positions, head_dim, theta, device)
 }
