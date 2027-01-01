@@ -230,7 +230,7 @@ subfolders. YAML + env only (`LORACTL_DATASET__CLIPS`).
 | `clips` | Subfolders | A frame count off the model's grid |
 |---|---|---|
 | `none` (default) | not read | — |
-| `snap` | each one is a clip | trimmed down to the grid, keeping the first frames, with a warning that lists the clips |
+| `snap` | each one is a clip | trimmed down to the grid, keeping the first frames, with a warning that counts the trimmed clips and names the first three |
 | `exact` | each one is a clip | an error naming the folder |
 
 A clip is a folder of numbered frames with its caption beside it. An image file
@@ -249,7 +249,11 @@ my-clips/
   numbers must run without a gap, under one name prefix, and the frames must
   be one size; anything else in the folder is an error naming the file. Hidden
   files and hidden folders are skipped. Video files are not decoded: extract
-  the frames first, for example `mkdir walk && ffmpeg -i walk.mp4 walk/%04d.png`.
+  the frames first, for example
+  `mkdir walk && ffmpeg -i walk.mp4 -vf fps=24 walk/%04d.png`.
+- **Frame rate.** MiniMax H3 works at a fixed 24 frames per second, and a folder
+  of frames does not record a rate. The frames are taken to be 24 fps, and
+  loractl cannot check this: frames extracted at 60 fps train as slow motion.
 - **Frame counts.** MiniMax H3 encodes one frame, or `17n + 5` frames (22, 39,
   56, …). Under `snap` a 45-frame clip trains on its first 39 and the other six
   are not encoded. A clip of 2 to 21 frames is an error under either setting.
@@ -261,6 +265,8 @@ my-clips/
 - **The cache** holds one latent per clip, keyed by the folder name, the frames
   it trained on and their count. Editing a frame past the trained count
   re-encodes nothing. `loractl cache prune` keeps the entries of current clips.
+  In a folder without images it runs only when the cache holds a latent of one
+  of the clips, and is an error otherwise.
 
 Latents and conditioning are encoded once and cached under
 `<dataset>/.loractl-cache/`, keyed by file name, **content**, bucket shape, and
