@@ -11,7 +11,7 @@ use clap::{ArgAction, Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use clap_complete::Shell;
 use figment::{
     Figment,
-    providers::{Env, Format, Yaml},
+    providers::{Env, Format, Serialized, Yaml},
 };
 use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
 use loractl_core::history::RUN_HISTORY_KEY;
@@ -280,8 +280,22 @@ fn parse_quant(s: &str) -> Result<Quant, String> {
 
 #[derive(Args)]
 struct TrainCmd {
-    /// Path to the training config (YAML).
+    /// The training config (YAML), or a folder that holds exactly one `.yaml`
+    /// or `.yml` file. A config without `dataset.path` trains on the images in
+    /// its own folder.
     config: PathBuf,
+
+    /// Before training, write a caption for every image in `dataset.path` that
+    /// has no caption file, as `captions draft --with PROGRAM` does. The first
+    /// of `metadata.trigger_words` is put in front of any draft lacking it. If
+    /// the program fails on an image, training does not start; running again
+    /// retries only the images without a caption.
+    #[arg(long, value_name = "PROGRAM")]
+    caption_with: Option<PathBuf>,
+
+    /// Arguments for the captioning program, after `--`.
+    #[arg(last = true, value_name = "ARGS", requires = "caption_with")]
+    caption_args: Vec<std::ffi::OsString>,
 
     /// Override the learning rate from the config.
     #[arg(long)]
@@ -537,13 +551,19 @@ pub fn run(cli: Cli) -> Result<ExitCode> {
         Command::Captions(CaptionsCommand::Check {
             dataset,
             trigger_words,
-        }) => captions_check(&dataset, &trigger_words),
+        }) => captions_check(&mut std::io::stdout(), &dataset, &trigger_words),
         Command::Captions(CaptionsCommand::Draft {
             dataset,
             program,
             trigger_word,
             args,
-        }) => captions_draft(&dataset, &program, &args, trigger_word),
+        }) => captions_draft(
+            &mut std::io::stdout(),
+            &dataset,
+            &program,
+            &args,
+            trigger_word.as_deref(),
+        ),
         Command::Sample(cmd) => sample(cmd),
         Command::Inspect(cmd) => inspect(cmd),
         Command::Init(cmd) => init(cmd),
@@ -561,11 +581,13 @@ pub fn run(cli: Cli) -> Result<ExitCode> {
 /// The file in the dataset folder that `captions draft` appends failures to.
 const DRAFT_LOG: &str = "captions-draft.log";
 
+/// Draft the missing captions in `dataset`, reporting to `out`.
 fn captions_draft(
+    out: &mut dyn std::io::Write,
     dataset: &Path,
     program: &Path,
     args: &[std::ffi::OsString],
-    trigger_word: Option<String>,
+    trigger_word: Option<&str>,
 ) -> Result<()> {
     let missing = loractl_core::captions::check_captions(dataset, &[])?.missing;
     let log_path = dataset.join(DRAFT_LOG);
@@ -588,7 +610,7 @@ fn captions_draft(
                 continue;
             }
         };
-        let caption = loractl_core::captions::with_trigger(&caption, trigger_word.as_deref());
+        let caption = loractl_core::captions::with_trigger(&caption, trigger_word);
         // `create_new`: a caption written by hand meanwhile is not replaced.
         let mut file = std::fs::File::create_new(&caption_path)
             .with_context(|| format!("creating {}", caption_path.display()))?;
@@ -597,15 +619,19 @@ fn captions_draft(
             let _ = std::fs::remove_file(&caption_path);
             return Err(e).with_context(|| format!("writing {}", caption_path.display()));
         }
-        println!("{}: {caption}", caption_path.display());
+        writeln!(out, "{}: {caption}", caption_path.display())?;
     }
     if missing.is_empty() {
-        println!("every image already has a caption file");
+        writeln!(out, "every image already has a caption file")?;
     }
-    println!();
-    captions_check(dataset, &Vec::from_iter(trigger_word))?;
+    writeln!(out)?;
+    captions_check(
+        out,
+        dataset,
+        &Vec::from_iter(trigger_word.map(str::to_string)),
+    )?;
     if !failures.is_empty() {
-        println!();
+        writeln!(out)?;
         anyhow::bail!(
             "the captioner failed on {} of {attempted} images; run again to retry them \
              (full output in {}):{}",
@@ -692,9 +718,17 @@ fn log_draft_failure(log: &Path, image: &Path, reason: &str, stderr: &[u8]) -> R
         .with_context(|| format!("writing {}", log.display()))
 }
 
-fn captions_check(dataset: &Path, trigger_words: &[String]) -> Result<()> {
+fn captions_check(
+    out: &mut dyn std::io::Write,
+    dataset: &Path,
+    trigger_words: &[String],
+) -> Result<()> {
     let report = loractl_core::captions::check_captions(dataset, trigger_words)?;
-    println!("{} images, {} captioned", report.images, report.captioned);
+    writeln!(
+        out,
+        "{} images, {} captioned",
+        report.images, report.captioned
+    )?;
     let sections = [
         ("no caption file (trains unconditioned)", &report.missing),
         ("empty caption (trains unconditioned)", &report.empty),
@@ -705,16 +739,19 @@ fn captions_check(dataset: &Path, trigger_words: &[String]) -> Result<()> {
     ];
     for (title, paths) in sections {
         if !paths.is_empty() {
-            println!("\n{title}: {}", paths.len());
+            writeln!(out, "\n{title}: {}", paths.len())?;
             for path in paths {
-                println!("  {}", path.display());
+                writeln!(out, "  {}", path.display())?;
             }
         }
     }
     if !report.shared.is_empty() {
-        println!("\nin nearly every caption, so hard to separate from the subject:");
+        writeln!(
+            out,
+            "\nin nearly every caption, so hard to separate from the subject:"
+        )?;
         for (phrase, count) in &report.shared {
-            println!("  {count}/{}  {phrase}", report.captioned);
+            writeln!(out, "  {count}/{}  {phrase}", report.captioned)?;
         }
     }
     Ok(())
@@ -725,12 +762,36 @@ fn captions_check(dataset: &Path, trigger_words: &[String]) -> Result<()> {
 /// overrides are applied by the caller after extraction (they're the last
 /// word).
 ///
+/// `path` may also be a folder (see [`config_in_folder`]). Below every source
+/// sits one default: `dataset.path` is the folder the config is in. It is
+/// canonical because a resume compares dataset folders by name, and `.` and
+/// `..` have none. A folder name that is not UTF-8 cannot be a config value, so
+/// it gives no default.
+///
 /// Every schema struct rejects unknown keys (#246), so the env layer only
 /// forwards variables addressing a [`TrainConfig::TOP_LEVEL_KEYS`] section:
 /// `LORACTL_API_TOKEN` and friends share the prefix without being config.
 fn load_config(path: &Path) -> Result<TrainConfig> {
-    Figment::new()
-        .merge(Yaml::file(path))
+    let is_folder = std::fs::metadata(path)
+        .with_context(|| format!("reading config {}", path.display()))?
+        .is_dir();
+    let path = if is_folder {
+        config_in_folder(path)?
+    } else {
+        path.to_path_buf()
+    };
+    let folder = std::path::absolute(&path)?
+        .parent()
+        .context("a config file is always in a folder")?
+        .canonicalize()
+        .with_context(|| format!("resolving the folder of {}", path.display()))?;
+    let defaults = match folder.to_str() {
+        Some(folder) => Figment::from(Serialized::default("dataset.path", folder)),
+        None => Figment::new(),
+    };
+    defaults
+        // Exact: `Yaml::file` would also look in every parent directory.
+        .merge(Yaml::file_exact(&path))
         .merge(
             Env::prefixed("LORACTL_")
                 .filter(|k| TrainConfig::is_env_key(k.as_str()))
@@ -738,6 +799,40 @@ fn load_config(path: &Path) -> Result<TrainConfig> {
         )
         .extract()
         .with_context(|| format!("loading config from {}", path.display()))
+}
+
+/// The one YAML file directly in `folder`. Hidden files are ignored: macOS
+/// leaves a `._name.yaml` next to each file it copies to a foreign disk.
+fn config_in_folder(folder: &Path) -> Result<PathBuf> {
+    let mut configs = Vec::new();
+    for entry in std::fs::read_dir(folder)
+        .with_context(|| format!("reading config folder {}", folder.display()))?
+    {
+        let path = entry?.path();
+        let is_yaml = path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("yaml") || e.eq_ignore_ascii_case("yml"));
+        let is_hidden = path
+            .file_name()
+            .is_some_and(|n| n.as_encoded_bytes().starts_with(b"."));
+        if is_yaml && !is_hidden && path.is_file() {
+            configs.push(path);
+        }
+    }
+    configs.sort();
+    match &configs[..] {
+        [config] => Ok(config.clone()),
+        [] => anyhow::bail!("no .yaml or .yml config in {}", folder.display()),
+        several => anyhow::bail!(
+            "{} configs in {}; name the one to train:{}",
+            several.len(),
+            folder.display(),
+            several
+                .iter()
+                .map(|path| format!("\n  {}", path.display()))
+                .collect::<String>()
+        ),
+    }
 }
 
 /// Resolve the effective [`TrainConfig`] for a train command, layering every
@@ -1146,6 +1241,25 @@ const INTERRUPTED: u8 = 130;
 
 fn train(cmd: TrainCmd) -> Result<ExitCode> {
     let config = resolve_config(&cmd)?;
+    // The trainer factory — the constructor seam the load-bearing invariant
+    // protects. Routing on `model.base` lives in core (`select_trainer`) so
+    // the CLI and the API cannot drift apart.
+    let mut trainer = select_trainer(&config);
+
+    if let Some(program) = &cmd.caption_with {
+        // Captioning can take long or cost money, so refuse invalid config
+        // values first. A missing model or a resume conflict still shows later.
+        trainer.validate(&config)?;
+        // stderr: stdout is reserved for `adapter: <path>`.
+        captions_draft(
+            &mut std::io::stderr(),
+            &config.dataset.path,
+            program,
+            &cmd.caption_args,
+            config.metadata.trigger_words.first().map(String::as_str),
+        )
+        .context("captioning failed, so training was not started")?;
+    }
 
     std::fs::create_dir_all(&config.output.dir)
         .with_context(|| format!("creating output dir {}", config.output.dir.display()))?;
@@ -1154,10 +1268,6 @@ fn train(cmd: TrainCmd) -> Result<ExitCode> {
     let stop = StopSignal::new();
     stop_on_ctrl_c(stop.clone(), bar.clone())?;
 
-    // The trainer factory — the constructor seam the load-bearing invariant
-    // protects. Routing on `model.base` lives in core (`select_trainer`) so
-    // the CLI and the API cannot drift apart.
-    let mut trainer = select_trainer(&config);
     match run_with(trainer.as_mut(), &config, &stop, &bar)? {
         RunOutcome::Finished(adapter) => {
             println!("adapter: {}", adapter.display());
@@ -1337,6 +1447,8 @@ mod tests {
     fn cmd_for(config: &str) -> TrainCmd {
         TrainCmd {
             config: config.into(),
+            caption_with: None,
+            caption_args: Vec::new(),
             lr: None,
             steps: None,
             backend: None,
@@ -1400,6 +1512,106 @@ mod tests {
             assert_eq!(config.steps, 10);
             Ok(())
         });
+    }
+
+    /// [`YAML`] without its `dataset` section.
+    const YAML_IN_DATASET: &str = "model:\n  base: synthetic\nlora: {}\n";
+
+    #[test]
+    fn a_folder_resolves_to_its_one_yaml_and_is_the_dataset() {
+        Jail::expect_with(|jail| {
+            let images = jail.create_dir("images")?.canonicalize().unwrap();
+            jail.create_dir("images/sub")?;
+            jail.create_dir("images/folder.yaml")?;
+            jail.create_file("images/run.YML", &format!("steps: 7\n{YAML_IN_DATASET}"))?;
+            jail.create_file("images/._run.yml", "not a config")?;
+            jail.create_file("images/a.txt", "a caption")?;
+
+            for given in ["images", "images/", "images/run.YML"] {
+                let config = resolve_config(&cmd_for(given)).expect(given);
+                assert_eq!(config.steps, 7, "{given}");
+                assert_eq!(config.dataset.path, images, "{given}");
+            }
+
+            // The default must not stay `.` or `..`, which have no name.
+            for (cwd, given) in [("images", "."), ("images", "run.YML"), ("images/sub", "..")] {
+                jail.change_dir(images.join("..").join(cwd))?;
+                let config = resolve_config(&cmd_for(given)).expect(given);
+                assert_eq!(config.dataset.path, images, "{given}");
+            }
+            // Still in `images/sub`: a config in a parent directory is not picked up.
+            assert!(resolve_config(&cmd_for("run.YML")).is_err());
+            Ok(())
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_folder_name_that_is_not_utf8_only_loses_the_default() {
+        use std::os::unix::ffi::OsStrExt;
+        Jail::expect_with(|jail| {
+            let folder = jail
+                .directory()
+                .join(std::ffi::OsStr::from_bytes(b"caf\xe9"));
+            std::fs::create_dir(&folder).unwrap();
+            let mut cmd = cmd_for("");
+            cmd.config = folder.join("run.yaml");
+            std::fs::write(&cmd.config, YAML).unwrap();
+            assert_eq!(resolve_config(&cmd).expect("resolve").steps, 10);
+            std::fs::write(&cmd.config, YAML_IN_DATASET).unwrap();
+            assert!(resolve_config(&cmd).is_err());
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn the_config_folder_is_the_lowest_layer_for_dataset_path() {
+        Jail::expect_with(|jail| {
+            jail.create_dir("images")?;
+            jail.create_file(
+                "images/run.yaml",
+                &format!("{YAML_IN_DATASET}dataset:\n  resolution: 256\n"),
+            )?;
+            let images = jail.directory().join("images").canonicalize().unwrap();
+            let config = resolve_config(&cmd_for("images")).expect("resolve");
+            assert_eq!(config.dataset.path, images);
+            assert_eq!(config.dataset.resolution, 256, "the section still merges");
+
+            jail.create_file("images/run.yaml", YAML)?;
+            let config = resolve_config(&cmd_for("images")).expect("resolve");
+            assert_eq!(config.dataset.path, Path::new("unused"), "the file wins");
+
+            jail.set_env("LORACTL_DATASET__PATH", "from-env");
+            let config = resolve_config(&cmd_for("images")).expect("resolve");
+            assert_eq!(config.dataset.path, Path::new("from-env"), "env wins");
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn a_folder_with_no_or_several_configs_is_an_error_naming_them() {
+        Jail::expect_with(|jail| {
+            jail.create_dir("images")?;
+            let error = |path| format!("{:#}", resolve_config(&cmd_for(path)).unwrap_err());
+            assert!(error("images").contains("no .yaml or .yml config in images"));
+            assert!(error("absent").contains("reading config absent"));
+
+            jail.create_file("images/a.yaml", YAML)?;
+            jail.create_file("images/b.yml", YAML)?;
+            let several = error("images");
+            for part in ["2 configs in images", "a.yaml", "b.yml"] {
+                assert!(several.contains(part), "{several}");
+            }
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn captioner_arguments_need_a_captioner() {
+        let parse =
+            |args: &[&str]| Cli::try_parse_from([&["loractl", "train", "."], args].concat());
+        assert!(parse(&["--caption-with", "x", "--", "--style", "y"]).is_ok());
+        assert!(parse(&["--", "--style", "y"]).is_err());
     }
 
     #[test]

@@ -4,6 +4,29 @@ A run is fully described by a YAML config (see `config/examples/lora.yaml`).
 Precedence, lowest to highest: **YAML file → `LORACTL_`-prefixed env vars →
 CLI flags.** Nested keys use `__` in env vars (`LORACTL_OUTPUT__DIR=/tmp/out`).
 
+### Keeping the config with the images
+
+`loractl train` also takes a folder, and uses the `.yaml` or `.yml` file in it:
+
+```sh
+loractl init --preset krea2 -o path/to/my-images/lora.yaml
+loractl train path/to/my-images
+```
+
+- **`dataset.path` can be left out.** It defaults to the folder the config is
+  in, also when you pass the file itself. Delete the placeholder that `init`
+  writes, and the `dataset:` line too if nothing is left under it. Only
+  `loractl train` has this default: `just step-probe`, `just bench` and
+  `loractl-api` need the path in the config.
+- **One config per folder.** With several, the run stops and lists them; pass
+  the file you want instead. Hidden files and subfolders are not searched.
+- **Other relative paths are unchanged.** `output.dir`, `model.base` and a
+  `dataset.path` you do set are relative to the directory you run from, not to
+  the config.
+- **Do not write output into the image folder itself.** Preview images would be
+  trained on by the next run. A subfolder is fine, because subfolders are not
+  scanned.
+
 ## Dataset
 
 The diffusion path reads a **kohya-style folder**: images alongside same-stem
@@ -85,6 +108,23 @@ captioner for any OpenAI-compatible vision server, such as a local Ollama:
 ```sh
 CAPTION_MODEL=<vision-model> loractl captions draft path/to/my-images --with scripts/caption-openai.py --trigger-word "sks woman"
 ```
+
+To draft and train in one command, pass the captioner to `train`:
+
+```sh
+CAPTION_MODEL=<vision-model> loractl train path/to/my-images --caption-with scripts/caption-openai.py
+```
+
+This drafts the missing captions in `dataset.path` and then trains on them, so
+there is no pause to read them. The trigger is the first entry of
+`metadata.trigger_words`; without one, drafts are saved as the captioner wrote
+them. If the captioner fails on any image, training does not start. Invalid
+config values are refused before the captioner runs, but a missing model or a
+conflict with an earlier run in `output.dir` shows only after it; the captions
+are kept. Run the command again to retry those images, or without
+`--caption-with` to train them without a caption. The captioner is a flag and
+not a config key because `loractl-api` accepts configs over HTTP, and a config
+must not be able to name a program to run.
 
 ### Per-tag caption dropout
 
