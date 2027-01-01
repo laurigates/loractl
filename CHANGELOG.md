@@ -1,5 +1,17 @@
 # Changelog
 
+## [2.3.0](https://github.com/laurigates/loractl/compare/v2.2.0...v2.3.0) (2026-12-31)
+
+
+### Features
+
+* **cli:** keep drafting captions after a failure and report them all ([#326](https://github.com/laurigates/loractl/issues/326)) ([836425e](https://github.com/laurigates/loractl/commit/836425ecd778acab8a40d44283e3ca3050c97fe2))
+
+
+### Bug Fixes
+
+* **cli:** stop saving captioner refusals as captions ([#328](https://github.com/laurigates/loractl/issues/328)) ([891def5](https://github.com/laurigates/loractl/commit/891def57b7f0d94f5c8c276d8890b83963cb376b))
+
 ## [2.2.0](https://github.com/laurigates/loractl/compare/v2.1.0...v2.2.0) (2026-12-30)
 
 

@@ -28,6 +28,34 @@ const SHARED_FRACTION: f64 = 0.8;
 /// Below this many captions, "nearly every caption" means nothing.
 const MIN_CAPTIONS_FOR_SHARED: usize = 4;
 
+/// Word sequences a chat model uses to talk to its user and a caption does not.
+const REPLY_PHRASES: [&[&str]; 24] = [
+    &["i'm"],
+    &["i'll"],
+    &["i'd"],
+    &["i've"],
+    &["i", "am"],
+    &["i", "can"],
+    &["i", "can't"],
+    &["i", "cannot"],
+    &["i", "could"],
+    &["i", "couldn't"],
+    &["i", "don't"],
+    &["i", "will"],
+    &["i", "won't"],
+    &["i", "would"],
+    &["i", "must"],
+    &["i", "apologize"],
+    &["my", "apologies"],
+    &["sorry"],
+    &["unfortunately"],
+    &["as", "an", "ai"],
+    &["here's"],
+    &["here", "is"],
+    &["here", "are"],
+    &["let", "me", "know"],
+];
+
 /// What [`check_captions`] found. Paths are sorted.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CaptionReport {
@@ -39,6 +67,8 @@ pub struct CaptionReport {
     pub missing: Vec<PathBuf>,
     /// Images whose caption file is empty.
     pub empty: Vec<PathBuf>,
+    /// Images whose caption [is a chat reply](is_chat_reply).
+    pub replies: Vec<PathBuf>,
     /// Images with a caption that contains none of the trigger words. Empty
     /// when no trigger words were given.
     pub without_trigger: Vec<PathBuf>,
@@ -95,6 +125,7 @@ pub fn check_captions(dir: &Path, trigger_words: &[String]) -> Result<CaptionRep
         .collect();
     let mut missing = Vec::new();
     let mut empty = Vec::new();
+    let mut replies = Vec::new();
     let mut without_trigger = Vec::new();
     let mut captions = Vec::new();
     for image in &images {
@@ -102,6 +133,9 @@ pub fn check_captions(dir: &Path, trigger_words: &[String]) -> Result<CaptionRep
             None => missing.push(image.clone()),
             Some(caption) if caption.is_empty() => empty.push(image.clone()),
             Some(caption) => {
+                if is_chat_reply(&caption) {
+                    replies.push(image.clone());
+                }
                 let all = words(&caption);
                 if !triggers.is_empty() && !triggers.iter().any(|t| contains(&all, t)) {
                     without_trigger.push(image.clone());
@@ -116,6 +150,7 @@ pub fn check_captions(dir: &Path, trigger_words: &[String]) -> Result<CaptionRep
         captioned: captions.len(),
         missing,
         empty,
+        replies,
         without_trigger,
         skipped,
         orphaned,
@@ -140,6 +175,25 @@ pub fn with_trigger(caption: &str, trigger: Option<&str>) -> String {
         }
         _ => caption,
     }
+}
+
+/// Whether `caption` reads as a chat model talking to its user, such as a
+/// refusal or "Here is a caption:", rather than as a caption. Goes by wording,
+/// so it can miss one. Text in double quotes is ignored: it is usually writing
+/// visible in the image.
+pub fn is_chat_reply(caption: &str) -> bool {
+    let caption = caption.replace('\u{2019}', "'");
+    let parts: Vec<&str> = caption.split(['"', '\u{201c}', '\u{201d}']).collect();
+    let unquoted = match parts[..] {
+        // The whole text is quoted, which some models do to every answer.
+        [before, all, after] if before.trim().is_empty() && after.trim().is_empty() => vec![all],
+        _ => parts.into_iter().step_by(2).collect(),
+    };
+    unquoted.into_iter().map(words).any(|words| {
+        REPLY_PHRASES
+            .iter()
+            .any(|phrase| words.windows(phrase.len()).any(|w| w == *phrase))
+    })
 }
 
 fn contains(haystack: &[String], needle: &[String]) -> bool {
@@ -237,6 +291,36 @@ mod tests {
         assert_eq!(add("sks womanly"), "sks woman, sks womanly");
         assert_eq!(with_trigger("a dog", None), "a dog");
         assert_eq!(with_trigger("a dog", Some(" ")), "a dog");
+    }
+
+    #[test]
+    fn chat_replies_are_told_apart_from_captions() {
+        for reply in [
+            "I can't provide a caption for this image, as it contains sexually explicit content. \
+             If you have a non-explicit photo you'd like captioned for training purposes, \
+             I'd be happy to help.",
+            "I can\u{2019}t help with that.",
+            "sks woman, I'm not able to describe this image.",
+            "This image shows explicit content. I cannot caption it.",
+            "\"I won't caption this.\"",
+            "Sorry, but this image can't be captioned.",
+            "As an AI model, describing people is not possible.",
+            "Here is a caption: red coat, standing",
+            "Red coat, standing. Let me know if you want more detail.",
+        ] {
+            assert!(is_chat_reply(reply), "{reply}");
+        }
+        for caption in [
+            "sks woman with tight braids, outdoors, soft light",
+            "t-shirt reading \"I can't even\", standing",
+            "\u{201c}I'm fine\u{201d} printed on a mug, held in both hands",
+            "wearing an I love NY t-shirt, smiling",
+            "World War I uniform, face can't be seen",
+            "her hair is up, his hand here on the table",
+            "",
+        ] {
+            assert!(!is_chat_reply(caption), "{caption}");
+        }
     }
 
     #[test]
