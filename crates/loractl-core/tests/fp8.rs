@@ -206,6 +206,66 @@ fn dequant_per_channel_scale_broadcasts_along_axis0() {
     assert_eq!(values(&snaps, "blk.w.weight"), expected);
 }
 
+/// The dequant splits a large weight across threads. Shapes here span several
+/// tasks, with a short tail and with rows both shorter and longer than a task,
+/// and must equal the one-element-at-a-time formula on every pool size.
+#[test]
+fn dequant_split_across_threads_matches_the_serial_formula() {
+    let lut = e4m3fn_lut();
+    let dir = TempDir::new("fp8-parallel");
+    // `% 127` keeps the NaN byte 0x7f out; the odd stride never aligns with a row.
+    let weight = |rows: usize, cols: usize| -> Vec<u8> {
+        (0..rows * cols).map(|i| (i * 31 % 127) as u8).collect()
+    };
+    let cases = [
+        ("scalar", 3, 70_001, vec![0.37f32]),
+        (
+            "short_rows",
+            5_003,
+            41,
+            (0..5_003).map(|i| 0.1 + i as f32).collect(),
+        ),
+        ("long_rows", 3, 70_001, vec![0.5, -1.25, 3.0]),
+        ("no_columns", 3, 0, vec![0.5, -1.25, 3.0]),
+    ];
+    for (name, rows, cols, scale) in cases {
+        let bytes = weight(rows, cols);
+        let expected: Vec<u32> = bytes
+            .iter()
+            .enumerate()
+            .map(|(i, &b)| {
+                let s = if scale.len() == 1 {
+                    scale[0]
+                } else {
+                    scale[i / cols]
+                };
+                (lut[b as usize] * s).to_bits()
+            })
+            .collect();
+        let path = write_st(
+            &dir,
+            &format!("{name}.safetensors"),
+            &[
+                ("w.weight", fp8(vec![rows, cols], bytes)),
+                ("w.weight_scale", f32_tensor(vec![scale.len()], &scale)),
+            ],
+        );
+        let snaps = load_fp8_snapshots(&path).expect("snapshots");
+        for threads in [1, 7] {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .expect("a pool");
+            let got: Vec<u32> = pool
+                .install(|| values(&snaps, "w.weight"))
+                .iter()
+                .map(|v| v.to_bits())
+                .collect();
+            assert!(got == expected, "{name} differs on {threads} threads");
+        }
+    }
+}
+
 #[test]
 fn scale_shape_one_is_treated_as_scalar() {
     let lut = e4m3fn_lut();

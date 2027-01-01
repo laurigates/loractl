@@ -714,8 +714,7 @@ fn tiny_krea2_cuda_int4_trains_e2e() {
 /// `"quantize"`).
 ///
 /// On the real model this loop streams 261 multi-hundred-MiB tensors through
-/// dequant → quantize → store over minutes with nothing else on the wire, so
-/// it is the single most valuable phase to report. Pinned here on the 53-site
+/// dequant → quantize → store with nothing else on the wire. Pinned here on the 53-site
 /// tiny bundle: the skeleton build announces itself, every per-site report
 /// carries `done`/`total` counting the base linears, and — the property that
 /// keeps the real run from drowning in events — the per-site reports are

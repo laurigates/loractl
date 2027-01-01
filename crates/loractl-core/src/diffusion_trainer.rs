@@ -1318,8 +1318,7 @@ pub fn load_quant_module(
     }
     for (site, (path_key, base)) in bases.into_iter().enumerate() {
         // Throttled to ~100 updates: on the real model this loop dequantizes,
-        // quantizes and stores 261 multi-hundred-MiB tensors over minutes, so
-        // it is the phase most worth reporting — but not 261 times over.
+        // quantizes and stores 261 multi-hundred-MiB tensors.
         if emit_every(site, site_count) {
             emit_counted(
                 sink,
