@@ -15,13 +15,13 @@ use figment::{
 };
 use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
 use loractl_core::history::RUN_HISTORY_KEY;
-use loractl_core::metadata::rfc3339_utc;
+use loractl_core::metadata::{rfc3339_utc, unix_now};
 use loractl_core::{
     BackendKind, Precision, Quant, RunOutcome, RunRecord, StopSignal, TaskKind, TrainConfig,
     TrainEvent, Trainer, is_builtin_demo_base, read_history, select_trainer,
 };
 use sentry::integrations::tracing::{BreadcrumbLayer, ErrorLayer, SpanLayer};
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
@@ -393,10 +393,10 @@ struct TrainCmd {
 
 #[derive(Subcommand)]
 enum CaptionsCommand {
-    /// Report missing or empty captions, captions without the trigger, files
-    /// training skips, and phrases that nearly every caption shares. Changes
-    /// nothing. Findings do not change the exit code; a folder with no images
-    /// is an error.
+    /// Report missing or empty captions, refusals and other chat replies saved
+    /// as captions, captions without the trigger, files training skips, and
+    /// phrases that nearly every caption shares. Changes nothing. Findings do
+    /// not change the exit code; a folder with no images is an error.
     Check {
         /// The dataset folder (`dataset.path`).
         dataset: PathBuf,
@@ -411,8 +411,11 @@ enum CaptionsCommand {
     /// captioning program you supply. Existing caption files are never changed.
     ///
     /// The program runs once per image, as `PROGRAM [ARGS]... IMAGE`, and
-    /// prints the caption to stdout. A failure stops the run; captions already
-    /// written stay, so running again continues from there.
+    /// prints the caption to stdout. An image it fails on, or answers with a
+    /// refusal or other chat reply, is skipped; failures are listed at the end,
+    /// make the exit code non-zero, and are appended with the program's stderr
+    /// to `captions-draft.log` in the dataset folder. Running again retries
+    /// them.
     Draft {
         /// The dataset folder (`dataset.path`).
         dataset: PathBuf,
@@ -555,6 +558,9 @@ pub fn run(cli: Cli) -> Result<ExitCode> {
     .map(|()| ExitCode::SUCCESS)
 }
 
+/// The file in the dataset folder that `captions draft` appends failures to.
+const DRAFT_LOG: &str = "captions-draft.log";
+
 fn captions_draft(
     dataset: &Path,
     program: &Path,
@@ -562,13 +568,26 @@ fn captions_draft(
     trigger_word: Option<String>,
 ) -> Result<()> {
     let missing = loractl_core::captions::check_captions(dataset, &[])?.missing;
+    let log_path = dataset.join(DRAFT_LOG);
+    let mut attempted = 0;
+    let mut failures = Vec::new();
     for image in &missing {
         let caption_path = image.with_extension("txt");
         // Two images sharing a stem share the caption the first one got.
         if caption_path.exists() {
             continue;
         }
-        let caption = run_captioner(program, args, image)?;
+        attempted += 1;
+        let output = run_captioner(program, args, image)?;
+        let caption = match caption_from(&output) {
+            Ok(caption) => caption,
+            Err(reason) => {
+                eprintln!("no caption for {}: {reason}", image.display());
+                log_draft_failure(&log_path, image, &reason, &output.stderr)?;
+                failures.push(format!("\n  {}: {reason}", image.display()));
+                continue;
+            }
+        };
         let caption = loractl_core::captions::with_trigger(&caption, trigger_word.as_deref());
         // `create_new`: a caption written by hand meanwhile is not replaced.
         let mut file = std::fs::File::create_new(&caption_path)
@@ -584,34 +603,93 @@ fn captions_draft(
         println!("every image already has a caption file");
     }
     println!();
-    captions_check(dataset, &Vec::from_iter(trigger_word))
+    captions_check(dataset, &Vec::from_iter(trigger_word))?;
+    if !failures.is_empty() {
+        println!();
+        anyhow::bail!(
+            "the captioner failed on {} of {attempted} images; run again to retry them \
+             (full output in {}):{}",
+            failures.len(),
+            log_path.display(),
+            failures.concat()
+        );
+    }
+    Ok(())
 }
 
-/// Run the user's captioner on one image and return what it printed.
-fn run_captioner(program: &Path, args: &[std::ffi::OsString], image: &Path) -> Result<String> {
+/// Run the user's captioner on one image. Its stderr is shown as it arrives
+/// and also returned. An error means the program could not be run at all.
+fn run_captioner(
+    program: &Path,
+    args: &[std::ffi::OsString],
+    image: &Path,
+) -> Result<std::process::Output> {
     // Absolute, so an image name can never be read as an option.
     let image = std::path::absolute(image)?;
-    let output = std::process::Command::new(program)
+    let context = || format!("running captioner {}", program.display());
+    let mut child = std::process::Command::new(program)
         .args(args)
         .arg(&image)
         .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::inherit())
-        .output()
-        .with_context(|| format!("running captioner {}", program.display()))?;
-    if !output.status.success() {
-        anyhow::bail!(
-            "captioner {} failed on {}: {}",
-            program.display(),
-            image.display(),
-            output.status
-        );
-    }
-    let caption = String::from_utf8(output.stdout)
-        .with_context(|| format!("captioner output for {} is not UTF-8", image.display()))?;
-    if caption.trim().is_empty() {
-        anyhow::bail!("captioner printed nothing for {}", image.display());
-    }
-    Ok(caption)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .with_context(context)?;
+    let mut stderr = child.stderr.take().context("captioner stderr is piped")?;
+    // A thread, so neither pipe can fill up while the other is read.
+    let tee = std::thread::spawn(move || {
+        let mut seen = Vec::new();
+        let mut chunk = [0; 4096];
+        while let Ok(n @ 1..) = stderr.read(&mut chunk) {
+            let _ = std::io::stderr().write_all(&chunk[..n]);
+            seen.extend_from_slice(&chunk[..n]);
+        }
+        seen
+    });
+    let mut output = child.wait_with_output().with_context(context)?;
+    output.stderr = tee.join().expect("the stderr reader does not panic");
+    Ok(output)
+}
+
+/// The caption a captioner printed, or a one-line reason there is none.
+fn caption_from(output: &std::process::Output) -> Result<String, String> {
+    let problem = if !output.status.success() {
+        output.status.to_string()
+    } else {
+        match std::str::from_utf8(&output.stdout) {
+            Ok(caption) if caption.trim().is_empty() => "captioner printed nothing".to_string(),
+            Ok(caption) if loractl_core::captions::is_chat_reply(caption) => {
+                let reply = loractl_core::captions::with_trigger(caption, None);
+                return Err(format!("captioner sent a reply, not a caption: {reply}"));
+            }
+            Ok(caption) => return Ok(caption.to_string()),
+            Err(_) => "captioner output is not UTF-8".to_string(),
+        }
+    };
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    Err(
+        match stderr.lines().rev().find(|line| !line.trim().is_empty()) {
+            Some(line) => format!("{problem}: {}", line.trim()),
+            None => problem,
+        },
+    )
+}
+
+/// Append one failure to the log, with everything the captioner wrote to
+/// stderr.
+fn log_draft_failure(log: &Path, image: &Path, reason: &str, stderr: &[u8]) -> Result<()> {
+    let entry = format!(
+        "{} {}: {reason}\n{}\n",
+        unix_now().map_or("unknown time".to_string(), rfc3339_utc),
+        image.display(),
+        String::from_utf8_lossy(stderr)
+    );
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log)
+        .and_then(|mut file| file.write_all(entry.as_bytes()))
+        .with_context(|| format!("writing {}", log.display()))
 }
 
 fn captions_check(dataset: &Path, trigger_words: &[String]) -> Result<()> {
@@ -620,6 +698,7 @@ fn captions_check(dataset: &Path, trigger_words: &[String]) -> Result<()> {
     let sections = [
         ("no caption file (trains unconditioned)", &report.missing),
         ("empty caption (trains unconditioned)", &report.empty),
+        ("reply from the captioner, not a caption", &report.replies),
         ("caption without a trigger word", &report.without_trigger),
         ("image format training skips", &report.skipped),
         ("caption file with no image", &report.orphaned),

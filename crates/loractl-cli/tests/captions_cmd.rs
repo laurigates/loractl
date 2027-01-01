@@ -15,6 +15,10 @@ fn check_reports_every_kind_of_finding() {
         ("e.png", Some("  \n")),
         ("f.png", None),
         ("g.webp", Some("sks woman")),
+        (
+            "h.png",
+            Some("sks woman, I can't provide a caption for this image."),
+        ),
     ] {
         let path = dir.join(image);
         std::fs::write(&path, "").unwrap();
@@ -37,15 +41,17 @@ fn check_reports_every_kind_of_finding() {
     );
     let path = |name: &str| dir.join(name).display().to_string();
     let expected = format!(
-        "6 images, 4 captioned\n\
+        "7 images, 5 captioned\n\
          \nno caption file (trains unconditioned): 1\n  {}\n\
          \nempty caption (trains unconditioned): 1\n  {}\n\
+         \nreply from the captioner, not a caption: 1\n  {}\n\
          \ncaption without a trigger word: 1\n  {}\n\
          \nimage format training skips: 1\n  {}\n\
          \ncaption file with no image: 1\n  {}\n\
-         \nin nearly every caption, so hard to separate from the subject:\n  4/4  tight braids\n",
+         \nin nearly every caption, so hard to separate from the subject:\n  4/5  tight braids\n",
         path("f.png"),
         path("e.png"),
+        path("h.png"),
         path("d.png"),
         path("g.webp"),
         path("typo.txt"),
@@ -80,6 +86,7 @@ fn a_folder_of_only_skipped_formats_is_reported_and_an_empty_one_is_an_error() {
 
 #[cfg(unix)]
 mod draft {
+    use std::io::{BufRead, BufReader, Read, Write};
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
     use std::process::{Command, Output};
@@ -150,10 +157,19 @@ mod draft {
     }
 
     #[test]
-    fn a_failing_or_silent_captioner_stops_the_run_and_keeps_earlier_captions() {
-        for (tag, on_b, message) in [
-            ("fail", "echo partial; exit 3", "exit status: 3"),
-            ("silent", "exit 0", "printed nothing"),
+    fn a_failed_image_is_skipped_reported_last_and_logged() {
+        for (tag, on_b, reason) in [
+            (
+                "fail",
+                "echo partial; echo loading >&2; echo no vision >&2; exit 3",
+                "exit status: 3: no vision",
+            ),
+            ("silent", "exit 0", "captioner printed nothing"),
+            (
+                "refusal",
+                "echo \"I can't provide a caption for this image.\"; exit 0",
+                "captioner sent a reply, not a caption: I can't provide a caption for this image.",
+            ),
         ] {
             let (dataset, captioner) = fixture(
                 tag,
@@ -162,15 +178,140 @@ mod draft {
             );
             let output = draft(&dataset, &captioner, &[]);
             assert!(!output.status.success());
-            let stderr = String::from_utf8(output.stderr).unwrap();
-            assert!(
-                stderr.contains(message) && stderr.contains("b.png"),
-                "{stderr}"
-            );
             assert_eq!(read(&dataset, "a.txt"), "ok\n");
             assert!(!dataset.join("b.txt").exists());
-            assert!(!dataset.join("c.txt").exists());
+            assert_eq!(read(&dataset, "c.txt"), "ok\n");
+
+            let failure = format!("{}: {reason}", dataset.join("b.png").display());
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            assert!(stderr.contains("failed on 1 of 3 images"), "{stderr}");
+            assert!(stderr.trim_end().ends_with(&failure), "{stderr}");
+            let log = read(&dataset, "captions-draft.log");
+            assert!(log.contains(&failure), "{log}");
+            assert_eq!(log.contains("loading\nno vision\n"), tag == "fail", "{log}");
+
+            // Only the failed image is tried again, and the log is kept.
+            std::fs::write(&captioner, "#!/bin/sh\necho retried\n").unwrap();
+            assert!(draft(&dataset, &captioner, &[]).status.success());
+            assert_eq!(read(&dataset, "a.txt"), "ok\n");
+            assert_eq!(read(&dataset, "b.txt"), "retried\n");
+            assert_eq!(read(&dataset, "captions-draft.log"), log);
             std::fs::remove_dir_all(dataset.parent().unwrap()).ok();
         }
+    }
+
+    #[test]
+    fn a_captioner_that_cannot_be_run_stops_the_run() {
+        let (dataset, captioner) = fixture("absent", &["a.png", "b.png"], "");
+        std::fs::remove_file(&captioner).unwrap();
+        let output = draft(&dataset, &captioner, &[]);
+        assert!(!output.status.success());
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(stderr.contains("running captioner"), "{stderr}");
+        assert!(!dataset.join("captions-draft.log").exists());
+        std::fs::remove_dir_all(dataset.parent().unwrap()).ok();
+    }
+
+    /// Answer one HTTP request with `status` and `body`; returns the API URL.
+    fn answer_once(status: &'static str, body: &'static str) -> String {
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1", server.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let mut request = BufReader::new(server.accept().unwrap().0);
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                request.read_line(&mut line).unwrap();
+                if line.trim().is_empty() {
+                    break;
+                }
+                if let Some(n) = line.to_lowercase().strip_prefix("content-length:") {
+                    length = n.trim().parse().unwrap();
+                }
+            }
+            request.read_exact(&mut vec![0; length]).unwrap();
+            write!(
+                request.get_mut(),
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        });
+        url
+    }
+
+    fn draft_with_openai(tag: &str, url: String) -> (PathBuf, Output) {
+        let (dataset, _) = fixture(tag, &["a.png"], "");
+        let output = Command::new(env!("CARGO_BIN_EXE_loractl"))
+            .args(["captions", "draft"])
+            .arg(&dataset)
+            .arg("--with")
+            .arg(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../scripts/caption-openai.py"
+            ))
+            .env("CAPTION_MODEL", "any")
+            .env("CAPTION_API_URL", url)
+            .env("no_proxy", "127.0.0.1")
+            .output()
+            .expect("run `loractl captions draft`");
+        (dataset, output)
+    }
+
+    #[test]
+    fn the_openai_captioner_says_why_there_is_no_caption() {
+        for (tag, status, body, reason) in [
+            (
+                "openai-400",
+                "400 Bad Request",
+                r#"{"error":{"message":"this model does not support images"}}"#,
+                r#": {"error":{"message":"this model does not support images"}}"#,
+            ),
+            (
+                "openai-refusal",
+                "200 OK",
+                r#"{"choices":[{"finish_reason":"stop","message":{"content":null,"refusal":"not this one"}}]}"#,
+                "the model refused: not this one",
+            ),
+            (
+                "openai-filter",
+                "200 OK",
+                r#"{"choices":[{"finish_reason":"content_filter","message":{"content":"red co"}}]}"#,
+                "incomplete reply (finish_reason: content_filter)",
+            ),
+            (
+                "openai-length",
+                "200 OK",
+                r#"{"choices":[{"finish_reason":"length","message":{"content":"red co"}}]}"#,
+                "incomplete reply (finish_reason: length)",
+            ),
+            (
+                "openai-null",
+                "200 OK",
+                r#"{"choices":[{"finish_reason":"stop","message":{"content":null}}]}"#,
+                "the reply has no text",
+            ),
+        ] {
+            let (dataset, output) = draft_with_openai(tag, answer_once(status, body));
+            assert!(!output.status.success(), "{tag}");
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            assert!(stderr.trim_end().ends_with(reason), "{tag}: {stderr}");
+            assert!(!stderr.contains("Traceback"), "{tag}: {stderr}");
+            assert!(!dataset.join("a.txt").exists(), "{tag}");
+            std::fs::remove_dir_all(dataset.parent().unwrap()).ok();
+        }
+    }
+
+    #[test]
+    fn the_openai_captioner_prints_the_reply() {
+        let body = r#"{"choices":[{"finish_reason":"stop","message":{"content":"red coat","refusal":null}}]}"#;
+        let (dataset, output) = draft_with_openai("openai-ok", answer_once("200 OK", body));
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(read(&dataset, "a.txt"), "red coat\n");
+        std::fs::remove_dir_all(dataset.parent().unwrap()).ok();
     }
 }
