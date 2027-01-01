@@ -20,6 +20,8 @@
 //!   + shift timestep sampler (milestone 8).
 //! - [`h3_flow`] — MiniMax H3's variant of it: reversed model time and target,
 //!   and one shift per stream (#204).
+//! - [`h3_layout`] — MiniMax H3's packed `[text | audio | video]` sequence: row
+//!   order, modality tags, per-row times and rotary positions (#204).
 //! - [`QwenVae`] — the Qwen-Image latent VAE (Krea 2's autoencoder): images
 //!   ↔ normalized f8/16-channel latents, with encode/decode parity vs.
 //!   diffusers (milestone 9).
@@ -92,6 +94,7 @@ pub mod fp8;
 pub mod gpt2;
 pub mod h3_dit;
 pub mod h3_flow;
+pub mod h3_layout;
 pub mod hf;
 pub mod history;
 pub mod image_sample;

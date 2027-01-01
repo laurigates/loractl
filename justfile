@@ -606,6 +606,10 @@ flow-reference:
 h3-flow-reference:
     uv run reference/h3_flow_reference.py > crates/loractl-core/tests/golden/h3_flow.json
 
+# Regenerate the MiniMax H3 packed-sequence layout golden (#204) from diffusers'
+# own pipeline code. Needs network: uv installs diffusers from a pinned git commit.
+h3-layout-reference:
+    uv run reference/h3_layout_reference.py > crates/loractl-core/tests/golden/h3_layout.json
 # Regenerate the checked-in tiny-GPT-2 parity fixture (weights + golden; torch via uv).
 [group('maintenance')]
 gpt2-tiny-reference:
