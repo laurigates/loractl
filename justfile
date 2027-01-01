@@ -679,6 +679,19 @@ fp8-reference:
 convrot-reference:
     uv run reference/convrot_reference.py --out crates/loractl-core/tests/fixtures
 
+# Regenerate the checked-in tiny MiniMax H3 conditioner fixture (#204): a tiny
+# tokenizer, a tiny Qwen3-VL text encoder and the golden tap state. Offline
+# once torch/transformers are installed via uv.
+[group('maintenance')]
+h3-cond-reference:
+    uv run reference/h3_cond_reference.py --out crates/loractl-core/tests/fixtures
+
+# Regenerate the token ids transformers gives the H3 captions under the real
+# tokenizer, from a local copy of MiniMax-H3's tokenizer/ directory. Offline.
+[group('maintenance')]
+h3-cond-real-tokenizer-reference tokenizer_dir:
+    uv run reference/h3_cond_reference.py --out crates/loractl-core/tests/fixtures --real-tokenizer {{tokenizer_dir}}
+
 # Regenerate the LoRA `__metadata__` consumer-contract golden — the metadata
 # keys AUTOMATIC1111's Lora extension reads, extracted from PINNED upstream
 # source (tag v1.10.1) rather than transcribed. Needs network; the emitted

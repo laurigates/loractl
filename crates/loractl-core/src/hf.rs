@@ -29,6 +29,15 @@
 //! A warm cache predates the gating and never reaches the network, which is
 //! why the 401 went unnoticed. Callers should resolve the tokenizer **before**
 //! loading multi-GB checkpoints so a missing credential fails at startup.
+//!
+//! # The MiniMax H3 tokenizer (#204)
+//!
+//! H3's text encoder is Qwen3-VL-32B, and its `tokenizer.json` is another
+//! file than the one above: 7 032 403 bytes, pinned as
+//! [`verify_h3_tokenizer`] checks. The same bytes ship in the ungated,
+//! Apache-2.0 `Qwen/Qwen3-VL-32B-Instruct` repo, so [`fetch_h3_tokenizer`]
+//! takes them from there, at a pinned commit, and sends no token. The seven
+//! tokens H3 adds are not in the file; [`crate::h3_cond`] registers them.
 
 use anyhow::{Context, Result, bail};
 use sha2::{Digest, Sha256};
@@ -59,6 +68,21 @@ const TOKENIZER_LEN: usize = 11_422_650;
 /// The cache filename (SHA-tagged so a future pin bump can't collide with a
 /// stale copy).
 const CACHE_NAME: &str = "qwen3vl-4b-tokenizer.json";
+
+/// The Qwen3-VL-32B `tokenizer.json` MiniMax H3 uses, in the ungated repo it
+/// comes from, at the commit whose copy was compared with H3's own (same git
+/// blob, `c6cc1014128b19d1fc46b1d30a23e3b1d35db421`).
+const H3_TOKENIZER_URL: &str = "https://huggingface.co/Qwen/Qwen3-VL-32B-Instruct/resolve/0cfaf48183f594c314753d30a4c4974bc75f3ccb/tokenizer.json";
+
+/// The pin of that file: MiniMax-H3's `tokenizer/tokenizer.json` (BPE,
+/// 151 643 vocab, 26 added tokens).
+const H3_PINNED: Pin<'static> = Pin {
+    len: 7_032_403,
+    sha256: "a5d85b6dcc535e6b93115a9ef287e6132fdbf30270da6218194ba742261173c7",
+};
+
+/// The cache filename of the H3 tokenizer.
+const H3_CACHE_NAME: &str = "qwen3vl-32b-tokenizer.json";
 
 /// The directory the fetched tokenizer is cached in: `$HF_HOME/loractl`, else
 /// `$XDG_CACHE_HOME/loractl`, else `$HOME/.cache/loractl`. Honoring `HF_HOME`
@@ -194,7 +218,54 @@ pub fn fetch_qwen3vl_tokenizer() -> Result<PathBuf> {
 
 /// [`fetch_qwen3vl_tokenizer`] with the cache dir, URL, token and pin injected.
 fn fetch_with(dir: &Path, url: &str, token: Option<&str>, pin: &Pin<'_>) -> Result<PathBuf> {
-    let cached = dir.join(CACHE_NAME);
+    fetch_pinned(dir, CACHE_NAME, pin, || download(url, token, true))
+}
+
+/// Returns the path to the cached Qwen3-VL-32B tokenizer MiniMax H3 uses,
+/// fetching and verifying it on the first call and reusing the re-verified
+/// cache afterwards. The source repo is public, so no token is sent.
+pub fn fetch_h3_tokenizer() -> Result<PathBuf> {
+    fetch_h3_with(&cache_dir()?, H3_TOKENIZER_URL, &H3_PINNED)
+}
+
+/// [`fetch_h3_tokenizer`] with the cache dir, URL and pin injected.
+fn fetch_h3_with(dir: &Path, url: &str, pin: &Pin<'_>) -> Result<PathBuf> {
+    fetch_pinned(dir, H3_CACHE_NAME, pin, || download(url, None, false))
+}
+
+/// Check that the file at `path` is the pinned H3 tokenizer, byte for byte.
+/// Any copy that passes is the tokenizer H3's text encoder was trained with,
+/// wherever it came from.
+pub fn verify_h3_tokenizer(path: &Path) -> Result<()> {
+    verify(path, &H3_PINNED)
+}
+
+/// Check the file at `path` against `pin`.
+fn verify(path: &Path, pin: &Pin<'_>) -> Result<()> {
+    let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    let got = sha256_hex(&bytes);
+    if bytes.len() != pin.len || got != pin.sha256 {
+        bail!(
+            "{} is not the pinned tokenizer: {} bytes with SHA-256 {got}, expected {} bytes \
+             with SHA-256 {}",
+            path.display(),
+            bytes.len(),
+            pin.len,
+            pin.sha256
+        );
+    }
+    Ok(())
+}
+
+/// The file `cache_name` in `dir` if it matches `pin`, else the result of
+/// `download`, verified against `pin` and written there.
+fn fetch_pinned(
+    dir: &Path,
+    cache_name: &str,
+    pin: &Pin<'_>,
+    download: impl FnOnce() -> Result<Vec<u8>>,
+) -> Result<PathBuf> {
+    let cached = dir.join(cache_name);
 
     // Cache hit: reuse only if it still matches the pin (guards a truncated or
     // tampered cache).
@@ -205,7 +276,7 @@ fn fetch_with(dir: &Path, url: &str, token: Option<&str>, pin: &Pin<'_>) -> Resu
         return Ok(cached);
     }
 
-    let bytes = download(url, token)?;
+    let bytes = download()?;
     if bytes.len() != pin.len {
         bail!(
             "fetched Qwen3-VL tokenizer is {} bytes, expected {} — \
@@ -227,7 +298,7 @@ fn fetch_with(dir: &Path, url: &str, token: Option<&str>, pin: &Pin<'_>) -> Resu
     // mid-write) never leaves a half-written tokenizer at the cache path.
     std::fs::create_dir_all(dir)
         .with_context(|| format!("creating tokenizer cache dir {}", dir.display()))?;
-    let tmp = dir.join(format!("{CACHE_NAME}.{}.tmp", std::process::id()));
+    let tmp = dir.join(format!("{cache_name}.{}.tmp", std::process::id()));
     std::fs::write(&tmp, &bytes).with_context(|| format!("writing {}", tmp.display()))?;
     std::fs::rename(&tmp, &cached).with_context(|| format!("finalizing {}", cached.display()))?;
     Ok(cached)
@@ -267,7 +338,10 @@ fn gate_error(status: u16, had_token: bool) -> String {
 /// repo) but is not forwarded across a redirect to another host
 /// (`RedirectAuthHeaders::SameHost`, set explicitly below), which matters
 /// because HF redirects the file to a pre-signed CDN URL.
-fn download(url: &str, token: Option<&str>) -> Result<Vec<u8>> {
+///
+/// `gated` says whether `url` is in a gated repo: only then is a 401 or 403
+/// reported as the gate.
+fn download(url: &str, token: Option<&str>, gated: bool) -> Result<Vec<u8>> {
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(120)))
         .redirect_auth_headers(ureq::config::RedirectAuthHeaders::SameHost)
@@ -279,7 +353,7 @@ fn download(url: &str, token: Option<&str>) -> Result<Vec<u8>> {
     }
     let mut resp = match req.call() {
         Ok(resp) => resp,
-        Err(ureq::Error::StatusCode(status @ (401 | 403))) => {
+        Err(ureq::Error::StatusCode(status @ (401 | 403))) if gated => {
             bail!(
                 "fetching the Qwen3-VL tokenizer from {url}: {}",
                 gate_error(status, token.is_some())
@@ -812,6 +886,103 @@ mod tests {
         )
         .expect("warm cache resolves offline");
         assert_eq!(path, s.0.join(CACHE_NAME));
+    }
+
+    // ---- the ungated H3 tokenizer (#204) -------------------------------------
+
+    #[test]
+    fn the_h3_tokenizer_is_fetched_without_a_token_into_its_own_cache_file() {
+        let s = Scratch::new();
+        let sha = body_pin_sha();
+        let pin = Pin {
+            len: BODY.len(),
+            sha256: &sha,
+        };
+        // A Krea 2 tokenizer already cached in the same directory, matching
+        // the same pin, must not be served as H3's.
+        std::fs::write(s.0.join(CACHE_NAME), BODY).unwrap();
+
+        let (url, req) = stub("200 OK", BODY.to_vec());
+        let path = fetch_h3_with(&s.0, &url, &pin).expect("a 200 with the pinned body succeeds");
+        assert_eq!(path, s.0.join(H3_CACHE_NAME));
+        assert_ne!(H3_CACHE_NAME, CACHE_NAME);
+        assert_eq!(std::fs::read(&path).unwrap(), BODY);
+        let req = req.join().unwrap().to_ascii_lowercase();
+        assert!(!req.contains("authorization"), "got:\n{req}");
+
+        // The second call is a cache hit: port 1 would refuse a connection.
+        let again = fetch_h3_with(&s.0, "http://127.0.0.1:1/never", &pin).unwrap();
+        assert_eq!(again, path);
+    }
+
+    #[test]
+    fn a_refused_h3_fetch_is_not_reported_as_the_krea_gate() {
+        let s = Scratch::new();
+        let sha = body_pin_sha();
+        for status in ["401 Unauthorized", "403 Forbidden"] {
+            let (url, _req) = stub(status, Vec::new());
+            let err = fetch_h3_with(
+                &s.0,
+                &url,
+                &Pin {
+                    len: BODY.len(),
+                    sha256: &sha,
+                },
+            )
+            .unwrap_err();
+            let text = format!("{err:#}");
+            assert!(text.contains(&status[..3]), "{text}");
+            assert!(!text.contains(GATE_PAGE), "{text}");
+            assert!(!text.contains("HF_TOKEN"), "{text}");
+            assert!(!s.0.join(H3_CACHE_NAME).exists());
+        }
+    }
+
+    #[test]
+    fn an_h3_download_that_misses_the_pin_is_refused() {
+        let s = Scratch::new();
+        let (url, _req) = stub("200 OK", BODY.to_vec());
+        let wrong = "0".repeat(64);
+        let err = fetch_h3_with(
+            &s.0,
+            &url,
+            &Pin {
+                len: BODY.len(),
+                sha256: &wrong,
+            },
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("SHA-256"), "{err:#}");
+        assert!(!s.0.join(H3_CACHE_NAME).exists());
+    }
+
+    #[test]
+    fn a_local_copy_is_checked_against_the_pin() {
+        let s = Scratch::new();
+        let path = s.0.join("tokenizer.json");
+        std::fs::write(&path, BODY).unwrap();
+        let sha = body_pin_sha();
+        let pin = Pin {
+            len: BODY.len(),
+            sha256: &sha,
+        };
+        verify(&path, &pin).expect("the pinned bytes pass");
+
+        // Same length, one byte changed.
+        let mut changed = BODY.to_vec();
+        changed[2] ^= 1;
+        std::fs::write(&path, &changed).unwrap();
+        let text = format!("{:#}", verify(&path, &pin).unwrap_err());
+        assert!(text.contains(&sha256_hex(&changed)), "{text}");
+        assert!(text.contains(&sha), "{text}");
+
+        // The real pin is not the Krea 2 tokenizer's, and not this stub.
+        assert_ne!(H3_PINNED.sha256, TOKENIZER_SHA256);
+        assert_ne!(H3_PINNED.len, TOKENIZER_LEN);
+        std::fs::write(&path, BODY).unwrap();
+        let text = format!("{:#}", verify_h3_tokenizer(&path).unwrap_err());
+        assert!(text.contains(H3_PINNED.sha256), "{text}");
+        assert!(verify_h3_tokenizer(&s.0.join("absent.json")).is_err());
     }
 
     /// Opt-in network proof (never in CI): actually fetch, verify the pin, and

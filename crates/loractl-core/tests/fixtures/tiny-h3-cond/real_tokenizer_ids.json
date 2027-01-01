@@ -1,0 +1,74 @@
+{
+ "file_sha256": "a5d85b6dcc535e6b93115a9ef287e6132fdbf30270da6218194ba742261173c7",
+ "file_len": 7032403,
+ "first_added_id": 151669,
+ "endoftext_id": 151643,
+ "added_token_ids": {
+  "<d>": 151669,
+  "</d>": 151670,
+  "<|cutoff|>": 151671,
+  "<|lyrics_start|>": 151672,
+  "<|lyrics_end|>": 151673,
+  "<|caption_start|>": 151674,
+  "<|caption_end|>": 151675
+ },
+ "captions": [
+  {
+   "text": "a red fox runs across a green field",
+   "ids": [
+    64,
+    2518,
+    38835,
+    8473,
+    3941,
+    264,
+    6176,
+    2070
+   ]
+  },
+  {
+   "text": "A man says <d>hello there</d> and waves.",
+   "ids": [
+    32,
+    883,
+    2727,
+    220,
+    151669,
+    14990,
+    1052,
+    151670,
+    323,
+    16876,
+    13
+   ]
+  },
+  {
+   "text": "<|caption_start|>a fox<|caption_end|><|lyrics_start|>la la<|lyrics_end|><|cutoff|>",
+   "ids": [
+    151674,
+    64,
+    38835,
+    151675,
+    151672,
+    4260,
+    1187,
+    151673,
+    151671
+   ]
+  },
+  {
+   "text": "",
+   "ids": [
+    151643
+   ]
+  }
+ ],
+ "provenance": {
+  "diffusers_commit": "f53d552036a0d1bd5570782a39cd40cfabf112bc",
+  "torch": "2.16.0",
+  "transformers": "5.27.1",
+  "tokenizers": "0.23.3",
+  "python": "3.14.8",
+  "platform": "macOS-26.7.5-arm64-arm-64bit-Mach-O"
+ }
+}
