@@ -285,6 +285,18 @@ struct TrainCmd {
     /// its own folder.
     config: PathBuf,
 
+    /// Before training, write a caption for every image in `dataset.path` that
+    /// has no caption file, as `captions draft --with PROGRAM` does. The first
+    /// of `metadata.trigger_words` is put in front of any draft lacking it. If
+    /// the program fails on an image, training does not start; running again
+    /// retries only the images without a caption.
+    #[arg(long, value_name = "PROGRAM")]
+    caption_with: Option<PathBuf>,
+
+    /// Arguments for the captioning program, after `--`.
+    #[arg(last = true, value_name = "ARGS", requires = "caption_with")]
+    caption_args: Vec<std::ffi::OsString>,
+
     /// Override the learning rate from the config.
     #[arg(long)]
     lr: Option<f64>,
@@ -539,13 +551,19 @@ pub fn run(cli: Cli) -> Result<ExitCode> {
         Command::Captions(CaptionsCommand::Check {
             dataset,
             trigger_words,
-        }) => captions_check(&dataset, &trigger_words),
+        }) => captions_check(&mut std::io::stdout(), &dataset, &trigger_words),
         Command::Captions(CaptionsCommand::Draft {
             dataset,
             program,
             trigger_word,
             args,
-        }) => captions_draft(&dataset, &program, &args, trigger_word),
+        }) => captions_draft(
+            &mut std::io::stdout(),
+            &dataset,
+            &program,
+            &args,
+            trigger_word.as_deref(),
+        ),
         Command::Sample(cmd) => sample(cmd),
         Command::Inspect(cmd) => inspect(cmd),
         Command::Init(cmd) => init(cmd),
@@ -563,11 +581,13 @@ pub fn run(cli: Cli) -> Result<ExitCode> {
 /// The file in the dataset folder that `captions draft` appends failures to.
 const DRAFT_LOG: &str = "captions-draft.log";
 
+/// Draft the missing captions in `dataset`, reporting to `out`.
 fn captions_draft(
+    out: &mut dyn std::io::Write,
     dataset: &Path,
     program: &Path,
     args: &[std::ffi::OsString],
-    trigger_word: Option<String>,
+    trigger_word: Option<&str>,
 ) -> Result<()> {
     let missing = loractl_core::captions::check_captions(dataset, &[])?.missing;
     let log_path = dataset.join(DRAFT_LOG);
@@ -590,7 +610,7 @@ fn captions_draft(
                 continue;
             }
         };
-        let caption = loractl_core::captions::with_trigger(&caption, trigger_word.as_deref());
+        let caption = loractl_core::captions::with_trigger(&caption, trigger_word);
         // `create_new`: a caption written by hand meanwhile is not replaced.
         let mut file = std::fs::File::create_new(&caption_path)
             .with_context(|| format!("creating {}", caption_path.display()))?;
@@ -599,15 +619,19 @@ fn captions_draft(
             let _ = std::fs::remove_file(&caption_path);
             return Err(e).with_context(|| format!("writing {}", caption_path.display()));
         }
-        println!("{}: {caption}", caption_path.display());
+        writeln!(out, "{}: {caption}", caption_path.display())?;
     }
     if missing.is_empty() {
-        println!("every image already has a caption file");
+        writeln!(out, "every image already has a caption file")?;
     }
-    println!();
-    captions_check(dataset, &Vec::from_iter(trigger_word))?;
+    writeln!(out)?;
+    captions_check(
+        out,
+        dataset,
+        &Vec::from_iter(trigger_word.map(str::to_string)),
+    )?;
     if !failures.is_empty() {
-        println!();
+        writeln!(out)?;
         anyhow::bail!(
             "the captioner failed on {} of {attempted} images; run again to retry them \
              (full output in {}):{}",
@@ -694,9 +718,17 @@ fn log_draft_failure(log: &Path, image: &Path, reason: &str, stderr: &[u8]) -> R
         .with_context(|| format!("writing {}", log.display()))
 }
 
-fn captions_check(dataset: &Path, trigger_words: &[String]) -> Result<()> {
+fn captions_check(
+    out: &mut dyn std::io::Write,
+    dataset: &Path,
+    trigger_words: &[String],
+) -> Result<()> {
     let report = loractl_core::captions::check_captions(dataset, trigger_words)?;
-    println!("{} images, {} captioned", report.images, report.captioned);
+    writeln!(
+        out,
+        "{} images, {} captioned",
+        report.images, report.captioned
+    )?;
     let sections = [
         ("no caption file (trains unconditioned)", &report.missing),
         ("empty caption (trains unconditioned)", &report.empty),
@@ -707,16 +739,19 @@ fn captions_check(dataset: &Path, trigger_words: &[String]) -> Result<()> {
     ];
     for (title, paths) in sections {
         if !paths.is_empty() {
-            println!("\n{title}: {}", paths.len());
+            writeln!(out, "\n{title}: {}", paths.len())?;
             for path in paths {
-                println!("  {}", path.display());
+                writeln!(out, "  {}", path.display())?;
             }
         }
     }
     if !report.shared.is_empty() {
-        println!("\nin nearly every caption, so hard to separate from the subject:");
+        writeln!(
+            out,
+            "\nin nearly every caption, so hard to separate from the subject:"
+        )?;
         for (phrase, count) in &report.shared {
-            println!("  {count}/{}  {phrase}", report.captioned);
+            writeln!(out, "  {count}/{}  {phrase}", report.captioned)?;
         }
     }
     Ok(())
@@ -1200,6 +1235,24 @@ const INTERRUPTED: u8 = 130;
 
 fn train(cmd: TrainCmd) -> Result<ExitCode> {
     let config = resolve_config(&cmd)?;
+    // The trainer factory — the constructor seam the load-bearing invariant
+    // protects. Routing on `model.base` lives in core (`select_trainer`) so
+    // the CLI and the API cannot drift apart.
+    let mut trainer = select_trainer(&config);
+
+    if let Some(program) = &cmd.caption_with {
+        // Captioning can take long or cost money, so refuse a bad config first.
+        trainer.validate(&config)?;
+        // stderr: stdout is reserved for `adapter: <path>`.
+        captions_draft(
+            &mut std::io::stderr(),
+            &config.dataset.path,
+            program,
+            &cmd.caption_args,
+            config.metadata.trigger_words.first().map(String::as_str),
+        )
+        .context("captioning failed, so training was not started")?;
+    }
 
     std::fs::create_dir_all(&config.output.dir)
         .with_context(|| format!("creating output dir {}", config.output.dir.display()))?;
@@ -1208,10 +1261,6 @@ fn train(cmd: TrainCmd) -> Result<ExitCode> {
     let stop = StopSignal::new();
     stop_on_ctrl_c(stop.clone(), bar.clone())?;
 
-    // The trainer factory — the constructor seam the load-bearing invariant
-    // protects. Routing on `model.base` lives in core (`select_trainer`) so
-    // the CLI and the API cannot drift apart.
-    let mut trainer = select_trainer(&config);
     match run_with(trainer.as_mut(), &config, &stop, &bar)? {
         RunOutcome::Finished(adapter) => {
             println!("adapter: {}", adapter.display());
@@ -1391,6 +1440,8 @@ mod tests {
     fn cmd_for(config: &str) -> TrainCmd {
         TrainCmd {
             config: config.into(),
+            caption_with: None,
+            caption_args: Vec::new(),
             lr: None,
             steps: None,
             backend: None,
@@ -1523,6 +1574,14 @@ mod tests {
             }
             Ok(())
         });
+    }
+
+    #[test]
+    fn captioner_arguments_need_a_captioner() {
+        let parse =
+            |args: &[&str]| Cli::try_parse_from([&["loractl", "train", "."], args].concat());
+        assert!(parse(&["--caption-with", "x", "--", "--style", "y"]).is_ok());
+        assert!(parse(&["--", "--style", "y"]).is_err());
     }
 
     #[test]

@@ -104,6 +104,21 @@ captioner for any OpenAI-compatible vision server, such as a local Ollama:
 CAPTION_MODEL=<vision-model> loractl captions draft path/to/my-images --with scripts/caption-openai.py --trigger-word "sks woman"
 ```
 
+To draft and train in one command, pass the captioner to `train`:
+
+```sh
+CAPTION_MODEL=<vision-model> loractl train path/to/my-images --caption-with scripts/caption-openai.py
+```
+
+This drafts the missing captions in `dataset.path` and then trains on them, so
+there is no pause to read them. The trigger is the first entry of
+`metadata.trigger_words`; without one, drafts are saved as the captioner wrote
+them. If the captioner fails on any image, training does not start. Run the
+command again to retry those images, or without `--caption-with` to train them
+without a caption. The captioner is a flag and not a config key because
+`loractl-api` accepts configs over HTTP, and a config must not be able to name a
+program to run.
+
 ### Per-tag caption dropout
 
 Each tag subset is a separate text encoding (60 MiB on Krea 2), so subsets are
