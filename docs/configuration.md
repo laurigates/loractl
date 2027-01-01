@@ -4,6 +4,24 @@ A run is fully described by a YAML config (see `config/examples/lora.yaml`).
 Precedence, lowest to highest: **YAML file → `LORACTL_`-prefixed env vars →
 CLI flags.** Nested keys use `__` in env vars (`LORACTL_OUTPUT__DIR=/tmp/out`).
 
+### Keeping the config with the images
+
+`loractl train` also takes a folder, and uses the `.yaml` or `.yml` file in it:
+
+```sh
+loractl init --preset krea2 -o path/to/my-images/lora.yaml
+loractl train path/to/my-images
+```
+
+- **`dataset.path` can be left out.** It defaults to the folder the config is
+  in, also when you pass the file itself. Delete the placeholder that `init`
+  writes.
+- **One config per folder.** With several, the run stops and lists them; pass
+  the file you want instead. Hidden files and subfolders are not searched.
+- **Other relative paths are unchanged.** `output.dir`, `model.base` and a
+  `dataset.path` you do set are relative to the directory you run from, not to
+  the config.
+
 ## Dataset
 
 The diffusion path reads a **kohya-style folder**: images alongside same-stem

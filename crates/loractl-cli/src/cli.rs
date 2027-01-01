@@ -11,7 +11,7 @@ use clap::{ArgAction, Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use clap_complete::Shell;
 use figment::{
     Figment,
-    providers::{Env, Format, Yaml},
+    providers::{Env, Format, Serialized, Yaml},
 };
 use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
 use loractl_core::history::RUN_HISTORY_KEY;
@@ -280,7 +280,9 @@ fn parse_quant(s: &str) -> Result<Quant, String> {
 
 #[derive(Args)]
 struct TrainCmd {
-    /// Path to the training config (YAML).
+    /// The training config (YAML), or a folder that holds exactly one `.yaml`
+    /// or `.yml` file. A config without `dataset.path` trains on the images in
+    /// its own folder.
     config: PathBuf,
 
     /// Override the learning rate from the config.
@@ -725,12 +727,30 @@ fn captions_check(dataset: &Path, trigger_words: &[String]) -> Result<()> {
 /// overrides are applied by the caller after extraction (they're the last
 /// word).
 ///
+/// `path` may also be a folder (see [`config_in_folder`]). Below every source
+/// sits one default: `dataset.path` is the folder the config is in. It is
+/// absolute because a resume compares dataset folders by name, and `.` has none.
+///
 /// Every schema struct rejects unknown keys (#246), so the env layer only
 /// forwards variables addressing a [`TrainConfig::TOP_LEVEL_KEYS`] section:
 /// `LORACTL_API_TOKEN` and friends share the prefix without being config.
 fn load_config(path: &Path) -> Result<TrainConfig> {
+    let is_folder = std::fs::metadata(path)
+        .with_context(|| format!("reading config {}", path.display()))?
+        .is_dir();
+    let path = if is_folder {
+        config_in_folder(path)?
+    } else {
+        path.to_path_buf()
+    };
+    let folder = std::path::absolute(&path)?
+        .parent()
+        .context("a config file is always in a folder")?
+        .canonicalize()
+        .with_context(|| format!("resolving the folder of {}", path.display()))?;
     Figment::new()
-        .merge(Yaml::file(path))
+        .merge(Serialized::default("dataset.path", folder))
+        .merge(Yaml::file(&path))
         .merge(
             Env::prefixed("LORACTL_")
                 .filter(|k| TrainConfig::is_env_key(k.as_str()))
@@ -738,6 +758,40 @@ fn load_config(path: &Path) -> Result<TrainConfig> {
         )
         .extract()
         .with_context(|| format!("loading config from {}", path.display()))
+}
+
+/// The one YAML file directly in `folder`. Hidden files are ignored: macOS
+/// leaves a `._name.yaml` next to each file it copies to a foreign disk.
+fn config_in_folder(folder: &Path) -> Result<PathBuf> {
+    let mut configs = Vec::new();
+    for entry in std::fs::read_dir(folder)
+        .with_context(|| format!("reading config folder {}", folder.display()))?
+    {
+        let path = entry?.path();
+        let is_yaml = path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("yaml") || e.eq_ignore_ascii_case("yml"));
+        let is_hidden = path
+            .file_name()
+            .is_some_and(|n| n.as_encoded_bytes().starts_with(b"."));
+        if is_yaml && !is_hidden && path.is_file() {
+            configs.push(path);
+        }
+    }
+    configs.sort();
+    match &configs[..] {
+        [config] => Ok(config.clone()),
+        [] => anyhow::bail!("no .yaml or .yml config in {}", folder.display()),
+        several => anyhow::bail!(
+            "{} configs in {}; name the one to train:{}",
+            several.len(),
+            folder.display(),
+            several
+                .iter()
+                .map(|path| format!("\n  {}", path.display()))
+                .collect::<String>()
+        ),
+    }
 }
 
 /// Resolve the effective [`TrainConfig`] for a train command, layering every
@@ -1398,6 +1452,75 @@ mod tests {
             let config = resolve_config(&cmd_for("config.yaml")).expect("resolve");
             assert_eq!(config.optim.lr, 0.0001);
             assert_eq!(config.steps, 10);
+            Ok(())
+        });
+    }
+
+    /// [`YAML`] without its `dataset` section.
+    const YAML_IN_DATASET: &str = "model:\n  base: synthetic\nlora: {}\n";
+
+    #[test]
+    fn a_folder_resolves_to_its_one_yaml_and_is_the_dataset() {
+        Jail::expect_with(|jail| {
+            let images = jail.create_dir("images")?.canonicalize().unwrap();
+            jail.create_file("images/run.yml", &format!("steps: 7\n{YAML_IN_DATASET}"))?;
+            jail.create_file("images/._run.yml", "not a config")?;
+            jail.create_file("images/a.txt", "a caption")?;
+
+            for given in ["images", "images/", "images/run.yml"] {
+                let config = resolve_config(&cmd_for(given)).expect(given);
+                assert_eq!(config.steps, 7, "{given}");
+                assert_eq!(config.dataset.path, images, "{given}");
+            }
+
+            // From inside the folder the path must not stay `.`, which has no name.
+            jail.change_dir("images")?;
+            for given in [".", "run.yml"] {
+                let config = resolve_config(&cmd_for(given)).expect(given);
+                assert_eq!(config.dataset.path, images, "{given}");
+            }
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn the_config_folder_is_the_lowest_layer_for_dataset_path() {
+        Jail::expect_with(|jail| {
+            jail.create_dir("images")?;
+            jail.create_file(
+                "images/run.yaml",
+                &format!("{YAML_IN_DATASET}dataset:\n  resolution: 256\n"),
+            )?;
+            let images = jail.directory().join("images").canonicalize().unwrap();
+            let config = resolve_config(&cmd_for("images")).expect("resolve");
+            assert_eq!(config.dataset.path, images);
+            assert_eq!(config.dataset.resolution, 256, "the section still merges");
+
+            jail.create_file("images/run.yaml", YAML)?;
+            let config = resolve_config(&cmd_for("images")).expect("resolve");
+            assert_eq!(config.dataset.path, Path::new("unused"), "the file wins");
+
+            jail.set_env("LORACTL_DATASET__PATH", "from-env");
+            let config = resolve_config(&cmd_for("images")).expect("resolve");
+            assert_eq!(config.dataset.path, Path::new("from-env"), "env wins");
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn a_folder_with_no_or_several_configs_is_an_error_naming_them() {
+        Jail::expect_with(|jail| {
+            jail.create_dir("images")?;
+            let error = |path| format!("{:#}", resolve_config(&cmd_for(path)).unwrap_err());
+            assert!(error("images").contains("no .yaml or .yml config in images"));
+            assert!(error("absent").contains("reading config absent"));
+
+            jail.create_file("images/a.yaml", YAML)?;
+            jail.create_file("images/b.yml", YAML)?;
+            let several = error("images");
+            for part in ["2 configs in images", "a.yaml", "b.yml"] {
+                assert!(several.contains(part), "{several}");
+            }
             Ok(())
         });
     }
