@@ -20,12 +20,12 @@
 //!
 //! ## The format seam
 //!
-//! [`AdapterNameMapper`] is a trait so a second convention (diffusers/PEFT
-//! `lora_A`/`lora_B`) can be added later without touching the export machinery —
-//! only [`KohyaMapper`] is implemented now, and [`ExportFormat`] has a single
-//! `KohyaSs` arm with `PeftDiffusers` reserved. Locking the format contract now,
-//! before the diffusion DiT it will ultimately serve exists, is a deliberate
-//! early interop lock (see the milestone plan / ADR-0004).
+//! [`AdapterNameMapper`] is a trait, so a naming convention is one `impl` plus
+//! one [`ExportFormat`] arm, and the export machinery stays as it is. All
+//! current conventions share the kohya suffixes and differ in the site name:
+//! [`KohyaMapper`], [`Krea2DiffusersMapper`] and [`MinimaxH3Mapper`]. The names
+//! the last two write are pinned against ComfyUI's own key map, by
+//! `tests/krea2_lora_keys.rs` and `tests/h3_lora_keys.rs`.
 
 use crate::adapters::LoraAdapters;
 use crate::atomic_file::write_atomically;
@@ -44,7 +44,7 @@ use std::path::Path;
 ///
 /// A trait so the transposing/writing machinery in [`export_adapters`] is
 /// format-agnostic: adding diffusers/PEFT naming later is a new `impl`, not a
-/// rewrite. Only [`KohyaMapper`] exists today.
+/// rewrite.
 pub trait AdapterNameMapper {
     /// Key for the down-projection tensor (`A`, transposed to `[rank, d_in]`).
     fn down_key(&self, path: &str) -> String;
@@ -135,11 +135,32 @@ impl AdapterNameMapper for Krea2DiffusersMapper {
     }
 }
 
-/// The interop export format for [`export_adapters`].
+/// MiniMax H3 naming: the site path under a `diffusion_model.` prefix, e.g.
+/// `diffusion_model.blocks.0.attn.qkv_proj.lora_down.weight`.
 ///
-/// `KohyaSs` is the only variant implemented now; `PeftDiffusers` is reserved so
-/// the diffusers/PEFT convention can be added behind the same
-/// [`AdapterNameMapper`] seam without an API break.
+/// H3 sites already carry the original checkpoint's module names, and ComfyUI
+/// keys its H3 LoRA map on those, so there is nothing to rename. It has no
+/// alias for the diffusers layout's names (`to_q`, `ff.net.0.proj`). ComfyUI
+/// accepts the bare path too, but musubi-tuner converts only prefixed keys.
+///
+/// The rows of a fused site (`qkv_proj`, `mlp.fc1`) are written in the order
+/// the denoiser trains them in, which is the consumer's (see [`crate::h3_dit`]).
+pub struct MinimaxH3Mapper;
+
+impl AdapterNameMapper for MinimaxH3Mapper {
+    fn down_key(&self, path: &str) -> String {
+        format!("diffusion_model.{path}.lora_down.weight")
+    }
+    fn up_key(&self, path: &str) -> String {
+        format!("diffusion_model.{path}.lora_up.weight")
+    }
+    fn alpha_key(&self, path: &str) -> String {
+        format!("diffusion_model.{path}.alpha")
+    }
+}
+
+/// The interop export format for [`export_adapters`], one per
+/// [`AdapterNameMapper`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExportFormat {
     /// kohya-ss `.lora_down`/`.lora_up`/`.alpha` naming (see [`KohyaMapper`]).
@@ -147,6 +168,9 @@ pub enum ExportFormat {
     /// Krea 2 diffusers-style naming — what ComfyUI's Krea 2 LoRA loader
     /// accepts (see [`Krea2DiffusersMapper`]).
     Krea2Diffusers,
+    /// MiniMax H3's original module names under `diffusion_model.`, which
+    /// ComfyUI's H3 LoRA loader accepts (see [`MinimaxH3Mapper`]).
+    MinimaxH3,
 }
 
 impl ExportFormat {
@@ -155,6 +179,7 @@ impl ExportFormat {
         match self {
             ExportFormat::KohyaSs => Box::new(KohyaMapper),
             ExportFormat::Krea2Diffusers => Box::new(Krea2DiffusersMapper),
+            ExportFormat::MinimaxH3 => Box::new(MinimaxH3Mapper),
         }
     }
 }

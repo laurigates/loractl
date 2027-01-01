@@ -43,8 +43,8 @@ Two independent things must hold, and they fail differently:
 
 - **The keys must be ones the consumer actually looks up.** A LoRA with unmatched keys
   loads *without error* and does nothing — the worst failure shape. That is pinned
-  separately by `tests/krea2_lora_keys.rs` against a golden generated from ComfyUI's own
-  key map at a pinned commit, not against our own convention.
+  separately by `tests/krea2_lora_keys.rs` and `tests/h3_lora_keys.rs` against goldens
+  generated from ComfyUI's own key map at a pinned commit, not against our own convention.
 - **The tensor layout must match.** That is what the anchor above guards: a dropped or
   flipped transpose is a logic change in `export_adapters_checked`, the body behind
   `export_adapters`, and this gate fires.

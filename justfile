@@ -583,6 +583,14 @@ export-reference:
 krea2-lora-keys-reference:
     uv run reference/krea2_lora_keys_reference.py --out crates/loractl-core/tests/golden
 
+# Regenerate the ComfyUI MiniMax H3 LoRA-key contract golden (#204). Downloads
+# ComfyUI source and two MiniMax-H3 JSON files at pinned commits; no torch, no
+# weights. Fails loudly if upstream drops the alias the export depends on: bump
+# COMFY_COMMIT in the script deliberately, and re-read the MiniMaxH3 branch.
+[group('maintenance')]
+h3-lora-keys-reference:
+    uv run reference/h3_lora_keys_reference.py --out crates/loractl-core/tests/golden
+
 # Regenerate the optim.schedule golden from diffusers' own schedule code at a
 # pinned tag (#247). Pure-Python AST extraction; no torch.
 [group('maintenance')]

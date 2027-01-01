@@ -1,0 +1,2561 @@
+{
+ "_comment": "LoRA site keys ComfyUI's MiniMax H3 loader accepts, and the [out, in] shape of each weight they can patch. Generated from the pinned ComfyUI source by reference/h3_lora_keys_reference.py; do not hand-edit. Regenerate: just h3-lora-keys-reference",
+ "comfyui_commit": "507b58302b1a4c466d64be50aca5173c88c30da6",
+ "minimax_h3_commit": "199b7d0e1fd95e7b3eafa8c15eca692534142427",
+ "num_layers": 50,
+ "accepted_keys": [
+  "audio_patch_proj",
+  "blocks.0.adaln_proj.linear",
+  "blocks.0.attn.k_norm",
+  "blocks.0.attn.out_proj",
+  "blocks.0.attn.q_norm",
+  "blocks.0.attn.qkv_proj",
+  "blocks.0.mlp.fc1",
+  "blocks.0.mlp.fc2",
+  "blocks.0.norm1",
+  "blocks.0.norm2",
+  "blocks.1.adaln_proj.linear",
+  "blocks.1.attn.k_norm",
+  "blocks.1.attn.out_proj",
+  "blocks.1.attn.q_norm",
+  "blocks.1.attn.qkv_proj",
+  "blocks.1.mlp.fc1",
+  "blocks.1.mlp.fc2",
+  "blocks.1.norm1",
+  "blocks.1.norm2",
+  "blocks.10.adaln_proj.linear",
+  "blocks.10.attn.k_norm",
+  "blocks.10.attn.out_proj",
+  "blocks.10.attn.q_norm",
+  "blocks.10.attn.qkv_proj",
+  "blocks.10.mlp.fc1",
+  "blocks.10.mlp.fc2",
+  "blocks.10.norm1",
+  "blocks.10.norm2",
+  "blocks.11.adaln_proj.linear",
+  "blocks.11.attn.k_norm",
+  "blocks.11.attn.out_proj",
+  "blocks.11.attn.q_norm",
+  "blocks.11.attn.qkv_proj",
+  "blocks.11.mlp.fc1",
+  "blocks.11.mlp.fc2",
+  "blocks.11.norm1",
+  "blocks.11.norm2",
+  "blocks.12.adaln_proj.linear",
+  "blocks.12.attn.k_norm",
+  "blocks.12.attn.out_proj",
+  "blocks.12.attn.q_norm",
+  "blocks.12.attn.qkv_proj",
+  "blocks.12.mlp.fc1",
+  "blocks.12.mlp.fc2",
+  "blocks.12.norm1",
+  "blocks.12.norm2",
+  "blocks.13.adaln_proj.linear",
+  "blocks.13.attn.k_norm",
+  "blocks.13.attn.out_proj",
+  "blocks.13.attn.q_norm",
+  "blocks.13.attn.qkv_proj",
+  "blocks.13.mlp.fc1",
+  "blocks.13.mlp.fc2",
+  "blocks.13.norm1",
+  "blocks.13.norm2",
+  "blocks.14.adaln_proj.linear",
+  "blocks.14.attn.k_norm",
+  "blocks.14.attn.out_proj",
+  "blocks.14.attn.q_norm",
+  "blocks.14.attn.qkv_proj",
+  "blocks.14.mlp.fc1",
+  "blocks.14.mlp.fc2",
+  "blocks.14.norm1",
+  "blocks.14.norm2",
+  "blocks.15.adaln_proj.linear",
+  "blocks.15.attn.k_norm",
+  "blocks.15.attn.out_proj",
+  "blocks.15.attn.q_norm",
+  "blocks.15.attn.qkv_proj",
+  "blocks.15.mlp.fc1",
+  "blocks.15.mlp.fc2",
+  "blocks.15.norm1",
+  "blocks.15.norm2",
+  "blocks.16.adaln_proj.linear",
+  "blocks.16.attn.k_norm",
+  "blocks.16.attn.out_proj",
+  "blocks.16.attn.q_norm",
+  "blocks.16.attn.qkv_proj",
+  "blocks.16.mlp.fc1",
+  "blocks.16.mlp.fc2",
+  "blocks.16.norm1",
+  "blocks.16.norm2",
+  "blocks.17.adaln_proj.linear",
+  "blocks.17.attn.k_norm",
+  "blocks.17.attn.out_proj",
+  "blocks.17.attn.q_norm",
+  "blocks.17.attn.qkv_proj",
+  "blocks.17.mlp.fc1",
+  "blocks.17.mlp.fc2",
+  "blocks.17.norm1",
+  "blocks.17.norm2",
+  "blocks.18.adaln_proj.linear",
+  "blocks.18.attn.k_norm",
+  "blocks.18.attn.out_proj",
+  "blocks.18.attn.q_norm",
+  "blocks.18.attn.qkv_proj",
+  "blocks.18.mlp.fc1",
+  "blocks.18.mlp.fc2",
+  "blocks.18.norm1",
+  "blocks.18.norm2",
+  "blocks.19.adaln_proj.linear",
+  "blocks.19.attn.k_norm",
+  "blocks.19.attn.out_proj",
+  "blocks.19.attn.q_norm",
+  "blocks.19.attn.qkv_proj",
+  "blocks.19.mlp.fc1",
+  "blocks.19.mlp.fc2",
+  "blocks.19.norm1",
+  "blocks.19.norm2",
+  "blocks.2.adaln_proj.linear",
+  "blocks.2.attn.k_norm",
+  "blocks.2.attn.out_proj",
+  "blocks.2.attn.q_norm",
+  "blocks.2.attn.qkv_proj",
+  "blocks.2.mlp.fc1",
+  "blocks.2.mlp.fc2",
+  "blocks.2.norm1",
+  "blocks.2.norm2",
+  "blocks.20.adaln_proj.linear",
+  "blocks.20.attn.k_norm",
+  "blocks.20.attn.out_proj",
+  "blocks.20.attn.q_norm",
+  "blocks.20.attn.qkv_proj",
+  "blocks.20.mlp.fc1",
+  "blocks.20.mlp.fc2",
+  "blocks.20.norm1",
+  "blocks.20.norm2",
+  "blocks.21.adaln_proj.linear",
+  "blocks.21.attn.k_norm",
+  "blocks.21.attn.out_proj",
+  "blocks.21.attn.q_norm",
+  "blocks.21.attn.qkv_proj",
+  "blocks.21.mlp.fc1",
+  "blocks.21.mlp.fc2",
+  "blocks.21.norm1",
+  "blocks.21.norm2",
+  "blocks.22.adaln_proj.linear",
+  "blocks.22.attn.k_norm",
+  "blocks.22.attn.out_proj",
+  "blocks.22.attn.q_norm",
+  "blocks.22.attn.qkv_proj",
+  "blocks.22.mlp.fc1",
+  "blocks.22.mlp.fc2",
+  "blocks.22.norm1",
+  "blocks.22.norm2",
+  "blocks.23.adaln_proj.linear",
+  "blocks.23.attn.k_norm",
+  "blocks.23.attn.out_proj",
+  "blocks.23.attn.q_norm",
+  "blocks.23.attn.qkv_proj",
+  "blocks.23.mlp.fc1",
+  "blocks.23.mlp.fc2",
+  "blocks.23.norm1",
+  "blocks.23.norm2",
+  "blocks.24.adaln_proj.linear",
+  "blocks.24.attn.k_norm",
+  "blocks.24.attn.out_proj",
+  "blocks.24.attn.q_norm",
+  "blocks.24.attn.qkv_proj",
+  "blocks.24.mlp.fc1",
+  "blocks.24.mlp.fc2",
+  "blocks.24.norm1",
+  "blocks.24.norm2",
+  "blocks.25.adaln_proj.linear",
+  "blocks.25.attn.k_norm",
+  "blocks.25.attn.out_proj",
+  "blocks.25.attn.q_norm",
+  "blocks.25.attn.qkv_proj",
+  "blocks.25.mlp.fc1",
+  "blocks.25.mlp.fc2",
+  "blocks.25.norm1",
+  "blocks.25.norm2",
+  "blocks.26.adaln_proj.linear",
+  "blocks.26.attn.k_norm",
+  "blocks.26.attn.out_proj",
+  "blocks.26.attn.q_norm",
+  "blocks.26.attn.qkv_proj",
+  "blocks.26.mlp.fc1",
+  "blocks.26.mlp.fc2",
+  "blocks.26.norm1",
+  "blocks.26.norm2",
+  "blocks.27.adaln_proj.linear",
+  "blocks.27.attn.k_norm",
+  "blocks.27.attn.out_proj",
+  "blocks.27.attn.q_norm",
+  "blocks.27.attn.qkv_proj",
+  "blocks.27.mlp.fc1",
+  "blocks.27.mlp.fc2",
+  "blocks.27.norm1",
+  "blocks.27.norm2",
+  "blocks.28.adaln_proj.linear",
+  "blocks.28.attn.k_norm",
+  "blocks.28.attn.out_proj",
+  "blocks.28.attn.q_norm",
+  "blocks.28.attn.qkv_proj",
+  "blocks.28.mlp.fc1",
+  "blocks.28.mlp.fc2",
+  "blocks.28.norm1",
+  "blocks.28.norm2",
+  "blocks.29.adaln_proj.linear",
+  "blocks.29.attn.k_norm",
+  "blocks.29.attn.out_proj",
+  "blocks.29.attn.q_norm",
+  "blocks.29.attn.qkv_proj",
+  "blocks.29.mlp.fc1",
+  "blocks.29.mlp.fc2",
+  "blocks.29.norm1",
+  "blocks.29.norm2",
+  "blocks.3.adaln_proj.linear",
+  "blocks.3.attn.k_norm",
+  "blocks.3.attn.out_proj",
+  "blocks.3.attn.q_norm",
+  "blocks.3.attn.qkv_proj",
+  "blocks.3.mlp.fc1",
+  "blocks.3.mlp.fc2",
+  "blocks.3.norm1",
+  "blocks.3.norm2",
+  "blocks.30.adaln_proj.linear",
+  "blocks.30.attn.k_norm",
+  "blocks.30.attn.out_proj",
+  "blocks.30.attn.q_norm",
+  "blocks.30.attn.qkv_proj",
+  "blocks.30.mlp.fc1",
+  "blocks.30.mlp.fc2",
+  "blocks.30.norm1",
+  "blocks.30.norm2",
+  "blocks.31.adaln_proj.linear",
+  "blocks.31.attn.k_norm",
+  "blocks.31.attn.out_proj",
+  "blocks.31.attn.q_norm",
+  "blocks.31.attn.qkv_proj",
+  "blocks.31.mlp.fc1",
+  "blocks.31.mlp.fc2",
+  "blocks.31.norm1",
+  "blocks.31.norm2",
+  "blocks.32.adaln_proj.linear",
+  "blocks.32.attn.k_norm",
+  "blocks.32.attn.out_proj",
+  "blocks.32.attn.q_norm",
+  "blocks.32.attn.qkv_proj",
+  "blocks.32.mlp.fc1",
+  "blocks.32.mlp.fc2",
+  "blocks.32.norm1",
+  "blocks.32.norm2",
+  "blocks.33.adaln_proj.linear",
+  "blocks.33.attn.k_norm",
+  "blocks.33.attn.out_proj",
+  "blocks.33.attn.q_norm",
+  "blocks.33.attn.qkv_proj",
+  "blocks.33.mlp.fc1",
+  "blocks.33.mlp.fc2",
+  "blocks.33.norm1",
+  "blocks.33.norm2",
+  "blocks.34.adaln_proj.linear",
+  "blocks.34.attn.k_norm",
+  "blocks.34.attn.out_proj",
+  "blocks.34.attn.q_norm",
+  "blocks.34.attn.qkv_proj",
+  "blocks.34.mlp.fc1",
+  "blocks.34.mlp.fc2",
+  "blocks.34.norm1",
+  "blocks.34.norm2",
+  "blocks.35.adaln_proj.linear",
+  "blocks.35.attn.k_norm",
+  "blocks.35.attn.out_proj",
+  "blocks.35.attn.q_norm",
+  "blocks.35.attn.qkv_proj",
+  "blocks.35.mlp.fc1",
+  "blocks.35.mlp.fc2",
+  "blocks.35.norm1",
+  "blocks.35.norm2",
+  "blocks.36.adaln_proj.linear",
+  "blocks.36.attn.k_norm",
+  "blocks.36.attn.out_proj",
+  "blocks.36.attn.q_norm",
+  "blocks.36.attn.qkv_proj",
+  "blocks.36.mlp.fc1",
+  "blocks.36.mlp.fc2",
+  "blocks.36.norm1",
+  "blocks.36.norm2",
+  "blocks.37.adaln_proj.linear",
+  "blocks.37.attn.k_norm",
+  "blocks.37.attn.out_proj",
+  "blocks.37.attn.q_norm",
+  "blocks.37.attn.qkv_proj",
+  "blocks.37.mlp.fc1",
+  "blocks.37.mlp.fc2",
+  "blocks.37.norm1",
+  "blocks.37.norm2",
+  "blocks.38.adaln_proj.linear",
+  "blocks.38.attn.k_norm",
+  "blocks.38.attn.out_proj",
+  "blocks.38.attn.q_norm",
+  "blocks.38.attn.qkv_proj",
+  "blocks.38.mlp.fc1",
+  "blocks.38.mlp.fc2",
+  "blocks.38.norm1",
+  "blocks.38.norm2",
+  "blocks.39.adaln_proj.linear",
+  "blocks.39.attn.k_norm",
+  "blocks.39.attn.out_proj",
+  "blocks.39.attn.q_norm",
+  "blocks.39.attn.qkv_proj",
+  "blocks.39.mlp.fc1",
+  "blocks.39.mlp.fc2",
+  "blocks.39.norm1",
+  "blocks.39.norm2",
+  "blocks.4.adaln_proj.linear",
+  "blocks.4.attn.k_norm",
+  "blocks.4.attn.out_proj",
+  "blocks.4.attn.q_norm",
+  "blocks.4.attn.qkv_proj",
+  "blocks.4.mlp.fc1",
+  "blocks.4.mlp.fc2",
+  "blocks.4.norm1",
+  "blocks.4.norm2",
+  "blocks.40.adaln_proj.linear",
+  "blocks.40.attn.k_norm",
+  "blocks.40.attn.out_proj",
+  "blocks.40.attn.q_norm",
+  "blocks.40.attn.qkv_proj",
+  "blocks.40.mlp.fc1",
+  "blocks.40.mlp.fc2",
+  "blocks.40.norm1",
+  "blocks.40.norm2",
+  "blocks.41.adaln_proj.linear",
+  "blocks.41.attn.k_norm",
+  "blocks.41.attn.out_proj",
+  "blocks.41.attn.q_norm",
+  "blocks.41.attn.qkv_proj",
+  "blocks.41.mlp.fc1",
+  "blocks.41.mlp.fc2",
+  "blocks.41.norm1",
+  "blocks.41.norm2",
+  "blocks.42.adaln_proj.linear",
+  "blocks.42.attn.k_norm",
+  "blocks.42.attn.out_proj",
+  "blocks.42.attn.q_norm",
+  "blocks.42.attn.qkv_proj",
+  "blocks.42.mlp.fc1",
+  "blocks.42.mlp.fc2",
+  "blocks.42.norm1",
+  "blocks.42.norm2",
+  "blocks.43.adaln_proj.linear",
+  "blocks.43.attn.k_norm",
+  "blocks.43.attn.out_proj",
+  "blocks.43.attn.q_norm",
+  "blocks.43.attn.qkv_proj",
+  "blocks.43.mlp.fc1",
+  "blocks.43.mlp.fc2",
+  "blocks.43.norm1",
+  "blocks.43.norm2",
+  "blocks.44.adaln_proj.linear",
+  "blocks.44.attn.k_norm",
+  "blocks.44.attn.out_proj",
+  "blocks.44.attn.q_norm",
+  "blocks.44.attn.qkv_proj",
+  "blocks.44.mlp.fc1",
+  "blocks.44.mlp.fc2",
+  "blocks.44.norm1",
+  "blocks.44.norm2",
+  "blocks.45.adaln_proj.linear",
+  "blocks.45.attn.k_norm",
+  "blocks.45.attn.out_proj",
+  "blocks.45.attn.q_norm",
+  "blocks.45.attn.qkv_proj",
+  "blocks.45.mlp.fc1",
+  "blocks.45.mlp.fc2",
+  "blocks.45.norm1",
+  "blocks.45.norm2",
+  "blocks.46.adaln_proj.linear",
+  "blocks.46.attn.k_norm",
+  "blocks.46.attn.out_proj",
+  "blocks.46.attn.q_norm",
+  "blocks.46.attn.qkv_proj",
+  "blocks.46.mlp.fc1",
+  "blocks.46.mlp.fc2",
+  "blocks.46.norm1",
+  "blocks.46.norm2",
+  "blocks.47.adaln_proj.linear",
+  "blocks.47.attn.k_norm",
+  "blocks.47.attn.out_proj",
+  "blocks.47.attn.q_norm",
+  "blocks.47.attn.qkv_proj",
+  "blocks.47.mlp.fc1",
+  "blocks.47.mlp.fc2",
+  "blocks.47.norm1",
+  "blocks.47.norm2",
+  "blocks.48.adaln_proj.linear",
+  "blocks.48.attn.k_norm",
+  "blocks.48.attn.out_proj",
+  "blocks.48.attn.q_norm",
+  "blocks.48.attn.qkv_proj",
+  "blocks.48.mlp.fc1",
+  "blocks.48.mlp.fc2",
+  "blocks.48.norm1",
+  "blocks.48.norm2",
+  "blocks.49.adaln_proj.linear",
+  "blocks.49.attn.k_norm",
+  "blocks.49.attn.out_proj",
+  "blocks.49.attn.q_norm",
+  "blocks.49.attn.qkv_proj",
+  "blocks.49.mlp.fc1",
+  "blocks.49.mlp.fc2",
+  "blocks.49.norm1",
+  "blocks.49.norm2",
+  "blocks.5.adaln_proj.linear",
+  "blocks.5.attn.k_norm",
+  "blocks.5.attn.out_proj",
+  "blocks.5.attn.q_norm",
+  "blocks.5.attn.qkv_proj",
+  "blocks.5.mlp.fc1",
+  "blocks.5.mlp.fc2",
+  "blocks.5.norm1",
+  "blocks.5.norm2",
+  "blocks.6.adaln_proj.linear",
+  "blocks.6.attn.k_norm",
+  "blocks.6.attn.out_proj",
+  "blocks.6.attn.q_norm",
+  "blocks.6.attn.qkv_proj",
+  "blocks.6.mlp.fc1",
+  "blocks.6.mlp.fc2",
+  "blocks.6.norm1",
+  "blocks.6.norm2",
+  "blocks.7.adaln_proj.linear",
+  "blocks.7.attn.k_norm",
+  "blocks.7.attn.out_proj",
+  "blocks.7.attn.q_norm",
+  "blocks.7.attn.qkv_proj",
+  "blocks.7.mlp.fc1",
+  "blocks.7.mlp.fc2",
+  "blocks.7.norm1",
+  "blocks.7.norm2",
+  "blocks.8.adaln_proj.linear",
+  "blocks.8.attn.k_norm",
+  "blocks.8.attn.out_proj",
+  "blocks.8.attn.q_norm",
+  "blocks.8.attn.qkv_proj",
+  "blocks.8.mlp.fc1",
+  "blocks.8.mlp.fc2",
+  "blocks.8.norm1",
+  "blocks.8.norm2",
+  "blocks.9.adaln_proj.linear",
+  "blocks.9.attn.k_norm",
+  "blocks.9.attn.out_proj",
+  "blocks.9.attn.q_norm",
+  "blocks.9.attn.qkv_proj",
+  "blocks.9.mlp.fc1",
+  "blocks.9.mlp.fc2",
+  "blocks.9.norm1",
+  "blocks.9.norm2",
+  "condition_proj",
+  "diffusion_model.audio_patch_proj",
+  "diffusion_model.audio_patch_proj.bias",
+  "diffusion_model.blocks.0.adaln_proj.linear",
+  "diffusion_model.blocks.0.adaln_proj.linear.bias",
+  "diffusion_model.blocks.0.attn.k_norm",
+  "diffusion_model.blocks.0.attn.out_proj",
+  "diffusion_model.blocks.0.attn.q_norm",
+  "diffusion_model.blocks.0.attn.qkv_proj",
+  "diffusion_model.blocks.0.mlp.fc1",
+  "diffusion_model.blocks.0.mlp.fc2",
+  "diffusion_model.blocks.0.norm1",
+  "diffusion_model.blocks.0.norm2",
+  "diffusion_model.blocks.1.adaln_proj.linear",
+  "diffusion_model.blocks.1.adaln_proj.linear.bias",
+  "diffusion_model.blocks.1.attn.k_norm",
+  "diffusion_model.blocks.1.attn.out_proj",
+  "diffusion_model.blocks.1.attn.q_norm",
+  "diffusion_model.blocks.1.attn.qkv_proj",
+  "diffusion_model.blocks.1.mlp.fc1",
+  "diffusion_model.blocks.1.mlp.fc2",
+  "diffusion_model.blocks.1.norm1",
+  "diffusion_model.blocks.1.norm2",
+  "diffusion_model.blocks.10.adaln_proj.linear",
+  "diffusion_model.blocks.10.adaln_proj.linear.bias",
+  "diffusion_model.blocks.10.attn.k_norm",
+  "diffusion_model.blocks.10.attn.out_proj",
+  "diffusion_model.blocks.10.attn.q_norm",
+  "diffusion_model.blocks.10.attn.qkv_proj",
+  "diffusion_model.blocks.10.mlp.fc1",
+  "diffusion_model.blocks.10.mlp.fc2",
+  "diffusion_model.blocks.10.norm1",
+  "diffusion_model.blocks.10.norm2",
+  "diffusion_model.blocks.11.adaln_proj.linear",
+  "diffusion_model.blocks.11.adaln_proj.linear.bias",
+  "diffusion_model.blocks.11.attn.k_norm",
+  "diffusion_model.blocks.11.attn.out_proj",
+  "diffusion_model.blocks.11.attn.q_norm",
+  "diffusion_model.blocks.11.attn.qkv_proj",
+  "diffusion_model.blocks.11.mlp.fc1",
+  "diffusion_model.blocks.11.mlp.fc2",
+  "diffusion_model.blocks.11.norm1",
+  "diffusion_model.blocks.11.norm2",
+  "diffusion_model.blocks.12.adaln_proj.linear",
+  "diffusion_model.blocks.12.adaln_proj.linear.bias",
+  "diffusion_model.blocks.12.attn.k_norm",
+  "diffusion_model.blocks.12.attn.out_proj",
+  "diffusion_model.blocks.12.attn.q_norm",
+  "diffusion_model.blocks.12.attn.qkv_proj",
+  "diffusion_model.blocks.12.mlp.fc1",
+  "diffusion_model.blocks.12.mlp.fc2",
+  "diffusion_model.blocks.12.norm1",
+  "diffusion_model.blocks.12.norm2",
+  "diffusion_model.blocks.13.adaln_proj.linear",
+  "diffusion_model.blocks.13.adaln_proj.linear.bias",
+  "diffusion_model.blocks.13.attn.k_norm",
+  "diffusion_model.blocks.13.attn.out_proj",
+  "diffusion_model.blocks.13.attn.q_norm",
+  "diffusion_model.blocks.13.attn.qkv_proj",
+  "diffusion_model.blocks.13.mlp.fc1",
+  "diffusion_model.blocks.13.mlp.fc2",
+  "diffusion_model.blocks.13.norm1",
+  "diffusion_model.blocks.13.norm2",
+  "diffusion_model.blocks.14.adaln_proj.linear",
+  "diffusion_model.blocks.14.adaln_proj.linear.bias",
+  "diffusion_model.blocks.14.attn.k_norm",
+  "diffusion_model.blocks.14.attn.out_proj",
+  "diffusion_model.blocks.14.attn.q_norm",
+  "diffusion_model.blocks.14.attn.qkv_proj",
+  "diffusion_model.blocks.14.mlp.fc1",
+  "diffusion_model.blocks.14.mlp.fc2",
+  "diffusion_model.blocks.14.norm1",
+  "diffusion_model.blocks.14.norm2",
+  "diffusion_model.blocks.15.adaln_proj.linear",
+  "diffusion_model.blocks.15.adaln_proj.linear.bias",
+  "diffusion_model.blocks.15.attn.k_norm",
+  "diffusion_model.blocks.15.attn.out_proj",
+  "diffusion_model.blocks.15.attn.q_norm",
+  "diffusion_model.blocks.15.attn.qkv_proj",
+  "diffusion_model.blocks.15.mlp.fc1",
+  "diffusion_model.blocks.15.mlp.fc2",
+  "diffusion_model.blocks.15.norm1",
+  "diffusion_model.blocks.15.norm2",
+  "diffusion_model.blocks.16.adaln_proj.linear",
+  "diffusion_model.blocks.16.adaln_proj.linear.bias",
+  "diffusion_model.blocks.16.attn.k_norm",
+  "diffusion_model.blocks.16.attn.out_proj",
+  "diffusion_model.blocks.16.attn.q_norm",
+  "diffusion_model.blocks.16.attn.qkv_proj",
+  "diffusion_model.blocks.16.mlp.fc1",
+  "diffusion_model.blocks.16.mlp.fc2",
+  "diffusion_model.blocks.16.norm1",
+  "diffusion_model.blocks.16.norm2",
+  "diffusion_model.blocks.17.adaln_proj.linear",
+  "diffusion_model.blocks.17.adaln_proj.linear.bias",
+  "diffusion_model.blocks.17.attn.k_norm",
+  "diffusion_model.blocks.17.attn.out_proj",
+  "diffusion_model.blocks.17.attn.q_norm",
+  "diffusion_model.blocks.17.attn.qkv_proj",
+  "diffusion_model.blocks.17.mlp.fc1",
+  "diffusion_model.blocks.17.mlp.fc2",
+  "diffusion_model.blocks.17.norm1",
+  "diffusion_model.blocks.17.norm2",
+  "diffusion_model.blocks.18.adaln_proj.linear",
+  "diffusion_model.blocks.18.adaln_proj.linear.bias",
+  "diffusion_model.blocks.18.attn.k_norm",
+  "diffusion_model.blocks.18.attn.out_proj",
+  "diffusion_model.blocks.18.attn.q_norm",
+  "diffusion_model.blocks.18.attn.qkv_proj",
+  "diffusion_model.blocks.18.mlp.fc1",
+  "diffusion_model.blocks.18.mlp.fc2",
+  "diffusion_model.blocks.18.norm1",
+  "diffusion_model.blocks.18.norm2",
+  "diffusion_model.blocks.19.adaln_proj.linear",
+  "diffusion_model.blocks.19.adaln_proj.linear.bias",
+  "diffusion_model.blocks.19.attn.k_norm",
+  "diffusion_model.blocks.19.attn.out_proj",
+  "diffusion_model.blocks.19.attn.q_norm",
+  "diffusion_model.blocks.19.attn.qkv_proj",
+  "diffusion_model.blocks.19.mlp.fc1",
+  "diffusion_model.blocks.19.mlp.fc2",
+  "diffusion_model.blocks.19.norm1",
+  "diffusion_model.blocks.19.norm2",
+  "diffusion_model.blocks.2.adaln_proj.linear",
+  "diffusion_model.blocks.2.adaln_proj.linear.bias",
+  "diffusion_model.blocks.2.attn.k_norm",
+  "diffusion_model.blocks.2.attn.out_proj",
+  "diffusion_model.blocks.2.attn.q_norm",
+  "diffusion_model.blocks.2.attn.qkv_proj",
+  "diffusion_model.blocks.2.mlp.fc1",
+  "diffusion_model.blocks.2.mlp.fc2",
+  "diffusion_model.blocks.2.norm1",
+  "diffusion_model.blocks.2.norm2",
+  "diffusion_model.blocks.20.adaln_proj.linear",
+  "diffusion_model.blocks.20.adaln_proj.linear.bias",
+  "diffusion_model.blocks.20.attn.k_norm",
+  "diffusion_model.blocks.20.attn.out_proj",
+  "diffusion_model.blocks.20.attn.q_norm",
+  "diffusion_model.blocks.20.attn.qkv_proj",
+  "diffusion_model.blocks.20.mlp.fc1",
+  "diffusion_model.blocks.20.mlp.fc2",
+  "diffusion_model.blocks.20.norm1",
+  "diffusion_model.blocks.20.norm2",
+  "diffusion_model.blocks.21.adaln_proj.linear",
+  "diffusion_model.blocks.21.adaln_proj.linear.bias",
+  "diffusion_model.blocks.21.attn.k_norm",
+  "diffusion_model.blocks.21.attn.out_proj",
+  "diffusion_model.blocks.21.attn.q_norm",
+  "diffusion_model.blocks.21.attn.qkv_proj",
+  "diffusion_model.blocks.21.mlp.fc1",
+  "diffusion_model.blocks.21.mlp.fc2",
+  "diffusion_model.blocks.21.norm1",
+  "diffusion_model.blocks.21.norm2",
+  "diffusion_model.blocks.22.adaln_proj.linear",
+  "diffusion_model.blocks.22.adaln_proj.linear.bias",
+  "diffusion_model.blocks.22.attn.k_norm",
+  "diffusion_model.blocks.22.attn.out_proj",
+  "diffusion_model.blocks.22.attn.q_norm",
+  "diffusion_model.blocks.22.attn.qkv_proj",
+  "diffusion_model.blocks.22.mlp.fc1",
+  "diffusion_model.blocks.22.mlp.fc2",
+  "diffusion_model.blocks.22.norm1",
+  "diffusion_model.blocks.22.norm2",
+  "diffusion_model.blocks.23.adaln_proj.linear",
+  "diffusion_model.blocks.23.adaln_proj.linear.bias",
+  "diffusion_model.blocks.23.attn.k_norm",
+  "diffusion_model.blocks.23.attn.out_proj",
+  "diffusion_model.blocks.23.attn.q_norm",
+  "diffusion_model.blocks.23.attn.qkv_proj",
+  "diffusion_model.blocks.23.mlp.fc1",
+  "diffusion_model.blocks.23.mlp.fc2",
+  "diffusion_model.blocks.23.norm1",
+  "diffusion_model.blocks.23.norm2",
+  "diffusion_model.blocks.24.adaln_proj.linear",
+  "diffusion_model.blocks.24.adaln_proj.linear.bias",
+  "diffusion_model.blocks.24.attn.k_norm",
+  "diffusion_model.blocks.24.attn.out_proj",
+  "diffusion_model.blocks.24.attn.q_norm",
+  "diffusion_model.blocks.24.attn.qkv_proj",
+  "diffusion_model.blocks.24.mlp.fc1",
+  "diffusion_model.blocks.24.mlp.fc2",
+  "diffusion_model.blocks.24.norm1",
+  "diffusion_model.blocks.24.norm2",
+  "diffusion_model.blocks.25.adaln_proj.linear",
+  "diffusion_model.blocks.25.adaln_proj.linear.bias",
+  "diffusion_model.blocks.25.attn.k_norm",
+  "diffusion_model.blocks.25.attn.out_proj",
+  "diffusion_model.blocks.25.attn.q_norm",
+  "diffusion_model.blocks.25.attn.qkv_proj",
+  "diffusion_model.blocks.25.mlp.fc1",
+  "diffusion_model.blocks.25.mlp.fc2",
+  "diffusion_model.blocks.25.norm1",
+  "diffusion_model.blocks.25.norm2",
+  "diffusion_model.blocks.26.adaln_proj.linear",
+  "diffusion_model.blocks.26.adaln_proj.linear.bias",
+  "diffusion_model.blocks.26.attn.k_norm",
+  "diffusion_model.blocks.26.attn.out_proj",
+  "diffusion_model.blocks.26.attn.q_norm",
+  "diffusion_model.blocks.26.attn.qkv_proj",
+  "diffusion_model.blocks.26.mlp.fc1",
+  "diffusion_model.blocks.26.mlp.fc2",
+  "diffusion_model.blocks.26.norm1",
+  "diffusion_model.blocks.26.norm2",
+  "diffusion_model.blocks.27.adaln_proj.linear",
+  "diffusion_model.blocks.27.adaln_proj.linear.bias",
+  "diffusion_model.blocks.27.attn.k_norm",
+  "diffusion_model.blocks.27.attn.out_proj",
+  "diffusion_model.blocks.27.attn.q_norm",
+  "diffusion_model.blocks.27.attn.qkv_proj",
+  "diffusion_model.blocks.27.mlp.fc1",
+  "diffusion_model.blocks.27.mlp.fc2",
+  "diffusion_model.blocks.27.norm1",
+  "diffusion_model.blocks.27.norm2",
+  "diffusion_model.blocks.28.adaln_proj.linear",
+  "diffusion_model.blocks.28.adaln_proj.linear.bias",
+  "diffusion_model.blocks.28.attn.k_norm",
+  "diffusion_model.blocks.28.attn.out_proj",
+  "diffusion_model.blocks.28.attn.q_norm",
+  "diffusion_model.blocks.28.attn.qkv_proj",
+  "diffusion_model.blocks.28.mlp.fc1",
+  "diffusion_model.blocks.28.mlp.fc2",
+  "diffusion_model.blocks.28.norm1",
+  "diffusion_model.blocks.28.norm2",
+  "diffusion_model.blocks.29.adaln_proj.linear",
+  "diffusion_model.blocks.29.adaln_proj.linear.bias",
+  "diffusion_model.blocks.29.attn.k_norm",
+  "diffusion_model.blocks.29.attn.out_proj",
+  "diffusion_model.blocks.29.attn.q_norm",
+  "diffusion_model.blocks.29.attn.qkv_proj",
+  "diffusion_model.blocks.29.mlp.fc1",
+  "diffusion_model.blocks.29.mlp.fc2",
+  "diffusion_model.blocks.29.norm1",
+  "diffusion_model.blocks.29.norm2",
+  "diffusion_model.blocks.3.adaln_proj.linear",
+  "diffusion_model.blocks.3.adaln_proj.linear.bias",
+  "diffusion_model.blocks.3.attn.k_norm",
+  "diffusion_model.blocks.3.attn.out_proj",
+  "diffusion_model.blocks.3.attn.q_norm",
+  "diffusion_model.blocks.3.attn.qkv_proj",
+  "diffusion_model.blocks.3.mlp.fc1",
+  "diffusion_model.blocks.3.mlp.fc2",
+  "diffusion_model.blocks.3.norm1",
+  "diffusion_model.blocks.3.norm2",
+  "diffusion_model.blocks.30.adaln_proj.linear",
+  "diffusion_model.blocks.30.adaln_proj.linear.bias",
+  "diffusion_model.blocks.30.attn.k_norm",
+  "diffusion_model.blocks.30.attn.out_proj",
+  "diffusion_model.blocks.30.attn.q_norm",
+  "diffusion_model.blocks.30.attn.qkv_proj",
+  "diffusion_model.blocks.30.mlp.fc1",
+  "diffusion_model.blocks.30.mlp.fc2",
+  "diffusion_model.blocks.30.norm1",
+  "diffusion_model.blocks.30.norm2",
+  "diffusion_model.blocks.31.adaln_proj.linear",
+  "diffusion_model.blocks.31.adaln_proj.linear.bias",
+  "diffusion_model.blocks.31.attn.k_norm",
+  "diffusion_model.blocks.31.attn.out_proj",
+  "diffusion_model.blocks.31.attn.q_norm",
+  "diffusion_model.blocks.31.attn.qkv_proj",
+  "diffusion_model.blocks.31.mlp.fc1",
+  "diffusion_model.blocks.31.mlp.fc2",
+  "diffusion_model.blocks.31.norm1",
+  "diffusion_model.blocks.31.norm2",
+  "diffusion_model.blocks.32.adaln_proj.linear",
+  "diffusion_model.blocks.32.adaln_proj.linear.bias",
+  "diffusion_model.blocks.32.attn.k_norm",
+  "diffusion_model.blocks.32.attn.out_proj",
+  "diffusion_model.blocks.32.attn.q_norm",
+  "diffusion_model.blocks.32.attn.qkv_proj",
+  "diffusion_model.blocks.32.mlp.fc1",
+  "diffusion_model.blocks.32.mlp.fc2",
+  "diffusion_model.blocks.32.norm1",
+  "diffusion_model.blocks.32.norm2",
+  "diffusion_model.blocks.33.adaln_proj.linear",
+  "diffusion_model.blocks.33.adaln_proj.linear.bias",
+  "diffusion_model.blocks.33.attn.k_norm",
+  "diffusion_model.blocks.33.attn.out_proj",
+  "diffusion_model.blocks.33.attn.q_norm",
+  "diffusion_model.blocks.33.attn.qkv_proj",
+  "diffusion_model.blocks.33.mlp.fc1",
+  "diffusion_model.blocks.33.mlp.fc2",
+  "diffusion_model.blocks.33.norm1",
+  "diffusion_model.blocks.33.norm2",
+  "diffusion_model.blocks.34.adaln_proj.linear",
+  "diffusion_model.blocks.34.adaln_proj.linear.bias",
+  "diffusion_model.blocks.34.attn.k_norm",
+  "diffusion_model.blocks.34.attn.out_proj",
+  "diffusion_model.blocks.34.attn.q_norm",
+  "diffusion_model.blocks.34.attn.qkv_proj",
+  "diffusion_model.blocks.34.mlp.fc1",
+  "diffusion_model.blocks.34.mlp.fc2",
+  "diffusion_model.blocks.34.norm1",
+  "diffusion_model.blocks.34.norm2",
+  "diffusion_model.blocks.35.adaln_proj.linear",
+  "diffusion_model.blocks.35.adaln_proj.linear.bias",
+  "diffusion_model.blocks.35.attn.k_norm",
+  "diffusion_model.blocks.35.attn.out_proj",
+  "diffusion_model.blocks.35.attn.q_norm",
+  "diffusion_model.blocks.35.attn.qkv_proj",
+  "diffusion_model.blocks.35.mlp.fc1",
+  "diffusion_model.blocks.35.mlp.fc2",
+  "diffusion_model.blocks.35.norm1",
+  "diffusion_model.blocks.35.norm2",
+  "diffusion_model.blocks.36.adaln_proj.linear",
+  "diffusion_model.blocks.36.adaln_proj.linear.bias",
+  "diffusion_model.blocks.36.attn.k_norm",
+  "diffusion_model.blocks.36.attn.out_proj",
+  "diffusion_model.blocks.36.attn.q_norm",
+  "diffusion_model.blocks.36.attn.qkv_proj",
+  "diffusion_model.blocks.36.mlp.fc1",
+  "diffusion_model.blocks.36.mlp.fc2",
+  "diffusion_model.blocks.36.norm1",
+  "diffusion_model.blocks.36.norm2",
+  "diffusion_model.blocks.37.adaln_proj.linear",
+  "diffusion_model.blocks.37.adaln_proj.linear.bias",
+  "diffusion_model.blocks.37.attn.k_norm",
+  "diffusion_model.blocks.37.attn.out_proj",
+  "diffusion_model.blocks.37.attn.q_norm",
+  "diffusion_model.blocks.37.attn.qkv_proj",
+  "diffusion_model.blocks.37.mlp.fc1",
+  "diffusion_model.blocks.37.mlp.fc2",
+  "diffusion_model.blocks.37.norm1",
+  "diffusion_model.blocks.37.norm2",
+  "diffusion_model.blocks.38.adaln_proj.linear",
+  "diffusion_model.blocks.38.adaln_proj.linear.bias",
+  "diffusion_model.blocks.38.attn.k_norm",
+  "diffusion_model.blocks.38.attn.out_proj",
+  "diffusion_model.blocks.38.attn.q_norm",
+  "diffusion_model.blocks.38.attn.qkv_proj",
+  "diffusion_model.blocks.38.mlp.fc1",
+  "diffusion_model.blocks.38.mlp.fc2",
+  "diffusion_model.blocks.38.norm1",
+  "diffusion_model.blocks.38.norm2",
+  "diffusion_model.blocks.39.adaln_proj.linear",
+  "diffusion_model.blocks.39.adaln_proj.linear.bias",
+  "diffusion_model.blocks.39.attn.k_norm",
+  "diffusion_model.blocks.39.attn.out_proj",
+  "diffusion_model.blocks.39.attn.q_norm",
+  "diffusion_model.blocks.39.attn.qkv_proj",
+  "diffusion_model.blocks.39.mlp.fc1",
+  "diffusion_model.blocks.39.mlp.fc2",
+  "diffusion_model.blocks.39.norm1",
+  "diffusion_model.blocks.39.norm2",
+  "diffusion_model.blocks.4.adaln_proj.linear",
+  "diffusion_model.blocks.4.adaln_proj.linear.bias",
+  "diffusion_model.blocks.4.attn.k_norm",
+  "diffusion_model.blocks.4.attn.out_proj",
+  "diffusion_model.blocks.4.attn.q_norm",
+  "diffusion_model.blocks.4.attn.qkv_proj",
+  "diffusion_model.blocks.4.mlp.fc1",
+  "diffusion_model.blocks.4.mlp.fc2",
+  "diffusion_model.blocks.4.norm1",
+  "diffusion_model.blocks.4.norm2",
+  "diffusion_model.blocks.40.adaln_proj.linear",
+  "diffusion_model.blocks.40.adaln_proj.linear.bias",
+  "diffusion_model.blocks.40.attn.k_norm",
+  "diffusion_model.blocks.40.attn.out_proj",
+  "diffusion_model.blocks.40.attn.q_norm",
+  "diffusion_model.blocks.40.attn.qkv_proj",
+  "diffusion_model.blocks.40.mlp.fc1",
+  "diffusion_model.blocks.40.mlp.fc2",
+  "diffusion_model.blocks.40.norm1",
+  "diffusion_model.blocks.40.norm2",
+  "diffusion_model.blocks.41.adaln_proj.linear",
+  "diffusion_model.blocks.41.adaln_proj.linear.bias",
+  "diffusion_model.blocks.41.attn.k_norm",
+  "diffusion_model.blocks.41.attn.out_proj",
+  "diffusion_model.blocks.41.attn.q_norm",
+  "diffusion_model.blocks.41.attn.qkv_proj",
+  "diffusion_model.blocks.41.mlp.fc1",
+  "diffusion_model.blocks.41.mlp.fc2",
+  "diffusion_model.blocks.41.norm1",
+  "diffusion_model.blocks.41.norm2",
+  "diffusion_model.blocks.42.adaln_proj.linear",
+  "diffusion_model.blocks.42.adaln_proj.linear.bias",
+  "diffusion_model.blocks.42.attn.k_norm",
+  "diffusion_model.blocks.42.attn.out_proj",
+  "diffusion_model.blocks.42.attn.q_norm",
+  "diffusion_model.blocks.42.attn.qkv_proj",
+  "diffusion_model.blocks.42.mlp.fc1",
+  "diffusion_model.blocks.42.mlp.fc2",
+  "diffusion_model.blocks.42.norm1",
+  "diffusion_model.blocks.42.norm2",
+  "diffusion_model.blocks.43.adaln_proj.linear",
+  "diffusion_model.blocks.43.adaln_proj.linear.bias",
+  "diffusion_model.blocks.43.attn.k_norm",
+  "diffusion_model.blocks.43.attn.out_proj",
+  "diffusion_model.blocks.43.attn.q_norm",
+  "diffusion_model.blocks.43.attn.qkv_proj",
+  "diffusion_model.blocks.43.mlp.fc1",
+  "diffusion_model.blocks.43.mlp.fc2",
+  "diffusion_model.blocks.43.norm1",
+  "diffusion_model.blocks.43.norm2",
+  "diffusion_model.blocks.44.adaln_proj.linear",
+  "diffusion_model.blocks.44.adaln_proj.linear.bias",
+  "diffusion_model.blocks.44.attn.k_norm",
+  "diffusion_model.blocks.44.attn.out_proj",
+  "diffusion_model.blocks.44.attn.q_norm",
+  "diffusion_model.blocks.44.attn.qkv_proj",
+  "diffusion_model.blocks.44.mlp.fc1",
+  "diffusion_model.blocks.44.mlp.fc2",
+  "diffusion_model.blocks.44.norm1",
+  "diffusion_model.blocks.44.norm2",
+  "diffusion_model.blocks.45.adaln_proj.linear",
+  "diffusion_model.blocks.45.adaln_proj.linear.bias",
+  "diffusion_model.blocks.45.attn.k_norm",
+  "diffusion_model.blocks.45.attn.out_proj",
+  "diffusion_model.blocks.45.attn.q_norm",
+  "diffusion_model.blocks.45.attn.qkv_proj",
+  "diffusion_model.blocks.45.mlp.fc1",
+  "diffusion_model.blocks.45.mlp.fc2",
+  "diffusion_model.blocks.45.norm1",
+  "diffusion_model.blocks.45.norm2",
+  "diffusion_model.blocks.46.adaln_proj.linear",
+  "diffusion_model.blocks.46.adaln_proj.linear.bias",
+  "diffusion_model.blocks.46.attn.k_norm",
+  "diffusion_model.blocks.46.attn.out_proj",
+  "diffusion_model.blocks.46.attn.q_norm",
+  "diffusion_model.blocks.46.attn.qkv_proj",
+  "diffusion_model.blocks.46.mlp.fc1",
+  "diffusion_model.blocks.46.mlp.fc2",
+  "diffusion_model.blocks.46.norm1",
+  "diffusion_model.blocks.46.norm2",
+  "diffusion_model.blocks.47.adaln_proj.linear",
+  "diffusion_model.blocks.47.adaln_proj.linear.bias",
+  "diffusion_model.blocks.47.attn.k_norm",
+  "diffusion_model.blocks.47.attn.out_proj",
+  "diffusion_model.blocks.47.attn.q_norm",
+  "diffusion_model.blocks.47.attn.qkv_proj",
+  "diffusion_model.blocks.47.mlp.fc1",
+  "diffusion_model.blocks.47.mlp.fc2",
+  "diffusion_model.blocks.47.norm1",
+  "diffusion_model.blocks.47.norm2",
+  "diffusion_model.blocks.48.adaln_proj.linear",
+  "diffusion_model.blocks.48.adaln_proj.linear.bias",
+  "diffusion_model.blocks.48.attn.k_norm",
+  "diffusion_model.blocks.48.attn.out_proj",
+  "diffusion_model.blocks.48.attn.q_norm",
+  "diffusion_model.blocks.48.attn.qkv_proj",
+  "diffusion_model.blocks.48.mlp.fc1",
+  "diffusion_model.blocks.48.mlp.fc2",
+  "diffusion_model.blocks.48.norm1",
+  "diffusion_model.blocks.48.norm2",
+  "diffusion_model.blocks.49.adaln_proj.linear",
+  "diffusion_model.blocks.49.adaln_proj.linear.bias",
+  "diffusion_model.blocks.49.attn.k_norm",
+  "diffusion_model.blocks.49.attn.out_proj",
+  "diffusion_model.blocks.49.attn.q_norm",
+  "diffusion_model.blocks.49.attn.qkv_proj",
+  "diffusion_model.blocks.49.mlp.fc1",
+  "diffusion_model.blocks.49.mlp.fc2",
+  "diffusion_model.blocks.49.norm1",
+  "diffusion_model.blocks.49.norm2",
+  "diffusion_model.blocks.5.adaln_proj.linear",
+  "diffusion_model.blocks.5.adaln_proj.linear.bias",
+  "diffusion_model.blocks.5.attn.k_norm",
+  "diffusion_model.blocks.5.attn.out_proj",
+  "diffusion_model.blocks.5.attn.q_norm",
+  "diffusion_model.blocks.5.attn.qkv_proj",
+  "diffusion_model.blocks.5.mlp.fc1",
+  "diffusion_model.blocks.5.mlp.fc2",
+  "diffusion_model.blocks.5.norm1",
+  "diffusion_model.blocks.5.norm2",
+  "diffusion_model.blocks.6.adaln_proj.linear",
+  "diffusion_model.blocks.6.adaln_proj.linear.bias",
+  "diffusion_model.blocks.6.attn.k_norm",
+  "diffusion_model.blocks.6.attn.out_proj",
+  "diffusion_model.blocks.6.attn.q_norm",
+  "diffusion_model.blocks.6.attn.qkv_proj",
+  "diffusion_model.blocks.6.mlp.fc1",
+  "diffusion_model.blocks.6.mlp.fc2",
+  "diffusion_model.blocks.6.norm1",
+  "diffusion_model.blocks.6.norm2",
+  "diffusion_model.blocks.7.adaln_proj.linear",
+  "diffusion_model.blocks.7.adaln_proj.linear.bias",
+  "diffusion_model.blocks.7.attn.k_norm",
+  "diffusion_model.blocks.7.attn.out_proj",
+  "diffusion_model.blocks.7.attn.q_norm",
+  "diffusion_model.blocks.7.attn.qkv_proj",
+  "diffusion_model.blocks.7.mlp.fc1",
+  "diffusion_model.blocks.7.mlp.fc2",
+  "diffusion_model.blocks.7.norm1",
+  "diffusion_model.blocks.7.norm2",
+  "diffusion_model.blocks.8.adaln_proj.linear",
+  "diffusion_model.blocks.8.adaln_proj.linear.bias",
+  "diffusion_model.blocks.8.attn.k_norm",
+  "diffusion_model.blocks.8.attn.out_proj",
+  "diffusion_model.blocks.8.attn.q_norm",
+  "diffusion_model.blocks.8.attn.qkv_proj",
+  "diffusion_model.blocks.8.mlp.fc1",
+  "diffusion_model.blocks.8.mlp.fc2",
+  "diffusion_model.blocks.8.norm1",
+  "diffusion_model.blocks.8.norm2",
+  "diffusion_model.blocks.9.adaln_proj.linear",
+  "diffusion_model.blocks.9.adaln_proj.linear.bias",
+  "diffusion_model.blocks.9.attn.k_norm",
+  "diffusion_model.blocks.9.attn.out_proj",
+  "diffusion_model.blocks.9.attn.q_norm",
+  "diffusion_model.blocks.9.attn.qkv_proj",
+  "diffusion_model.blocks.9.mlp.fc1",
+  "diffusion_model.blocks.9.mlp.fc2",
+  "diffusion_model.blocks.9.norm1",
+  "diffusion_model.blocks.9.norm2",
+  "diffusion_model.condition_proj",
+  "diffusion_model.condition_proj.bias",
+  "diffusion_model.final_layer.adaln_proj.linear",
+  "diffusion_model.final_layer.adaln_proj.linear.bias",
+  "diffusion_model.final_layer.audio_out",
+  "diffusion_model.final_layer.audio_out.bias",
+  "diffusion_model.final_layer.norm",
+  "diffusion_model.final_layer.video_out",
+  "diffusion_model.final_layer.video_out.bias",
+  "diffusion_model.rope.inv_freq",
+  "diffusion_model.time_embedder.proj_in",
+  "diffusion_model.time_embedder.proj_in.bias",
+  "diffusion_model.time_embedder.proj_out",
+  "diffusion_model.time_embedder.proj_out.bias",
+  "diffusion_model.token_refiner.blocks.0.attn.k_norm",
+  "diffusion_model.token_refiner.blocks.0.attn.out_proj",
+  "diffusion_model.token_refiner.blocks.0.attn.q_norm",
+  "diffusion_model.token_refiner.blocks.0.attn.qkv_proj",
+  "diffusion_model.token_refiner.blocks.0.mlp.fc1",
+  "diffusion_model.token_refiner.blocks.0.mlp.fc2",
+  "diffusion_model.token_refiner.blocks.0.norm1",
+  "diffusion_model.token_refiner.blocks.0.norm2",
+  "diffusion_model.token_refiner.blocks.1.attn.k_norm",
+  "diffusion_model.token_refiner.blocks.1.attn.out_proj",
+  "diffusion_model.token_refiner.blocks.1.attn.q_norm",
+  "diffusion_model.token_refiner.blocks.1.attn.qkv_proj",
+  "diffusion_model.token_refiner.blocks.1.mlp.fc1",
+  "diffusion_model.token_refiner.blocks.1.mlp.fc2",
+  "diffusion_model.token_refiner.blocks.1.norm1",
+  "diffusion_model.token_refiner.blocks.1.norm2",
+  "diffusion_model.token_refiner.final_norm",
+  "diffusion_model.video_patch_proj",
+  "diffusion_model.video_patch_proj.bias",
+  "final_layer.adaln_proj.linear",
+  "final_layer.audio_out",
+  "final_layer.norm",
+  "final_layer.video_out",
+  "lora_unet_audio_patch_proj",
+  "lora_unet_blocks_0_adaln_proj_linear",
+  "lora_unet_blocks_0_attn_k_norm",
+  "lora_unet_blocks_0_attn_out_proj",
+  "lora_unet_blocks_0_attn_q_norm",
+  "lora_unet_blocks_0_attn_qkv_proj",
+  "lora_unet_blocks_0_mlp_fc1",
+  "lora_unet_blocks_0_mlp_fc2",
+  "lora_unet_blocks_0_norm1",
+  "lora_unet_blocks_0_norm2",
+  "lora_unet_blocks_10_adaln_proj_linear",
+  "lora_unet_blocks_10_attn_k_norm",
+  "lora_unet_blocks_10_attn_out_proj",
+  "lora_unet_blocks_10_attn_q_norm",
+  "lora_unet_blocks_10_attn_qkv_proj",
+  "lora_unet_blocks_10_mlp_fc1",
+  "lora_unet_blocks_10_mlp_fc2",
+  "lora_unet_blocks_10_norm1",
+  "lora_unet_blocks_10_norm2",
+  "lora_unet_blocks_11_adaln_proj_linear",
+  "lora_unet_blocks_11_attn_k_norm",
+  "lora_unet_blocks_11_attn_out_proj",
+  "lora_unet_blocks_11_attn_q_norm",
+  "lora_unet_blocks_11_attn_qkv_proj",
+  "lora_unet_blocks_11_mlp_fc1",
+  "lora_unet_blocks_11_mlp_fc2",
+  "lora_unet_blocks_11_norm1",
+  "lora_unet_blocks_11_norm2",
+  "lora_unet_blocks_12_adaln_proj_linear",
+  "lora_unet_blocks_12_attn_k_norm",
+  "lora_unet_blocks_12_attn_out_proj",
+  "lora_unet_blocks_12_attn_q_norm",
+  "lora_unet_blocks_12_attn_qkv_proj",
+  "lora_unet_blocks_12_mlp_fc1",
+  "lora_unet_blocks_12_mlp_fc2",
+  "lora_unet_blocks_12_norm1",
+  "lora_unet_blocks_12_norm2",
+  "lora_unet_blocks_13_adaln_proj_linear",
+  "lora_unet_blocks_13_attn_k_norm",
+  "lora_unet_blocks_13_attn_out_proj",
+  "lora_unet_blocks_13_attn_q_norm",
+  "lora_unet_blocks_13_attn_qkv_proj",
+  "lora_unet_blocks_13_mlp_fc1",
+  "lora_unet_blocks_13_mlp_fc2",
+  "lora_unet_blocks_13_norm1",
+  "lora_unet_blocks_13_norm2",
+  "lora_unet_blocks_14_adaln_proj_linear",
+  "lora_unet_blocks_14_attn_k_norm",
+  "lora_unet_blocks_14_attn_out_proj",
+  "lora_unet_blocks_14_attn_q_norm",
+  "lora_unet_blocks_14_attn_qkv_proj",
+  "lora_unet_blocks_14_mlp_fc1",
+  "lora_unet_blocks_14_mlp_fc2",
+  "lora_unet_blocks_14_norm1",
+  "lora_unet_blocks_14_norm2",
+  "lora_unet_blocks_15_adaln_proj_linear",
+  "lora_unet_blocks_15_attn_k_norm",
+  "lora_unet_blocks_15_attn_out_proj",
+  "lora_unet_blocks_15_attn_q_norm",
+  "lora_unet_blocks_15_attn_qkv_proj",
+  "lora_unet_blocks_15_mlp_fc1",
+  "lora_unet_blocks_15_mlp_fc2",
+  "lora_unet_blocks_15_norm1",
+  "lora_unet_blocks_15_norm2",
+  "lora_unet_blocks_16_adaln_proj_linear",
+  "lora_unet_blocks_16_attn_k_norm",
+  "lora_unet_blocks_16_attn_out_proj",
+  "lora_unet_blocks_16_attn_q_norm",
+  "lora_unet_blocks_16_attn_qkv_proj",
+  "lora_unet_blocks_16_mlp_fc1",
+  "lora_unet_blocks_16_mlp_fc2",
+  "lora_unet_blocks_16_norm1",
+  "lora_unet_blocks_16_norm2",
+  "lora_unet_blocks_17_adaln_proj_linear",
+  "lora_unet_blocks_17_attn_k_norm",
+  "lora_unet_blocks_17_attn_out_proj",
+  "lora_unet_blocks_17_attn_q_norm",
+  "lora_unet_blocks_17_attn_qkv_proj",
+  "lora_unet_blocks_17_mlp_fc1",
+  "lora_unet_blocks_17_mlp_fc2",
+  "lora_unet_blocks_17_norm1",
+  "lora_unet_blocks_17_norm2",
+  "lora_unet_blocks_18_adaln_proj_linear",
+  "lora_unet_blocks_18_attn_k_norm",
+  "lora_unet_blocks_18_attn_out_proj",
+  "lora_unet_blocks_18_attn_q_norm",
+  "lora_unet_blocks_18_attn_qkv_proj",
+  "lora_unet_blocks_18_mlp_fc1",
+  "lora_unet_blocks_18_mlp_fc2",
+  "lora_unet_blocks_18_norm1",
+  "lora_unet_blocks_18_norm2",
+  "lora_unet_blocks_19_adaln_proj_linear",
+  "lora_unet_blocks_19_attn_k_norm",
+  "lora_unet_blocks_19_attn_out_proj",
+  "lora_unet_blocks_19_attn_q_norm",
+  "lora_unet_blocks_19_attn_qkv_proj",
+  "lora_unet_blocks_19_mlp_fc1",
+  "lora_unet_blocks_19_mlp_fc2",
+  "lora_unet_blocks_19_norm1",
+  "lora_unet_blocks_19_norm2",
+  "lora_unet_blocks_1_adaln_proj_linear",
+  "lora_unet_blocks_1_attn_k_norm",
+  "lora_unet_blocks_1_attn_out_proj",
+  "lora_unet_blocks_1_attn_q_norm",
+  "lora_unet_blocks_1_attn_qkv_proj",
+  "lora_unet_blocks_1_mlp_fc1",
+  "lora_unet_blocks_1_mlp_fc2",
+  "lora_unet_blocks_1_norm1",
+  "lora_unet_blocks_1_norm2",
+  "lora_unet_blocks_20_adaln_proj_linear",
+  "lora_unet_blocks_20_attn_k_norm",
+  "lora_unet_blocks_20_attn_out_proj",
+  "lora_unet_blocks_20_attn_q_norm",
+  "lora_unet_blocks_20_attn_qkv_proj",
+  "lora_unet_blocks_20_mlp_fc1",
+  "lora_unet_blocks_20_mlp_fc2",
+  "lora_unet_blocks_20_norm1",
+  "lora_unet_blocks_20_norm2",
+  "lora_unet_blocks_21_adaln_proj_linear",
+  "lora_unet_blocks_21_attn_k_norm",
+  "lora_unet_blocks_21_attn_out_proj",
+  "lora_unet_blocks_21_attn_q_norm",
+  "lora_unet_blocks_21_attn_qkv_proj",
+  "lora_unet_blocks_21_mlp_fc1",
+  "lora_unet_blocks_21_mlp_fc2",
+  "lora_unet_blocks_21_norm1",
+  "lora_unet_blocks_21_norm2",
+  "lora_unet_blocks_22_adaln_proj_linear",
+  "lora_unet_blocks_22_attn_k_norm",
+  "lora_unet_blocks_22_attn_out_proj",
+  "lora_unet_blocks_22_attn_q_norm",
+  "lora_unet_blocks_22_attn_qkv_proj",
+  "lora_unet_blocks_22_mlp_fc1",
+  "lora_unet_blocks_22_mlp_fc2",
+  "lora_unet_blocks_22_norm1",
+  "lora_unet_blocks_22_norm2",
+  "lora_unet_blocks_23_adaln_proj_linear",
+  "lora_unet_blocks_23_attn_k_norm",
+  "lora_unet_blocks_23_attn_out_proj",
+  "lora_unet_blocks_23_attn_q_norm",
+  "lora_unet_blocks_23_attn_qkv_proj",
+  "lora_unet_blocks_23_mlp_fc1",
+  "lora_unet_blocks_23_mlp_fc2",
+  "lora_unet_blocks_23_norm1",
+  "lora_unet_blocks_23_norm2",
+  "lora_unet_blocks_24_adaln_proj_linear",
+  "lora_unet_blocks_24_attn_k_norm",
+  "lora_unet_blocks_24_attn_out_proj",
+  "lora_unet_blocks_24_attn_q_norm",
+  "lora_unet_blocks_24_attn_qkv_proj",
+  "lora_unet_blocks_24_mlp_fc1",
+  "lora_unet_blocks_24_mlp_fc2",
+  "lora_unet_blocks_24_norm1",
+  "lora_unet_blocks_24_norm2",
+  "lora_unet_blocks_25_adaln_proj_linear",
+  "lora_unet_blocks_25_attn_k_norm",
+  "lora_unet_blocks_25_attn_out_proj",
+  "lora_unet_blocks_25_attn_q_norm",
+  "lora_unet_blocks_25_attn_qkv_proj",
+  "lora_unet_blocks_25_mlp_fc1",
+  "lora_unet_blocks_25_mlp_fc2",
+  "lora_unet_blocks_25_norm1",
+  "lora_unet_blocks_25_norm2",
+  "lora_unet_blocks_26_adaln_proj_linear",
+  "lora_unet_blocks_26_attn_k_norm",
+  "lora_unet_blocks_26_attn_out_proj",
+  "lora_unet_blocks_26_attn_q_norm",
+  "lora_unet_blocks_26_attn_qkv_proj",
+  "lora_unet_blocks_26_mlp_fc1",
+  "lora_unet_blocks_26_mlp_fc2",
+  "lora_unet_blocks_26_norm1",
+  "lora_unet_blocks_26_norm2",
+  "lora_unet_blocks_27_adaln_proj_linear",
+  "lora_unet_blocks_27_attn_k_norm",
+  "lora_unet_blocks_27_attn_out_proj",
+  "lora_unet_blocks_27_attn_q_norm",
+  "lora_unet_blocks_27_attn_qkv_proj",
+  "lora_unet_blocks_27_mlp_fc1",
+  "lora_unet_blocks_27_mlp_fc2",
+  "lora_unet_blocks_27_norm1",
+  "lora_unet_blocks_27_norm2",
+  "lora_unet_blocks_28_adaln_proj_linear",
+  "lora_unet_blocks_28_attn_k_norm",
+  "lora_unet_blocks_28_attn_out_proj",
+  "lora_unet_blocks_28_attn_q_norm",
+  "lora_unet_blocks_28_attn_qkv_proj",
+  "lora_unet_blocks_28_mlp_fc1",
+  "lora_unet_blocks_28_mlp_fc2",
+  "lora_unet_blocks_28_norm1",
+  "lora_unet_blocks_28_norm2",
+  "lora_unet_blocks_29_adaln_proj_linear",
+  "lora_unet_blocks_29_attn_k_norm",
+  "lora_unet_blocks_29_attn_out_proj",
+  "lora_unet_blocks_29_attn_q_norm",
+  "lora_unet_blocks_29_attn_qkv_proj",
+  "lora_unet_blocks_29_mlp_fc1",
+  "lora_unet_blocks_29_mlp_fc2",
+  "lora_unet_blocks_29_norm1",
+  "lora_unet_blocks_29_norm2",
+  "lora_unet_blocks_2_adaln_proj_linear",
+  "lora_unet_blocks_2_attn_k_norm",
+  "lora_unet_blocks_2_attn_out_proj",
+  "lora_unet_blocks_2_attn_q_norm",
+  "lora_unet_blocks_2_attn_qkv_proj",
+  "lora_unet_blocks_2_mlp_fc1",
+  "lora_unet_blocks_2_mlp_fc2",
+  "lora_unet_blocks_2_norm1",
+  "lora_unet_blocks_2_norm2",
+  "lora_unet_blocks_30_adaln_proj_linear",
+  "lora_unet_blocks_30_attn_k_norm",
+  "lora_unet_blocks_30_attn_out_proj",
+  "lora_unet_blocks_30_attn_q_norm",
+  "lora_unet_blocks_30_attn_qkv_proj",
+  "lora_unet_blocks_30_mlp_fc1",
+  "lora_unet_blocks_30_mlp_fc2",
+  "lora_unet_blocks_30_norm1",
+  "lora_unet_blocks_30_norm2",
+  "lora_unet_blocks_31_adaln_proj_linear",
+  "lora_unet_blocks_31_attn_k_norm",
+  "lora_unet_blocks_31_attn_out_proj",
+  "lora_unet_blocks_31_attn_q_norm",
+  "lora_unet_blocks_31_attn_qkv_proj",
+  "lora_unet_blocks_31_mlp_fc1",
+  "lora_unet_blocks_31_mlp_fc2",
+  "lora_unet_blocks_31_norm1",
+  "lora_unet_blocks_31_norm2",
+  "lora_unet_blocks_32_adaln_proj_linear",
+  "lora_unet_blocks_32_attn_k_norm",
+  "lora_unet_blocks_32_attn_out_proj",
+  "lora_unet_blocks_32_attn_q_norm",
+  "lora_unet_blocks_32_attn_qkv_proj",
+  "lora_unet_blocks_32_mlp_fc1",
+  "lora_unet_blocks_32_mlp_fc2",
+  "lora_unet_blocks_32_norm1",
+  "lora_unet_blocks_32_norm2",
+  "lora_unet_blocks_33_adaln_proj_linear",
+  "lora_unet_blocks_33_attn_k_norm",
+  "lora_unet_blocks_33_attn_out_proj",
+  "lora_unet_blocks_33_attn_q_norm",
+  "lora_unet_blocks_33_attn_qkv_proj",
+  "lora_unet_blocks_33_mlp_fc1",
+  "lora_unet_blocks_33_mlp_fc2",
+  "lora_unet_blocks_33_norm1",
+  "lora_unet_blocks_33_norm2",
+  "lora_unet_blocks_34_adaln_proj_linear",
+  "lora_unet_blocks_34_attn_k_norm",
+  "lora_unet_blocks_34_attn_out_proj",
+  "lora_unet_blocks_34_attn_q_norm",
+  "lora_unet_blocks_34_attn_qkv_proj",
+  "lora_unet_blocks_34_mlp_fc1",
+  "lora_unet_blocks_34_mlp_fc2",
+  "lora_unet_blocks_34_norm1",
+  "lora_unet_blocks_34_norm2",
+  "lora_unet_blocks_35_adaln_proj_linear",
+  "lora_unet_blocks_35_attn_k_norm",
+  "lora_unet_blocks_35_attn_out_proj",
+  "lora_unet_blocks_35_attn_q_norm",
+  "lora_unet_blocks_35_attn_qkv_proj",
+  "lora_unet_blocks_35_mlp_fc1",
+  "lora_unet_blocks_35_mlp_fc2",
+  "lora_unet_blocks_35_norm1",
+  "lora_unet_blocks_35_norm2",
+  "lora_unet_blocks_36_adaln_proj_linear",
+  "lora_unet_blocks_36_attn_k_norm",
+  "lora_unet_blocks_36_attn_out_proj",
+  "lora_unet_blocks_36_attn_q_norm",
+  "lora_unet_blocks_36_attn_qkv_proj",
+  "lora_unet_blocks_36_mlp_fc1",
+  "lora_unet_blocks_36_mlp_fc2",
+  "lora_unet_blocks_36_norm1",
+  "lora_unet_blocks_36_norm2",
+  "lora_unet_blocks_37_adaln_proj_linear",
+  "lora_unet_blocks_37_attn_k_norm",
+  "lora_unet_blocks_37_attn_out_proj",
+  "lora_unet_blocks_37_attn_q_norm",
+  "lora_unet_blocks_37_attn_qkv_proj",
+  "lora_unet_blocks_37_mlp_fc1",
+  "lora_unet_blocks_37_mlp_fc2",
+  "lora_unet_blocks_37_norm1",
+  "lora_unet_blocks_37_norm2",
+  "lora_unet_blocks_38_adaln_proj_linear",
+  "lora_unet_blocks_38_attn_k_norm",
+  "lora_unet_blocks_38_attn_out_proj",
+  "lora_unet_blocks_38_attn_q_norm",
+  "lora_unet_blocks_38_attn_qkv_proj",
+  "lora_unet_blocks_38_mlp_fc1",
+  "lora_unet_blocks_38_mlp_fc2",
+  "lora_unet_blocks_38_norm1",
+  "lora_unet_blocks_38_norm2",
+  "lora_unet_blocks_39_adaln_proj_linear",
+  "lora_unet_blocks_39_attn_k_norm",
+  "lora_unet_blocks_39_attn_out_proj",
+  "lora_unet_blocks_39_attn_q_norm",
+  "lora_unet_blocks_39_attn_qkv_proj",
+  "lora_unet_blocks_39_mlp_fc1",
+  "lora_unet_blocks_39_mlp_fc2",
+  "lora_unet_blocks_39_norm1",
+  "lora_unet_blocks_39_norm2",
+  "lora_unet_blocks_3_adaln_proj_linear",
+  "lora_unet_blocks_3_attn_k_norm",
+  "lora_unet_blocks_3_attn_out_proj",
+  "lora_unet_blocks_3_attn_q_norm",
+  "lora_unet_blocks_3_attn_qkv_proj",
+  "lora_unet_blocks_3_mlp_fc1",
+  "lora_unet_blocks_3_mlp_fc2",
+  "lora_unet_blocks_3_norm1",
+  "lora_unet_blocks_3_norm2",
+  "lora_unet_blocks_40_adaln_proj_linear",
+  "lora_unet_blocks_40_attn_k_norm",
+  "lora_unet_blocks_40_attn_out_proj",
+  "lora_unet_blocks_40_attn_q_norm",
+  "lora_unet_blocks_40_attn_qkv_proj",
+  "lora_unet_blocks_40_mlp_fc1",
+  "lora_unet_blocks_40_mlp_fc2",
+  "lora_unet_blocks_40_norm1",
+  "lora_unet_blocks_40_norm2",
+  "lora_unet_blocks_41_adaln_proj_linear",
+  "lora_unet_blocks_41_attn_k_norm",
+  "lora_unet_blocks_41_attn_out_proj",
+  "lora_unet_blocks_41_attn_q_norm",
+  "lora_unet_blocks_41_attn_qkv_proj",
+  "lora_unet_blocks_41_mlp_fc1",
+  "lora_unet_blocks_41_mlp_fc2",
+  "lora_unet_blocks_41_norm1",
+  "lora_unet_blocks_41_norm2",
+  "lora_unet_blocks_42_adaln_proj_linear",
+  "lora_unet_blocks_42_attn_k_norm",
+  "lora_unet_blocks_42_attn_out_proj",
+  "lora_unet_blocks_42_attn_q_norm",
+  "lora_unet_blocks_42_attn_qkv_proj",
+  "lora_unet_blocks_42_mlp_fc1",
+  "lora_unet_blocks_42_mlp_fc2",
+  "lora_unet_blocks_42_norm1",
+  "lora_unet_blocks_42_norm2",
+  "lora_unet_blocks_43_adaln_proj_linear",
+  "lora_unet_blocks_43_attn_k_norm",
+  "lora_unet_blocks_43_attn_out_proj",
+  "lora_unet_blocks_43_attn_q_norm",
+  "lora_unet_blocks_43_attn_qkv_proj",
+  "lora_unet_blocks_43_mlp_fc1",
+  "lora_unet_blocks_43_mlp_fc2",
+  "lora_unet_blocks_43_norm1",
+  "lora_unet_blocks_43_norm2",
+  "lora_unet_blocks_44_adaln_proj_linear",
+  "lora_unet_blocks_44_attn_k_norm",
+  "lora_unet_blocks_44_attn_out_proj",
+  "lora_unet_blocks_44_attn_q_norm",
+  "lora_unet_blocks_44_attn_qkv_proj",
+  "lora_unet_blocks_44_mlp_fc1",
+  "lora_unet_blocks_44_mlp_fc2",
+  "lora_unet_blocks_44_norm1",
+  "lora_unet_blocks_44_norm2",
+  "lora_unet_blocks_45_adaln_proj_linear",
+  "lora_unet_blocks_45_attn_k_norm",
+  "lora_unet_blocks_45_attn_out_proj",
+  "lora_unet_blocks_45_attn_q_norm",
+  "lora_unet_blocks_45_attn_qkv_proj",
+  "lora_unet_blocks_45_mlp_fc1",
+  "lora_unet_blocks_45_mlp_fc2",
+  "lora_unet_blocks_45_norm1",
+  "lora_unet_blocks_45_norm2",
+  "lora_unet_blocks_46_adaln_proj_linear",
+  "lora_unet_blocks_46_attn_k_norm",
+  "lora_unet_blocks_46_attn_out_proj",
+  "lora_unet_blocks_46_attn_q_norm",
+  "lora_unet_blocks_46_attn_qkv_proj",
+  "lora_unet_blocks_46_mlp_fc1",
+  "lora_unet_blocks_46_mlp_fc2",
+  "lora_unet_blocks_46_norm1",
+  "lora_unet_blocks_46_norm2",
+  "lora_unet_blocks_47_adaln_proj_linear",
+  "lora_unet_blocks_47_attn_k_norm",
+  "lora_unet_blocks_47_attn_out_proj",
+  "lora_unet_blocks_47_attn_q_norm",
+  "lora_unet_blocks_47_attn_qkv_proj",
+  "lora_unet_blocks_47_mlp_fc1",
+  "lora_unet_blocks_47_mlp_fc2",
+  "lora_unet_blocks_47_norm1",
+  "lora_unet_blocks_47_norm2",
+  "lora_unet_blocks_48_adaln_proj_linear",
+  "lora_unet_blocks_48_attn_k_norm",
+  "lora_unet_blocks_48_attn_out_proj",
+  "lora_unet_blocks_48_attn_q_norm",
+  "lora_unet_blocks_48_attn_qkv_proj",
+  "lora_unet_blocks_48_mlp_fc1",
+  "lora_unet_blocks_48_mlp_fc2",
+  "lora_unet_blocks_48_norm1",
+  "lora_unet_blocks_48_norm2",
+  "lora_unet_blocks_49_adaln_proj_linear",
+  "lora_unet_blocks_49_attn_k_norm",
+  "lora_unet_blocks_49_attn_out_proj",
+  "lora_unet_blocks_49_attn_q_norm",
+  "lora_unet_blocks_49_attn_qkv_proj",
+  "lora_unet_blocks_49_mlp_fc1",
+  "lora_unet_blocks_49_mlp_fc2",
+  "lora_unet_blocks_49_norm1",
+  "lora_unet_blocks_49_norm2",
+  "lora_unet_blocks_4_adaln_proj_linear",
+  "lora_unet_blocks_4_attn_k_norm",
+  "lora_unet_blocks_4_attn_out_proj",
+  "lora_unet_blocks_4_attn_q_norm",
+  "lora_unet_blocks_4_attn_qkv_proj",
+  "lora_unet_blocks_4_mlp_fc1",
+  "lora_unet_blocks_4_mlp_fc2",
+  "lora_unet_blocks_4_norm1",
+  "lora_unet_blocks_4_norm2",
+  "lora_unet_blocks_5_adaln_proj_linear",
+  "lora_unet_blocks_5_attn_k_norm",
+  "lora_unet_blocks_5_attn_out_proj",
+  "lora_unet_blocks_5_attn_q_norm",
+  "lora_unet_blocks_5_attn_qkv_proj",
+  "lora_unet_blocks_5_mlp_fc1",
+  "lora_unet_blocks_5_mlp_fc2",
+  "lora_unet_blocks_5_norm1",
+  "lora_unet_blocks_5_norm2",
+  "lora_unet_blocks_6_adaln_proj_linear",
+  "lora_unet_blocks_6_attn_k_norm",
+  "lora_unet_blocks_6_attn_out_proj",
+  "lora_unet_blocks_6_attn_q_norm",
+  "lora_unet_blocks_6_attn_qkv_proj",
+  "lora_unet_blocks_6_mlp_fc1",
+  "lora_unet_blocks_6_mlp_fc2",
+  "lora_unet_blocks_6_norm1",
+  "lora_unet_blocks_6_norm2",
+  "lora_unet_blocks_7_adaln_proj_linear",
+  "lora_unet_blocks_7_attn_k_norm",
+  "lora_unet_blocks_7_attn_out_proj",
+  "lora_unet_blocks_7_attn_q_norm",
+  "lora_unet_blocks_7_attn_qkv_proj",
+  "lora_unet_blocks_7_mlp_fc1",
+  "lora_unet_blocks_7_mlp_fc2",
+  "lora_unet_blocks_7_norm1",
+  "lora_unet_blocks_7_norm2",
+  "lora_unet_blocks_8_adaln_proj_linear",
+  "lora_unet_blocks_8_attn_k_norm",
+  "lora_unet_blocks_8_attn_out_proj",
+  "lora_unet_blocks_8_attn_q_norm",
+  "lora_unet_blocks_8_attn_qkv_proj",
+  "lora_unet_blocks_8_mlp_fc1",
+  "lora_unet_blocks_8_mlp_fc2",
+  "lora_unet_blocks_8_norm1",
+  "lora_unet_blocks_8_norm2",
+  "lora_unet_blocks_9_adaln_proj_linear",
+  "lora_unet_blocks_9_attn_k_norm",
+  "lora_unet_blocks_9_attn_out_proj",
+  "lora_unet_blocks_9_attn_q_norm",
+  "lora_unet_blocks_9_attn_qkv_proj",
+  "lora_unet_blocks_9_mlp_fc1",
+  "lora_unet_blocks_9_mlp_fc2",
+  "lora_unet_blocks_9_norm1",
+  "lora_unet_blocks_9_norm2",
+  "lora_unet_condition_proj",
+  "lora_unet_final_layer_adaln_proj_linear",
+  "lora_unet_final_layer_audio_out",
+  "lora_unet_final_layer_norm",
+  "lora_unet_final_layer_video_out",
+  "lora_unet_time_embedder_proj_in",
+  "lora_unet_time_embedder_proj_out",
+  "lora_unet_token_refiner_blocks_0_attn_k_norm",
+  "lora_unet_token_refiner_blocks_0_attn_out_proj",
+  "lora_unet_token_refiner_blocks_0_attn_q_norm",
+  "lora_unet_token_refiner_blocks_0_attn_qkv_proj",
+  "lora_unet_token_refiner_blocks_0_mlp_fc1",
+  "lora_unet_token_refiner_blocks_0_mlp_fc2",
+  "lora_unet_token_refiner_blocks_0_norm1",
+  "lora_unet_token_refiner_blocks_0_norm2",
+  "lora_unet_token_refiner_blocks_1_attn_k_norm",
+  "lora_unet_token_refiner_blocks_1_attn_out_proj",
+  "lora_unet_token_refiner_blocks_1_attn_q_norm",
+  "lora_unet_token_refiner_blocks_1_attn_qkv_proj",
+  "lora_unet_token_refiner_blocks_1_mlp_fc1",
+  "lora_unet_token_refiner_blocks_1_mlp_fc2",
+  "lora_unet_token_refiner_blocks_1_norm1",
+  "lora_unet_token_refiner_blocks_1_norm2",
+  "lora_unet_token_refiner_final_norm",
+  "lora_unet_video_patch_proj",
+  "time_embedder.proj_in",
+  "time_embedder.proj_out",
+  "token_refiner.blocks.0.attn.k_norm",
+  "token_refiner.blocks.0.attn.out_proj",
+  "token_refiner.blocks.0.attn.q_norm",
+  "token_refiner.blocks.0.attn.qkv_proj",
+  "token_refiner.blocks.0.mlp.fc1",
+  "token_refiner.blocks.0.mlp.fc2",
+  "token_refiner.blocks.0.norm1",
+  "token_refiner.blocks.0.norm2",
+  "token_refiner.blocks.1.attn.k_norm",
+  "token_refiner.blocks.1.attn.out_proj",
+  "token_refiner.blocks.1.attn.q_norm",
+  "token_refiner.blocks.1.attn.qkv_proj",
+  "token_refiner.blocks.1.mlp.fc1",
+  "token_refiner.blocks.1.mlp.fc2",
+  "token_refiner.blocks.1.norm1",
+  "token_refiner.blocks.1.norm2",
+  "token_refiner.final_norm",
+  "video_patch_proj"
+ ],
+ "weight_shapes": {
+  "diffusion_model.audio_patch_proj": [
+   5376,
+   32
+  ],
+  "diffusion_model.blocks.0.adaln_proj.linear": [
+   96768,
+   2688
+  ],
+  "diffusion_model.blocks.0.attn.out_proj": [
+   5376,
+   7168
+  ],
+  "diffusion_model.blocks.0.attn.qkv_proj": [
+   21504,
+   5376
+  ],
+  "diffusion_model.blocks.0.mlp.fc1": [
+   28672,
+   5376
+  ],
+  "diffusion_model.blocks.0.mlp.fc2": [
+   5376,
+   14336
+  ],
+  "diffusion_model.blocks.1.adaln_proj.linear": [
+   96768,
+   2688
+  ],
+  "diffusion_model.blocks.1.attn.out_proj": [
+   5376,
+   7168
+  ],
+  "diffusion_model.blocks.1.attn.qkv_proj": [
+   21504,
+   5376
+  ],
+  "diffusion_model.blocks.1.mlp.fc1": [
+   28672,
+   5376
+  ],
+  "diffusion_model.blocks.1.mlp.fc2": [
+   5376,
+   14336
+  ],
+  "diffusion_model.blocks.10.adaln_proj.linear": [
+   96768,
+   2688
+  ],
+  "diffusion_model.blocks.10.attn.out_proj": [
+   5376,
+   7168
+  ],
+  "diffusion_model.blocks.10.attn.qkv_proj": [
+   21504,
+   5376
+  ],
+  "diffusion_model.blocks.10.mlp.fc1": [
+   28672,
+   5376
+  ],
+  "diffusion_model.blocks.10.mlp.fc2": [
+   5376,
+   14336
+  ],
+  "diffusion_model.blocks.11.adaln_proj.linear": [
+   96768,
+   2688
+  ],
+  "diffusion_model.blocks.11.attn.out_proj": [
+   5376,
+   7168
+  ],
+  "diffusion_model.blocks.11.attn.qkv_proj": [
+   21504,
+   5376
+  ],
+  "diffusion_model.blocks.11.mlp.fc1": [
+   28672,
+   5376
+  ],
+  "diffusion_model.blocks.11.mlp.fc2": [
+   5376,
+   14336
+  ],
+  "diffusion_model.blocks.12.adaln_proj.linear": [
+   96768,
+   2688
+  ],
+  "diffusion_model.blocks.12.attn.out_proj": [
+   5376,
+   7168
+  ],
+  "diffusion_model.blocks.12.attn.qkv_proj": [
+   21504,
+   5376
+  ],
+  "diffusion_model.blocks.12.mlp.fc1": [
+   28672,
+   5376
+  ],
+  "diffusion_model.blocks.12.mlp.fc2": [
+   5376,
+   14336
+  ],
+  "diffusion_model.blocks.13.adaln_proj.linear": [
+   96768,
+   2688
+  ],
+  "diffusion_model.blocks.13.attn.out_proj": [
+   5376,
+   7168
+  ],
+  "diffusion_model.blocks.13.attn.qkv_proj": [
+   21504,
+   5376
+  ],
+  "diffusion_model.blocks.13.mlp.fc1": [
+   28672,
+   5376
+  ],
+  "diffusion_model.blocks.13.mlp.fc2": [
+   5376,
+   14336
+  ],
+  "diffusion_model.blocks.14.adaln_proj.linear": [
+   96768,
+   2688
+  ],
+  "diffusion_model.blocks.14.attn.out_proj": [
+   5376,
+   7168
+  ],
+  "diffusion_model.blocks.14.attn.qkv_proj": [
+   21504,
+   5376
+  ],
+  "diffusion_model.blocks.14.mlp.fc1": [
+   28672,
+   5376
+  ],
+  "diffusion_model.blocks.14.mlp.fc2": [
+   5376,
+   14336
+  ],
+  "diffusion_model.blocks.15.adaln_proj.linear": [
+   96768,
+   2688
+  ],
+  "diffusion_model.blocks.15.attn.out_proj": [
+   5376,
+   7168
+  ],
+  "diffusion_model.blocks.15.attn.qkv_proj": [
+   21504,
+   5376
+  ],
+  "diffusion_model.blocks.15.mlp.fc1": [
+   28672,
+   5376
+  ],
+  "diffusion_model.blocks.15.mlp.fc2": [
+   5376,
+   14336
+  ],
+  "diffusion_model.blocks.16.adaln_proj.linear": [
+   96768,
+   2688
+  ],
+  "diffusion_model.blocks.16.attn.out_proj": [
+   5376,
+   7168
+  ],
+  "diffusion_model.blocks.16.attn.qkv_proj": [
+   21504,
+   5376
+  ],
+  "diffusion_model.blocks.16.mlp.fc1": [
+   28672,
+   5376
+  ],
+  "diffusion_model.blocks.16.mlp.fc2": [
+   5376,
+   14336
+  ],
+  "diffusion_model.blocks.17.adaln_proj.linear": [
+   96768,
+   2688
+  ],
+  "diffusion_model.blocks.17.attn.out_proj": [
+   5376,
+   7168
+  ],
+  "diffusion_model.blocks.17.attn.qkv_proj": [
+   21504,
+   5376
+  ],
+  "diffusion_model.blocks.17.mlp.fc1": [
+   28672,
+   5376
+  ],
+  "diffusion_model.blocks.17.mlp.fc2": [
+   5376,
+   14336
+  ],
+  "diffusion_model.blocks.18.adaln_proj.linear": [
+   96768,
+   2688
+  ],
+  "diffusion_model.blocks.18.attn.out_proj": [
+   5376,
+   7168
+  ],
+  "diffusion_model.blocks.18.attn.qkv_proj": [
+   21504,
+   5376
+  ],
+  "diffusion_model.blocks.18.mlp.fc1": [
+   28672,
+   5376
+  ],
+  "diffusion_model.blocks.18.mlp.fc2": [
+   5376,
+   14336
+  ],
+  "diffusion_model.blocks.19.adaln_proj.linear": [
+   96768,
+   2688
+  ],
+  "diffusion_model.blocks.19.attn.out_proj": [
+   5376,
+   7168
+  ],
+  "diffusion_model.blocks.19.attn.qkv_proj": [
+   21504,
+   5376
+  ],
+  "diffusion_model.blocks.19.mlp.fc1": [
+   28672,
+   5376
+  ],
+  "diffusion_model.blocks.19.mlp.fc2": [
+   5376,
+   14336
+  ],
+  "diffusion_model.blocks.2.adaln_proj.linear": [
+   96768,
+   2688
+  ],
+  "diffusion_model.blocks.2.attn.out_proj": [
+   5376,
+   7168
+  ],
+  "diffusion_model.blocks.2.attn.qkv_proj": [
+   21504,
+   5376
+  ],
+  "diffusion_model.blocks.2.mlp.fc1": [
+   28672,
+   5376
+  ],
+  "diffusion_model.blocks.2.mlp.fc2": [
+   5376,
+   14336
+  ],
+  "diffusion_model.blocks.20.adaln_proj.linear": [
+   96768,
+   2688
+  ],
+  "diffusion_model.blocks.20.attn.out_proj": [
+   5376,
+   7168
+  ],
+  "diffusion_model.blocks.20.attn.qkv_proj": [
+   21504,
+   5376
+  ],
+  "diffusion_model.blocks.20.mlp.fc1": [
+   28672,
+   5376
+  ],
+  "diffusion_model.blocks.20.mlp.fc2": [
+   5376,
+   14336
+  ],
+  "diffusion_model.blocks.21.adaln_proj.linear": [
+   96768,
+   2688
+  ],
+  "diffusion_model.blocks.21.attn.out_proj": [
+   5376,
+   7168
+  ],
+  "diffusion_model.blocks.21.attn.qkv_proj": [
+   21504,
+   5376
+  ],
+  "diffusion_model.blocks.21.mlp.fc1": [
+   28672,
+   5376
+  ],
+  "diffusion_model.blocks.21.mlp.fc2": [
+   5376,
+   14336
+  ],
+  "diffusion_model.blocks.22.adaln_proj.linear": [
+   96768,
+   2688
+  ],
+  "diffusion_model.blocks.22.attn.out_proj": [
+   5376,
+   7168
+  ],
+  "diffusion_model.blocks.22.attn.qkv_proj": [
+   21504,
+   5376
+  ],
+  "diffusion_model.blocks.22.mlp.fc1": [
+   28672,
+   5376
+  ],
+  "diffusion_model.blocks.22.mlp.fc2": [
+   5376,
+   14336
+  ],
+  "diffusion_model.blocks.23.adaln_proj.linear": [
+   96768,
+   2688
+  ],
+  "diffusion_model.blocks.23.attn.out_proj": [
+   5376,
+   7168
+  ],
+  "diffusion_model.blocks.23.attn.qkv_proj": [
+   21504,
+   5376
+  ],
+  "diffusion_model.blocks.23.mlp.fc1": [
+   28672,
+   5376
+  ],
+  "diffusion_model.blocks.23.mlp.fc2": [
+   5376,
+   14336
+  ],
+  "diffusion_model.blocks.24.adaln_proj.linear": [
+   96768,
+   2688
+  ],
+  "diffusion_model.blocks.24.attn.out_proj": [
+   5376,
+   7168
+  ],
+  "diffusion_model.blocks.24.attn.qkv_proj": [
+   21504,
+   5376
+  ],
+  "diffusion_model.blocks.24.mlp.fc1": [
+   28672,
+   5376
+  ],
+  "diffusion_model.blocks.24.mlp.fc2": [
+   5376,
+   14336
+  ],
+  "diffusion_model.blocks.25.adaln_proj.linear": [
+   96768,
+   2688
+  ],
+  "diffusion_model.blocks.25.attn.out_proj": [
+   5376,
+   7168
+  ],
+  "diffusion_model.blocks.25.attn.qkv_proj": [
+   21504,
+   5376
+  ],
+  "diffusion_model.blocks.25.mlp.fc1": [
+   28672,
+   5376
+  ],
+  "diffusion_model.blocks.25.mlp.fc2": [
+   5376,
+   14336
+  ],
+  "diffusion_model.blocks.26.adaln_proj.linear": [
+   96768,
+   2688
+  ],
+  "diffusion_model.blocks.26.attn.out_proj": [
+   5376,
+   7168
+  ],
+  "diffusion_model.blocks.26.attn.qkv_proj": [
+   21504,
+   5376
+  ],
+  "diffusion_model.blocks.26.mlp.fc1": [
+   28672,
+   5376
+  ],
+  "diffusion_model.blocks.26.mlp.fc2": [
+   5376,
+   14336
+  ],
+  "diffusion_model.blocks.27.adaln_proj.linear": [
+   96768,
+   2688
+  ],
+  "diffusion_model.blocks.27.attn.out_proj": [
+   5376,
+   7168
+  ],
+  "diffusion_model.blocks.27.attn.qkv_proj": [
+   21504,
+   5376
+  ],
+  "diffusion_model.blocks.27.mlp.fc1": [
+   28672,
+   5376
+  ],
+  "diffusion_model.blocks.27.mlp.fc2": [
+   5376,
+   14336
+  ],
+  "diffusion_model.blocks.28.adaln_proj.linear": [
+   96768,
+   2688
+  ],
+  "diffusion_model.blocks.28.attn.out_proj": [
+   5376,
+   7168
+  ],
+  "diffusion_model.blocks.28.attn.qkv_proj": [
+   21504,
+   5376
+  ],
+  "diffusion_model.blocks.28.mlp.fc1": [
+   28672,
+   5376
+  ],
+  "diffusion_model.blocks.28.mlp.fc2": [
+   5376,
+   14336
+  ],
+  "diffusion_model.blocks.29.adaln_proj.linear": [
+   96768,
+   2688
+  ],
+  "diffusion_model.blocks.29.attn.out_proj": [
+   5376,
+   7168
+  ],
+  "diffusion_model.blocks.29.attn.qkv_proj": [
+   21504,
+   5376
+  ],
+  "diffusion_model.blocks.29.mlp.fc1": [
+   28672,
+   5376
+  ],
+  "diffusion_model.blocks.29.mlp.fc2": [
+   5376,
+   14336
+  ],
+  "diffusion_model.blocks.3.adaln_proj.linear": [
+   96768,
+   2688
+  ],
+  "diffusion_model.blocks.3.attn.out_proj": [
+   5376,
+   7168
+  ],
+  "diffusion_model.blocks.3.attn.qkv_proj": [
+   21504,
+   5376
+  ],
+  "diffusion_model.blocks.3.mlp.fc1": [
+   28672,
+   5376
+  ],
+  "diffusion_model.blocks.3.mlp.fc2": [
+   5376,
+   14336
+  ],
+  "diffusion_model.blocks.30.adaln_proj.linear": [
+   96768,
+   2688
+  ],
+  "diffusion_model.blocks.30.attn.out_proj": [
+   5376,
+   7168
+  ],
+  "diffusion_model.blocks.30.attn.qkv_proj": [
+   21504,
+   5376
+  ],
+  "diffusion_model.blocks.30.mlp.fc1": [
+   28672,
+   5376
+  ],
+  "diffusion_model.blocks.30.mlp.fc2": [
+   5376,
+   14336
+  ],
+  "diffusion_model.blocks.31.adaln_proj.linear": [
+   96768,
+   2688
+  ],
+  "diffusion_model.blocks.31.attn.out_proj": [
+   5376,
+   7168
+  ],
+  "diffusion_model.blocks.31.attn.qkv_proj": [
+   21504,
+   5376
+  ],
+  "diffusion_model.blocks.31.mlp.fc1": [
+   28672,
+   5376
+  ],
+  "diffusion_model.blocks.31.mlp.fc2": [
+   5376,
+   14336
+  ],
+  "diffusion_model.blocks.32.adaln_proj.linear": [
+   96768,
+   2688
+  ],
+  "diffusion_model.blocks.32.attn.out_proj": [
+   5376,
+   7168
+  ],
+  "diffusion_model.blocks.32.attn.qkv_proj": [
+   21504,
+   5376
+  ],
+  "diffusion_model.blocks.32.mlp.fc1": [
+   28672,
+   5376
+  ],
+  "diffusion_model.blocks.32.mlp.fc2": [
+   5376,
+   14336
+  ],
+  "diffusion_model.blocks.33.adaln_proj.linear": [
+   96768,
+   2688
+  ],
+  "diffusion_model.blocks.33.attn.out_proj": [
+   5376,
+   7168
+  ],
+  "diffusion_model.blocks.33.attn.qkv_proj": [
+   21504,
+   5376
+  ],
+  "diffusion_model.blocks.33.mlp.fc1": [
+   28672,
+   5376
+  ],
+  "diffusion_model.blocks.33.mlp.fc2": [
+   5376,
+   14336
+  ],
+  "diffusion_model.blocks.34.adaln_proj.linear": [
+   96768,
+   2688
+  ],
+  "diffusion_model.blocks.34.attn.out_proj": [
+   5376,
+   7168
+  ],
+  "diffusion_model.blocks.34.attn.qkv_proj": [
+   21504,
+   5376
+  ],
+  "diffusion_model.blocks.34.mlp.fc1": [
+   28672,
+   5376
+  ],
+  "diffusion_model.blocks.34.mlp.fc2": [
+   5376,
+   14336
+  ],
+  "diffusion_model.blocks.35.adaln_proj.linear": [
+   96768,
+   2688
+  ],
+  "diffusion_model.blocks.35.attn.out_proj": [
+   5376,
+   7168
+  ],
+  "diffusion_model.blocks.35.attn.qkv_proj": [
+   21504,
+   5376
+  ],
+  "diffusion_model.blocks.35.mlp.fc1": [
+   28672,
+   5376
+  ],
+  "diffusion_model.blocks.35.mlp.fc2": [
+   5376,
+   14336
+  ],
+  "diffusion_model.blocks.36.adaln_proj.linear": [
+   96768,
+   2688
+  ],
+  "diffusion_model.blocks.36.attn.out_proj": [
+   5376,
+   7168
+  ],
+  "diffusion_model.blocks.36.attn.qkv_proj": [
+   21504,
+   5376
+  ],
+  "diffusion_model.blocks.36.mlp.fc1": [
+   28672,
+   5376
+  ],
+  "diffusion_model.blocks.36.mlp.fc2": [
+   5376,
+   14336
+  ],
+  "diffusion_model.blocks.37.adaln_proj.linear": [
+   96768,
+   2688
+  ],
+  "diffusion_model.blocks.37.attn.out_proj": [
+   5376,
+   7168
+  ],
+  "diffusion_model.blocks.37.attn.qkv_proj": [
+   21504,
+   5376
+  ],
+  "diffusion_model.blocks.37.mlp.fc1": [
+   28672,
+   5376
+  ],
+  "diffusion_model.blocks.37.mlp.fc2": [
+   5376,
+   14336
+  ],
+  "diffusion_model.blocks.38.adaln_proj.linear": [
+   96768,
+   2688
+  ],
+  "diffusion_model.blocks.38.attn.out_proj": [
+   5376,
+   7168
+  ],
+  "diffusion_model.blocks.38.attn.qkv_proj": [
+   21504,
+   5376
+  ],
+  "diffusion_model.blocks.38.mlp.fc1": [
+   28672,
+   5376
+  ],
+  "diffusion_model.blocks.38.mlp.fc2": [
+   5376,
+   14336
+  ],
+  "diffusion_model.blocks.39.adaln_proj.linear": [
+   96768,
+   2688
+  ],
+  "diffusion_model.blocks.39.attn.out_proj": [
+   5376,
+   7168
+  ],
+  "diffusion_model.blocks.39.attn.qkv_proj": [
+   21504,
+   5376
+  ],
+  "diffusion_model.blocks.39.mlp.fc1": [
+   28672,
+   5376
+  ],
+  "diffusion_model.blocks.39.mlp.fc2": [
+   5376,
+   14336
+  ],
+  "diffusion_model.blocks.4.adaln_proj.linear": [
+   96768,
+   2688
+  ],
+  "diffusion_model.blocks.4.attn.out_proj": [
+   5376,
+   7168
+  ],
+  "diffusion_model.blocks.4.attn.qkv_proj": [
+   21504,
+   5376
+  ],
+  "diffusion_model.blocks.4.mlp.fc1": [
+   28672,
+   5376
+  ],
+  "diffusion_model.blocks.4.mlp.fc2": [
+   5376,
+   14336
+  ],
+  "diffusion_model.blocks.40.adaln_proj.linear": [
+   96768,
+   2688
+  ],
+  "diffusion_model.blocks.40.attn.out_proj": [
+   5376,
+   7168
+  ],
+  "diffusion_model.blocks.40.attn.qkv_proj": [
+   21504,
+   5376
+  ],
+  "diffusion_model.blocks.40.mlp.fc1": [
+   28672,
+   5376
+  ],
+  "diffusion_model.blocks.40.mlp.fc2": [
+   5376,
+   14336
+  ],
+  "diffusion_model.blocks.41.adaln_proj.linear": [
+   96768,
+   2688
+  ],
+  "diffusion_model.blocks.41.attn.out_proj": [
+   5376,
+   7168
+  ],
+  "diffusion_model.blocks.41.attn.qkv_proj": [
+   21504,
+   5376
+  ],
+  "diffusion_model.blocks.41.mlp.fc1": [
+   28672,
+   5376
+  ],
+  "diffusion_model.blocks.41.mlp.fc2": [
+   5376,
+   14336
+  ],
+  "diffusion_model.blocks.42.adaln_proj.linear": [
+   96768,
+   2688
+  ],
+  "diffusion_model.blocks.42.attn.out_proj": [
+   5376,
+   7168
+  ],
+  "diffusion_model.blocks.42.attn.qkv_proj": [
+   21504,
+   5376
+  ],
+  "diffusion_model.blocks.42.mlp.fc1": [
+   28672,
+   5376
+  ],
+  "diffusion_model.blocks.42.mlp.fc2": [
+   5376,
+   14336
+  ],
+  "diffusion_model.blocks.43.adaln_proj.linear": [
+   96768,
+   2688
+  ],
+  "diffusion_model.blocks.43.attn.out_proj": [
+   5376,
+   7168
+  ],
+  "diffusion_model.blocks.43.attn.qkv_proj": [
+   21504,
+   5376
+  ],
+  "diffusion_model.blocks.43.mlp.fc1": [
+   28672,
+   5376
+  ],
+  "diffusion_model.blocks.43.mlp.fc2": [
+   5376,
+   14336
+  ],
+  "diffusion_model.blocks.44.adaln_proj.linear": [
+   96768,
+   2688
+  ],
+  "diffusion_model.blocks.44.attn.out_proj": [
+   5376,
+   7168
+  ],
+  "diffusion_model.blocks.44.attn.qkv_proj": [
+   21504,
+   5376
+  ],
+  "diffusion_model.blocks.44.mlp.fc1": [
+   28672,
+   5376
+  ],
+  "diffusion_model.blocks.44.mlp.fc2": [
+   5376,
+   14336
+  ],
+  "diffusion_model.blocks.45.adaln_proj.linear": [
+   96768,
+   2688
+  ],
+  "diffusion_model.blocks.45.attn.out_proj": [
+   5376,
+   7168
+  ],
+  "diffusion_model.blocks.45.attn.qkv_proj": [
+   21504,
+   5376
+  ],
+  "diffusion_model.blocks.45.mlp.fc1": [
+   28672,
+   5376
+  ],
+  "diffusion_model.blocks.45.mlp.fc2": [
+   5376,
+   14336
+  ],
+  "diffusion_model.blocks.46.adaln_proj.linear": [
+   96768,
+   2688
+  ],
+  "diffusion_model.blocks.46.attn.out_proj": [
+   5376,
+   7168
+  ],
+  "diffusion_model.blocks.46.attn.qkv_proj": [
+   21504,
+   5376
+  ],
+  "diffusion_model.blocks.46.mlp.fc1": [
+   28672,
+   5376
+  ],
+  "diffusion_model.blocks.46.mlp.fc2": [
+   5376,
+   14336
+  ],
+  "diffusion_model.blocks.47.adaln_proj.linear": [
+   96768,
+   2688
+  ],
+  "diffusion_model.blocks.47.attn.out_proj": [
+   5376,
+   7168
+  ],
+  "diffusion_model.blocks.47.attn.qkv_proj": [
+   21504,
+   5376
+  ],
+  "diffusion_model.blocks.47.mlp.fc1": [
+   28672,
+   5376
+  ],
+  "diffusion_model.blocks.47.mlp.fc2": [
+   5376,
+   14336
+  ],
+  "diffusion_model.blocks.48.adaln_proj.linear": [
+   96768,
+   2688
+  ],
+  "diffusion_model.blocks.48.attn.out_proj": [
+   5376,
+   7168
+  ],
+  "diffusion_model.blocks.48.attn.qkv_proj": [
+   21504,
+   5376
+  ],
+  "diffusion_model.blocks.48.mlp.fc1": [
+   28672,
+   5376
+  ],
+  "diffusion_model.blocks.48.mlp.fc2": [
+   5376,
+   14336
+  ],
+  "diffusion_model.blocks.49.adaln_proj.linear": [
+   96768,
+   2688
+  ],
+  "diffusion_model.blocks.49.attn.out_proj": [
+   5376,
+   7168
+  ],
+  "diffusion_model.blocks.49.attn.qkv_proj": [
+   21504,
+   5376
+  ],
+  "diffusion_model.blocks.49.mlp.fc1": [
+   28672,
+   5376
+  ],
+  "diffusion_model.blocks.49.mlp.fc2": [
+   5376,
+   14336
+  ],
+  "diffusion_model.blocks.5.adaln_proj.linear": [
+   96768,
+   2688
+  ],
+  "diffusion_model.blocks.5.attn.out_proj": [
+   5376,
+   7168
+  ],
+  "diffusion_model.blocks.5.attn.qkv_proj": [
+   21504,
+   5376
+  ],
+  "diffusion_model.blocks.5.mlp.fc1": [
+   28672,
+   5376
+  ],
+  "diffusion_model.blocks.5.mlp.fc2": [
+   5376,
+   14336
+  ],
+  "diffusion_model.blocks.6.adaln_proj.linear": [
+   96768,
+   2688
+  ],
+  "diffusion_model.blocks.6.attn.out_proj": [
+   5376,
+   7168
+  ],
+  "diffusion_model.blocks.6.attn.qkv_proj": [
+   21504,
+   5376
+  ],
+  "diffusion_model.blocks.6.mlp.fc1": [
+   28672,
+   5376
+  ],
+  "diffusion_model.blocks.6.mlp.fc2": [
+   5376,
+   14336
+  ],
+  "diffusion_model.blocks.7.adaln_proj.linear": [
+   96768,
+   2688
+  ],
+  "diffusion_model.blocks.7.attn.out_proj": [
+   5376,
+   7168
+  ],
+  "diffusion_model.blocks.7.attn.qkv_proj": [
+   21504,
+   5376
+  ],
+  "diffusion_model.blocks.7.mlp.fc1": [
+   28672,
+   5376
+  ],
+  "diffusion_model.blocks.7.mlp.fc2": [
+   5376,
+   14336
+  ],
+  "diffusion_model.blocks.8.adaln_proj.linear": [
+   96768,
+   2688
+  ],
+  "diffusion_model.blocks.8.attn.out_proj": [
+   5376,
+   7168
+  ],
+  "diffusion_model.blocks.8.attn.qkv_proj": [
+   21504,
+   5376
+  ],
+  "diffusion_model.blocks.8.mlp.fc1": [
+   28672,
+   5376
+  ],
+  "diffusion_model.blocks.8.mlp.fc2": [
+   5376,
+   14336
+  ],
+  "diffusion_model.blocks.9.adaln_proj.linear": [
+   96768,
+   2688
+  ],
+  "diffusion_model.blocks.9.attn.out_proj": [
+   5376,
+   7168
+  ],
+  "diffusion_model.blocks.9.attn.qkv_proj": [
+   21504,
+   5376
+  ],
+  "diffusion_model.blocks.9.mlp.fc1": [
+   28672,
+   5376
+  ],
+  "diffusion_model.blocks.9.mlp.fc2": [
+   5376,
+   14336
+  ],
+  "diffusion_model.condition_proj": [
+   5376,
+   5120
+  ],
+  "diffusion_model.final_layer.adaln_proj.linear": [
+   10752,
+   2688
+  ],
+  "diffusion_model.final_layer.audio_out": [
+   32,
+   5376
+  ],
+  "diffusion_model.final_layer.video_out": [
+   96,
+   5376
+  ],
+  "diffusion_model.time_embedder.proj_in": [
+   5376,
+   256
+  ],
+  "diffusion_model.time_embedder.proj_out": [
+   2688,
+   5376
+  ],
+  "diffusion_model.token_refiner.blocks.0.attn.out_proj": [
+   5376,
+   7168
+  ],
+  "diffusion_model.token_refiner.blocks.0.attn.qkv_proj": [
+   21504,
+   5376
+  ],
+  "diffusion_model.token_refiner.blocks.0.mlp.fc1": [
+   28672,
+   5376
+  ],
+  "diffusion_model.token_refiner.blocks.0.mlp.fc2": [
+   5376,
+   14336
+  ],
+  "diffusion_model.token_refiner.blocks.1.attn.out_proj": [
+   5376,
+   7168
+  ],
+  "diffusion_model.token_refiner.blocks.1.attn.qkv_proj": [
+   21504,
+   5376
+  ],
+  "diffusion_model.token_refiner.blocks.1.mlp.fc1": [
+   28672,
+   5376
+  ],
+  "diffusion_model.token_refiner.blocks.1.mlp.fc2": [
+   5376,
+   14336
+  ],
+  "diffusion_model.video_patch_proj": [
+   5376,
+   96
+  ]
+ }
+}
