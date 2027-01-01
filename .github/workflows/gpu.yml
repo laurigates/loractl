@@ -23,6 +23,8 @@ name: GPU
 #   gh workflow run gpu.yml -f suite=all             # cuda + wgpu smokes
 #   gh workflow run gpu.yml -f int8_probe=true       # + the #96 int8 proof
 #   gh workflow run gpu.yml -f bench=true            # + the #110 throughput bench
+#   gh workflow run gpu.yml -f quant_footprint="krea2 h3-pruned"
+#                                                    # + the #204 footprint probe
 
 on:
   workflow_dispatch:
@@ -48,6 +50,16 @@ on:
         # The checkpoint is already staged in the box's ComfyUI models tree
         # (see CLAUDE.local.md). Overridable per-dispatch.
         default: /mnt/sabrent/comfyui-workspace/ComfyUI/models/diffusion_models/krea2/krea2_raw_fp8_scaled.safetensors
+      quant_footprint:
+        description: "Also run the #204 weights-free footprint probe on these arms, space-separated: krea2 h3-all h3-no-adaln h3-adaln-only h3-pruned"
+        required: false
+        type: string
+        default: ""
+      quant_footprint_args:
+        description: "Flags forwarded to every `just quant-footprint <arm>`"
+        required: false
+        type: string
+        default: --quant int4
       bench:
         description: "Also run the #110 step-throughput bench (bench_step)"
         required: false
@@ -195,6 +207,69 @@ jobs:
       # Mirrors `just quant-probe <denoiser>`.
       - name: int8 VRAM / dequant proof
         run: just quant-probe "${{ inputs.denoiser }}"
+
+  # The #204 Gate 1 probe: the resident footprint of a quantized base, from random
+  # tensors in the real shapes. It needs no checkpoint and no model code. Each arm
+  # is its own process, so each starts from a clean card. Opt-in via
+  # `quant_footprint`, which names the arms, because the largest ones need nearly
+  # the whole card. Read the QUANT_FOOTPRINT_SUMMARY lines with the example's
+  # header: each records what else was on the card.
+  quant-footprint:
+    name: quant footprint (#204, self-hosted GPU)
+    if: inputs.quant_footprint != ''
+    runs-on: [self-hosted, gpu, cuda]
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      # Before the build, which takes minutes. 8 GiB is below what the smallest
+      # arm needs at int4; the probe checks each arm's own requirement.
+      - name: Preflight — GPU uncontended
+        shell: bash -euo pipefail {0}
+        run: |
+          free_mib=$(nvidia-smi --query-gpu=memory.free --format=csv,noheader,nounits | head -1)
+          echo "GPU free: ${free_mib} MiB"
+          nvidia-smi --query-compute-apps=pid,process_name,used_gpu_memory --format=csv || true
+          if [ "$free_mib" -lt 8192 ]; then
+            echo "::error::only ${free_mib} MiB GPU memory free; no arm fits."
+            echo "If it is an idle ComfyUI cache, release it and re-dispatch:"
+            echo "  curl -X POST http://127.0.0.1:8188/free -H 'Content-Type: application/json' -d '{\"unload_models\":true,\"free_memory\":true}'"
+            exit 1
+          fi
+
+      # The rust-toolchain.toml pin, with superseded pins pruned (#254).
+      - name: Install Rust
+        uses: ./.github/actions/rust-pinned
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2.9.3
+        with:
+          # Persistent self-hosted runner — see the cuda job's cache-bin note.
+          cache-bin: "false"
+
+      # An arm that does not fit, or whose device logged a warning, fails the job
+      # after the remaining arms have run. Inputs go through `env:` for the reason
+      # given in the bench job; both are unquoted because they must word-split.
+      - name: quant footprint
+        shell: bash -euo pipefail {0}
+        env:
+          ARMS: ${{ inputs.quant_footprint }}
+          FOOTPRINT_ARGS: ${{ inputs.quant_footprint_args }}
+        run: |
+          failed=0
+          for arm in $ARMS; do
+            # shellcheck disable=SC2086
+            just quant-footprint "$arm" $FOOTPRINT_ARGS 2>&1 | tee -a quant-footprint.log || failed=1
+          done
+          exit "$failed"
+
+      - name: Upload footprint log
+        if: always()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: quant-footprint-log
+          path: quant-footprint.log
+          if-no-files-found: error
 
   # The #110 step-throughput bench: time REAL training steps on the real model
   # and emit the `loractl-bench` RESULT / SANITY / MODEL lines. Runs the
