@@ -680,6 +680,13 @@ krea2-reference:
 fp8-reference:
     uv run reference/fp8_reference.py --out crates/loractl-core/tests/fixtures
 
+# Regenerate the checked-in int8 ConvRot fixtures (#204): the dequant golden and
+# the tiny-convrot cases, denoiser and text encoder, quantized by comfy-kitchen
+# at a pinned version from the committed tiny-krea2 files. torch via uv.
+[group('maintenance')]
+convrot-reference:
+    uv run reference/convrot_reference.py --out crates/loractl-core/tests/fixtures
+
 # Regenerate the LoRA `__metadata__` consumer-contract golden — the metadata
 # keys AUTOMATIC1111's Lora extension reads, extracted from PINNED upstream
 # source (tag v1.10.1) rather than transcribed. Needs network; the emitted

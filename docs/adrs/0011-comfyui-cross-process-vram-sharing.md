@@ -291,6 +291,11 @@ Scale pairing alone yields plausible values in the wrong basis. The scales are
 `[d_out, 1]`, a shape `fp8.rs` does not accept either. A reader is not planned:
 bf16 and scaled-fp8 files of the same model already load.
 
+Superseded 2027-01-01: `src/convrot.rs` reads these files for the denoiser and
+the text encoder, because the MiniMax H3 denoiser and text encoder on the GPU
+host exist only in this format (#204). The VAE and training-adapter refusals
+stand.
+
 ## Addendum (2026-12-23): checked again at cubecl 0.11.4
 
 burn 0.22.1 brings cubecl 0.11.4 (#79). Decision 1 still holds: `ComputeStorage`

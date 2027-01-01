@@ -18,7 +18,12 @@
 //! copy inside `PyTorchToBurnAdapter`). The dequant splits one tensor across the
 //! rayon pool, all writing into that tensor's single buffer, so more threads do
 //! not mean more f32 copies.
+//!
+//! The same loader reads ComfyUI's int8 ConvRot layers (`I8` weights that
+//! burn-store would load as raw integers); their format and dequantization are
+//! in [`crate::convrot`].
 
+use crate::convrot::Layers;
 use anyhow::{Context, Result, bail};
 use burn::tensor::{BoolStore, DType, TensorData};
 use burn_store::bridge;
@@ -83,6 +88,22 @@ pub fn is_fp8_checkpoint(path: &Path) -> Result<bool> {
     Ok(st.iter().any(|(_, v)| v.dtype() == Dtype::F8_E4M3))
 }
 
+/// Does `path` store weights only [`load_fp8_snapshots`] can read: scaled fp8,
+/// or int8 ConvRot layers ([`crate::convrot`])? Read from the header and the
+/// `comfy_quant` markers. The trainer picks its loader by this; a bf16/f16/f32
+/// file returns `false` and keeps the burn-store path. A ConvRot layer that
+/// cannot be dequantized is an error naming its weight.
+pub fn needs_snapshot_loader(path: &Path) -> Result<bool> {
+    let file = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    // SAFETY: see [`is_fp8_checkpoint`].
+    let mmap =
+        unsafe { Mmap::map(&file) }.with_context(|| format!("mmapping {}", path.display()))?;
+    let st = SafeTensors::deserialize(&mmap)
+        .with_context(|| format!("parsing safetensors header of {}", path.display()))?;
+    Ok(st.iter().any(|(_, v)| v.dtype() == Dtype::F8_E4M3)
+        || !crate::convrot::layers(&st, path)?.is_empty())
+}
+
 /// Which file of a run a checkpoint is, for error messages.
 #[derive(Clone, Copy)]
 pub(crate) enum WeightFile {
@@ -110,25 +131,36 @@ impl WeightFile {
     fn accepted(self) -> &'static str {
         match self {
             Self::Denoiser => {
-                "Use a bf16, f16 or f32 file, or a ComfyUI scaled-fp8 (F8_E4M3) repack; to train \
-                 on a quantized base, set compute.quant: int8|int4 and loractl quantizes it on \
-                 the device"
+                "Use a bf16, f16 or f32 file, or a ComfyUI scaled-fp8 (F8_E4M3) or int8 ConvRot \
+                 repack; to train on a quantized base, set compute.quant: int8|int4 and loractl \
+                 quantizes it on the device"
             }
             Self::H3Denoiser => {
                 "The MiniMax H3 loader reads only bf16, f16 and f32 files in the original layout"
             }
-            Self::TextEncoder | Self::TrainingAdapter => {
-                "Use a bf16, f16 or f32 file, or a scaled-fp8 (F8_E4M3) one"
+            Self::TextEncoder => {
+                "Use a bf16, f16 or f32 file, or a scaled-fp8 (F8_E4M3) or int8 ConvRot one"
             }
+            Self::TrainingAdapter => "Use a bf16, f16 or f32 file, or a scaled-fp8 (F8_E4M3) one",
             Self::Vae => "Use a bf16, f16 or f32 file",
+        }
+    }
+
+    /// The ConvRot layers of this file that its loader reads: all of them in
+    /// a denoiser or text encoder, none elsewhere.
+    fn convrot_layers(self, st: &SafeTensors, path: &Path) -> Result<Layers> {
+        match self {
+            Self::Denoiser | Self::TextEncoder => crate::convrot::layers(st, path),
+            Self::H3Denoiser | Self::Vae | Self::TrainingAdapter => Ok(Layers::new()),
         }
     }
 }
 
-/// Refuse a safetensors file that stores weights as integers (an int8 or
-/// packed-4-bit repack), from its header alone. Every load path calls this:
-/// nothing here applies such a file's scales, so its raw integers would
-/// otherwise reach a float parameter.
+/// Refuse a safetensors file that stores weights as integers its loader does
+/// not dequantize (an int8 or packed-4-bit repack), from its header and
+/// markers alone. Every load path calls this: the raw integers would otherwise
+/// reach a float parameter. The ConvRot layers of a denoiser or text encoder
+/// pass, because [`load_fp8_snapshots`] dequantizes them.
 pub(crate) fn refuse_integer_weights(path: &Path, kind: WeightFile) -> Result<()> {
     let file = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
     // SAFETY: see [`is_fp8_checkpoint`].
@@ -136,13 +168,19 @@ pub(crate) fn refuse_integer_weights(path: &Path, kind: WeightFile) -> Result<()
         unsafe { Mmap::map(&file) }.with_context(|| format!("mmapping {}", path.display()))?;
     let st = SafeTensors::deserialize(&mmap)
         .with_context(|| format!("parsing safetensors header of {}", path.display()))?;
-    check_integer_weights(&st, path, kind)
+    check_integer_weights(&st, path, kind, &kind.convrot_layers(&st, path)?)
 }
 
-/// [`refuse_integer_weights`] over a parsed file. Only `*.weight` keys count:
-/// quantization markers (`comfy_quant`) and `alpha` scalars may be integers.
-/// A vision tower (`visual.*`) is skipped, because no loader reads one.
-fn check_integer_weights(st: &SafeTensors, path: &Path, kind: WeightFile) -> Result<()> {
+/// [`refuse_integer_weights`] over a parsed file, passing the weights in
+/// `dequantized`. Only `*.weight` keys count: quantization markers
+/// (`comfy_quant`) and `alpha` scalars may be integers. A vision tower
+/// (`visual.*`) is skipped, because no loader reads one.
+fn check_integer_weights(
+    st: &SafeTensors,
+    path: &Path,
+    kind: WeightFile,
+    dequantized: &Layers,
+) -> Result<()> {
     let is_integer = |d: Dtype| {
         matches!(
             d,
@@ -163,6 +201,7 @@ fn check_integer_weights(st: &SafeTensors, path: &Path, kind: WeightFile) -> Res
             is_integer(view.dtype())
                 && name.ends_with(".weight")
                 && !name.split('.').any(|segment| segment == "visual")
+                && !dequantized.contains_key(*name)
         })
         .map(|(name, view)| (name.to_string(), view.dtype()))
         .min_by(|a, b| a.0.cmp(&b.0))
@@ -180,28 +219,22 @@ fn check_integer_weights(st: &SafeTensors, path: &Path, kind: WeightFile) -> Res
         Some(format) => format!(" (format {format})"),
         None => String::new(),
     };
-    let rotated = [&marker["convrot"], &marker["params"]["convrot"]]
-        .iter()
-        .any(|v| v.as_bool() == Some(true));
-    let rotation = if rotated {
-        " Its weights are also Hadamard-rotated (convrot), so applying weight_scale would not \
-         recover them."
-    } else {
-        ""
-    };
     bail!(
         "{} stores integer-quantized weights, which loractl cannot read: '{name}' is \
-         {dtype:?}{format}.{rotation} {}",
+         {dtype:?}{format}. {}",
         path.display(),
         kind.accepted()
     );
 }
 
-/// Build lazy snapshots for every model tensor in a scaled-fp8 denoiser
-/// checkpoint.
+/// Build lazy snapshots for every model tensor in a scaled-fp8 or int8
+/// ConvRot denoiser checkpoint.
 ///
 /// Classification (hard errors in the order they are checked):
-/// 0. An integer `*.weight` tensor → error ([`refuse_integer_weights`]).
+/// 0. An `I8` weight marked as a ConvRot layer ([`crate::convrot`]) emits a
+///    lazy dequant snapshot and consumes its `<name>_scale` sidecar; a layer
+///    that cannot be dequantized → error. Any other integer `*.weight`
+///    tensor → error ([`refuse_integer_weights`]).
 /// 1. A `scaled_fp8` marker key or any `*.scale_weight` key → error naming
 ///    the legacy ComfyUI "scaled fp8" convention (not supported).
 /// 2. Every `F8_E4M3` tensor requires an F32 `<name>_scale` sidecar
@@ -233,7 +266,8 @@ pub(crate) fn load_fp8_snapshots_of(path: &Path, kind: WeightFile) -> Result<Vec
     );
     let st = SafeTensors::deserialize(&mmap)
         .with_context(|| format!("parsing safetensors header of {}", path.display()))?;
-    check_integer_weights(&st, path, kind)?;
+    let convrot = kind.convrot_layers(&st, path)?;
+    check_integer_weights(&st, path, kind, &convrot)?;
     let lut: Arc<[f32; 256]> = Arc::new(e4m3fn_lut());
 
     // ---- pass 1: classify every key from the header metadata alone. ----
@@ -257,7 +291,7 @@ pub(crate) fn load_fp8_snapshots_of(path: &Path, kind: WeightFile) -> Result<Vec
     // consumed sidecars plus the dropped metadata keys so pass 2 emits
     // snapshots for model tensors only.
     let mut scale_kinds: HashMap<String, ScaleKind> = HashMap::new();
-    let mut skip: HashSet<String> = HashSet::new();
+    let mut skip: HashSet<String> = convrot.keys().map(|name| format!("{name}_scale")).collect();
     for (name, (dtype, wshape)) in &header {
         if *dtype != Dtype::F8_E4M3 {
             continue;
@@ -331,7 +365,20 @@ pub(crate) fn load_fp8_snapshots_of(path: &Path, kind: WeightFile) -> Result<Vec
         if skip.contains(name) {
             continue;
         }
-        if view.dtype() == Dtype::F8_E4M3 {
+        if let Some(&group) = convrot.get(name) {
+            let scale_name = format!("{name}_scale");
+            let scale = st
+                .tensor(&scale_name)
+                .with_context(|| format!("reading '{scale_name}' from {}", path.display()))?;
+            snapshots.push(crate::convrot::snapshot(
+                Arc::clone(&mmap),
+                byte_range(&mmap, view.data()),
+                name.to_string(),
+                f32_values(scale.data()),
+                view.shape().to_vec(),
+                group,
+            ));
+        } else if view.dtype() == Dtype::F8_E4M3 {
             let scale_name = format!("{name}_scale");
             let scale = st
                 .tensor(&scale_name)
@@ -380,7 +427,7 @@ pub(crate) fn load_plain_snapshots(path: &Path, kind: WeightFile) -> Result<Vec<
     );
     let st = SafeTensors::deserialize(&mmap)
         .with_context(|| format!("parsing safetensors header of {}", path.display()))?;
-    check_integer_weights(&st, path, kind)?;
+    check_integer_weights(&st, path, kind, &Layers::new())?;
 
     let mut snapshots = Vec::new();
     for (name, view) in st.iter() {
