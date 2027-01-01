@@ -567,6 +567,28 @@ fn the_streamed_encode_equals_the_resident_encoder_bit_for_bit() {
     }
 }
 
+/// Only the named rows of the embedding table are cast and uploaded. Every
+/// row of the vocabulary, out of order and one of them repeated, is the one
+/// the resident encoder looks up.
+#[test]
+fn every_embedding_row_is_the_one_the_resident_encoder_looks_up() {
+    let config = Qwen3VlConfig {
+        select_layers: vec![1],
+        ..Qwen3VlConfig::tiny_h3()
+    };
+    let mut row: Vec<i64> = (0..config.vocab_size as i64).rev().collect();
+    row.push(7);
+    let rows = vec![row, vec![0], vec![config.vocab_size as i64 - 1]];
+    let trunk = StreamedTrunk::open(Path::new(ENCODER), config.clone()).unwrap();
+    let streamed = trunk
+        .encode(&rows, &cpu_device(), &mut no_progress())
+        .unwrap();
+    let resident = resident(ENCODER, config);
+    for (row, tap) in rows.iter().zip(streamed) {
+        assert_eq!(bits(&flatten(tap)), bits(&resident_tap(&resident, row)));
+    }
+}
+
 /// The int8 ConvRot text encoder, read through the snapshot loader one layer
 /// at a time, against the same file loaded whole.
 #[test]

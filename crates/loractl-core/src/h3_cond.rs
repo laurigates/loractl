@@ -33,10 +33,12 @@
 //! The embedding and the 50 layers are 100.6 GB in f32, which ADR-0013 rules
 //! out as a resident module, so [`StreamedTrunk`] never builds the trunk. It
 //! keeps the checkpoint's lazy snapshots and, for a set of captions, embeds
-//! all of them, frees the embedding table, then for each layer up to the tap
-//! loads that layer in f32, runs it over every caption's hidden state, and
-//! frees it. One layer of weights is resident at a time; the hidden states of
-//! all captions are held between layers.
+//! all of them, then for each layer up to the tap loads that layer in f32,
+//! runs it over every caption's hidden state, and frees it. One layer of
+//! weights is resident at a time; the hidden states of all captions are held
+//! between layers. The embedding table is read once in the file's own dtype,
+//! only the captions' rows are cast, and the table is freed before the first
+//! layer.
 //!
 //! The layer is the resident encoder's [`DecoderLayer`], loaded through the
 //! same rename, transpose and float cast, so the result equals
@@ -55,11 +57,10 @@ use crate::qwen3vl::{
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use burn::module::Module;
-use burn::nn::{Embedding, EmbeddingConfig};
-use burn::tensor::{Device, Int, Tensor, TensorData};
+use burn::tensor::{DType, Device, Tensor, TensorData};
 use burn_store::burn_pack::Tensor as PackTensor;
 use burn_store::{
-    FloatCastAdapter, KeyRemapper, ModuleAdapter, ModuleSnapshot, PyTorchToBurnAdapter,
+    FloatCastAdapter, KeyRemapper, ModuleAdapter, ModuleSnapshot, PyTorchToBurnAdapter, bridge,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
@@ -160,7 +161,7 @@ impl H3Tokenizer {
 /// at a time — see the [module docs](self).
 pub struct StreamedTrunk {
     config: Qwen3VlConfig,
-    /// `embed_tokens.weight`, under the name the embedding module loads.
+    /// `embed_tokens.weight`, `[vocab_size, hidden_size]`.
     embedding: PackTensor,
     /// The tensors of decoder layers `0..tap`, named relative to their layer.
     layers: Vec<Vec<PackTensor>>,
@@ -283,18 +284,7 @@ impl StreamedTrunk {
             return Ok(Vec::new());
         }
 
-        // The embedding table is dropped at the end of this block, before
-        // the first layer is loaded.
-        let mut states: Vec<Tensor<3>> = {
-            let embedding = self.load_embedding(device)?;
-            token_ids
-                .iter()
-                .map(|row| {
-                    let ids = TensorData::new(row.clone(), [1, row.len()]);
-                    embedding.forward(Tensor::<2, Int>::from_data(ids, device))
-                })
-                .collect()
-        };
+        let mut states = self.embed(token_ids, device)?;
 
         // RoPE tables and the causal mask depend only on the length.
         let mut by_length = BTreeMap::new();
@@ -323,13 +313,27 @@ impl StreamedTrunk {
         Ok(states)
     }
 
-    fn load_embedding(&self, device: &Device) -> Result<Embedding> {
-        let config = &self.config;
-        let mut embedding =
-            EmbeddingConfig::new(config.vocab_size, config.hidden_size).init(device);
-        apply(&mut embedding, vec![self.embedding.clone()], device)
-            .with_context(|| format!("loading the token embedding of {}", self.source))?;
-        Ok(embedding.no_grad())
+    /// The embedding of each row of token ids, `[1, row.len(), hidden]`. The
+    /// ids are inside the vocabulary. The table is freed on return.
+    fn embed(&self, token_ids: &[Vec<i64>], device: &Device) -> Result<Vec<Tensor<3>>> {
+        let hidden = self.config.hidden_size;
+        let table = bridge::to_data(&self.embedding)
+            .map_err(|e| anyhow!("reading the token embedding of {}: {e:?}", self.source))?;
+        let dtype = table.dtype();
+        let row_bytes = hidden * dtype.size();
+        let float: DType = device.settings().float_dtype.into();
+        Ok(token_ids
+            .iter()
+            .map(|ids| {
+                let rows: Vec<u8> = ids
+                    .iter()
+                    .flat_map(|&id| &table.as_bytes()[id as usize * row_bytes..][..row_bytes])
+                    .copied()
+                    .collect();
+                let rows = TensorData::from_bytes_vec(rows, [1, ids.len(), hidden], dtype);
+                Tensor::from_data(rows.convert_dtype(float), device)
+            })
+            .collect())
     }
 
     fn load_layer(&self, index: usize, device: &Device) -> Result<DecoderLayer> {

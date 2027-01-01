@@ -9,7 +9,9 @@
 //! the file.
 //!
 //! The trunk is written in the test, 12 layers of about 3.5 MB each: the
-//! committed tiny fixtures are 37 KB a layer, below the allocator's noise.
+//! committed tiny fixtures are 37 KB a layer, below the allocator's noise. A
+//! second trunk, one layer under a bf16 embedding table larger than anything
+//! else in it, measures what the embedding costs.
 //!
 //! One test in this binary: the counter is global.
 
@@ -100,10 +102,9 @@ impl Drop for TempDir {
     }
 }
 
-/// Write [`LAYERS`] decoder layers and an embedding under ComfyUI's names,
-/// f32, with small deterministic values.
-fn write_trunk(path: &Path) {
-    let config = config(LAYERS);
+/// Write the trunk of `config` under ComfyUI's names with small deterministic
+/// values: f32 layers, and an embedding in `embedding`, f32 or bf16.
+fn write_trunk(path: &Path, config: &Qwen3VlConfig, embedding: Dtype) {
     let mut state = 0x2040_u32;
     let mut values = |len: usize, norm: bool| -> Vec<u8> {
         (0..len)
@@ -119,24 +120,35 @@ fn write_trunk(path: &Path) {
             .collect()
     };
 
+    let mut table = values(config.vocab_size * config.hidden_size, false);
+    if embedding == Dtype::BF16 {
+        let halves = table.as_chunks::<4>().0.iter().flat_map(|c| [c[2], c[3]]);
+        table = halves.collect();
+    }
     let mut tensors = vec![(
         "model.embed_tokens.weight".to_string(),
-        vec![VOCAB, config.hidden_size],
-        values(VOCAB * config.hidden_size, false),
+        embedding,
+        vec![config.vocab_size, config.hidden_size],
+        table,
     )];
-    for layer in 0..LAYERS {
+    for layer in 0..config.num_layers() {
         for (name, shape) in config.layer_tensors() {
             let len = shape.iter().product();
             let data = values(len, name.contains("norm"));
-            tensors.push((format!("model.layers.{layer}.{name}"), shape, data));
+            tensors.push((
+                format!("model.layers.{layer}.{name}"),
+                Dtype::F32,
+                shape,
+                data,
+            ));
         }
     }
     let views: Vec<(&str, TensorView)> = tensors
         .iter()
-        .map(|(name, shape, data)| {
+        .map(|(name, dtype, shape, data)| {
             (
                 name.as_str(),
-                TensorView::new(Dtype::F32, shape.clone(), data).unwrap(),
+                TensorView::new(*dtype, shape.clone(), data).unwrap(),
             )
         })
         .collect();
@@ -150,7 +162,7 @@ fn the_streamed_encode_holds_one_layer_whatever_the_depth() {
     );
     std::fs::create_dir_all(&dir.0).unwrap();
     let path = dir.0.join("text_encoder.safetensors");
-    write_trunk(&path);
+    write_trunk(&path, &config(LAYERS), Dtype::F32);
 
     let device = cpu_device();
     let layer_bytes = config(1).layer_param_count() as isize * 4;
@@ -236,4 +248,38 @@ fn the_streamed_encode_holds_one_layer_whatever_the_depth() {
          {layer_bytes} B"
     );
     drop(resident);
+
+    the_embedding_table_is_never_cast_whole(&dir.0);
+}
+
+/// The table is read in the file's own dtype, and only the rows the captions
+/// name become f32. Reading it takes two copies for a moment (the file's bytes,
+/// then burn's buffer), so an encode over a bf16 table peaks at two tables.
+/// Cast whole, the f32 one would make it three.
+fn the_embedding_table_is_never_cast_whole(dir: &Path) {
+    let config = Qwen3VlConfig {
+        vocab_size: 32 * VOCAB,
+        ..config(1)
+    };
+    let path = dir.join("wide.safetensors");
+    write_trunk(&path, &config, Dtype::BF16);
+    let table = (config.vocab_size * config.hidden_size * 2) as isize;
+    let layer = config.layer_param_count() as isize * 4;
+    assert!(
+        table > 4 * layer,
+        "the table is what an unwanted copy shows in"
+    );
+
+    let trunk = StreamedTrunk::open(&path, config.clone()).unwrap();
+    let rows = vec![vec![0, 5, 5], vec![config.vocab_size as i64 - 1]];
+    let (_, peak) = peak_during(|| {
+        trunk
+            .encode(&rows, &cpu_device(), &mut |_, _| Ok(()))
+            .unwrap()
+    });
+    eprintln!("bf16 embedding table {table} B, layer {layer} B: peak {peak} B");
+    assert!(
+        peak < 2 * table + table / 4,
+        "peak {peak} B over a {table} B table"
+    );
 }
