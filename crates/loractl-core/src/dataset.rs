@@ -1,5 +1,5 @@
 //! The image dataset pipeline — aspect-ratio bucketing + latent/conditioning
-//! caching (M12, #23).
+//! caching (M12, #23) — and its clip counterpart (#204, at the end).
 //!
 //! Implements the kohya/ai-toolkit folder convention the roadmap targets: a
 //! directory of images with same-named `.txt` caption files. Images are
@@ -182,11 +182,50 @@
 //! `.cond.safetensors` because `reference/krea2_lora_train.py` selects a
 //! caption's entry by that glob and must find exactly one.
 //!
+//! ## Clips (#204)
+//!
+//! A video model family trains stills and clips through a second, parallel
+//! pipeline: [`prepare_clip_dataset`] / [`plan_clip_dataset`] /
+//! [`ClipDataset`]. Everything above describes the image pipeline, which it
+//! leaves as it was; the two share the scan of image files, the cover-resize,
+//! the conditioning cache and the cache writer.
+//!
+//! What a family asks for is data, a [`DatasetFamily`]: the bucket alignment
+//! (16 px for Krea 2, 32 px for MiniMax H3), the pixel convention its VAE
+//! takes, and its [`FrameGrid`].
+//!
+//! - **A clip is a directory of numbered frames** beside its caption
+//!   (`walk/0001.png …` + `walk.txt`), read when
+//!   [`DatasetConfig::clips`](crate::config::DatasetConfig::clips) is not
+//!   `none`. No video container is decoded, and the frames a run used are
+//!   listed in [`ClipEntry::frames`]. An image file is a one-frame entry.
+//! - **Frame counts are on the family's grid**: 1, or `17n + 5` for H3. A
+//!   directory off the grid keeps its first frames (`clips: snap`) or is an
+//!   error (`clips: exact`); one shorter than the shortest clip is always an
+//!   error. A trim is recorded in the plan and sent to the caller as
+//!   [`ClipReport::FramesSnapped`] before anything is encoded, and every
+//!   entry's report carries the frame count it trains on.
+//! - **The latent is rank 5**, `[1, c, t, h', w']`, and its bucket carries the
+//!   frame count:
+//!
+//!   ```text
+//!   {name}.{w}x{h}x{frames}.{hash}.{fingerprint}.latent.safetensors
+//!   ```
+//!
+//!   `{name}` is the image's file name or the directory's name, and `{hash}`
+//!   covers an image's bytes or a directory's trained frames. No such name
+//!   equals an image-pipeline latent's, and each pipeline refuses a latent of
+//!   the other's rank.
+//! - **One item per forward** ([`ClipBatchPlan`]): conditioning is cached at
+//!   its own length, unpadded.
+//! - **Caption and tag dropout are refused**: an empty caption has no defined
+//!   conditioning for such a family yet.
+//!
 //! Like the rest of `loractl-core`, this module emits no output and imports
 //! no CLI.
 
 use crate::atomic_file::with_ordinary_mode;
-use crate::config::{BucketMode, DatasetConfig};
+use crate::config::{BucketMode, ClipMode, DatasetConfig};
 use crate::export::{OwnedF32Tensor, to_owned_f32};
 use crate::tag_dropout::{has_droppable_tags, tag_variant};
 use anyhow::{Context, Result, bail};
@@ -194,7 +233,7 @@ use burn::tensor::Device;
 use burn::tensor::{Int, Tensor, TensorData};
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 
@@ -207,10 +246,178 @@ pub const BUCKET_ALIGN: u32 = 16;
 /// [`BucketMode::Aspects`].
 const ASPECTS: [(u32, u32); 7] = [(1, 1), (4, 3), (3, 4), (3, 2), (2, 3), (16, 9), (9, 16)];
 
-/// The largest [`BUCKET_ALIGN`] multiple not exceeding `v`, floored at one
-/// full alignment step — a zero-sided bucket is not a bucket.
-fn align_down(v: f64) -> u32 {
-    ((v.max(0.0) as u32) / BUCKET_ALIGN * BUCKET_ALIGN).max(BUCKET_ALIGN)
+/// The largest `align` multiple not exceeding `v`, floored at one full
+/// alignment step — a zero-sided bucket is not a bucket.
+fn align_down(v: f64, align: u32) -> u32 {
+    ((v.max(0.0) as u32) / align * align).max(align)
+}
+
+/// The pixel values a model family's VAE encoder takes, as a map from an
+/// 8-bit channel value `p`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum PixelConvention {
+    /// `p / 127.5 − 1`: `[-1, 1]`.
+    SignedUnit,
+    /// `(p / 255 − mean) / std` per RGB channel: `[0, 1]`, then normalised.
+    Normalized {
+        /// Per-channel mean, on the `[0, 1]` scale.
+        mean: [f32; 3],
+        /// Per-channel standard deviation, on the `[0, 1]` scale.
+        std: [f32; 3],
+    },
+}
+
+impl PixelConvention {
+    /// The value of every 8-bit level, per channel.
+    fn table(self) -> [[f32; 256]; 3] {
+        let mut table = [[0.0f32; 256]; 3];
+        for (channel, values) in table.iter_mut().enumerate() {
+            for (level, value) in values.iter_mut().enumerate() {
+                *value = match self {
+                    Self::SignedUnit => level as f32 / 127.5 - 1.0,
+                    Self::Normalized { mean, std } => {
+                        (level as f32 / 255.0 - mean[channel]) / std[channel]
+                    }
+                };
+            }
+        }
+        table
+    }
+}
+
+/// The frame counts a video VAE encodes without padding or loss: one frame (a
+/// still), or `chunk · n + tail` frames for `n ≥ 1`.
+///
+/// Such a VAE encodes disjoint chunks of `chunk` frames to `chunk_latents`
+/// latent frames each and keeps `tail_latents` of the last chunk, which cover
+/// its first `tail` frames.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameGrid {
+    /// Frames per chunk.
+    pub chunk: u32,
+    /// Frames of the last chunk that reach a kept latent frame.
+    pub tail: u32,
+    /// Latent frames a whole chunk encodes to.
+    pub chunk_latents: u32,
+    /// Latent frames kept of the last chunk.
+    pub tail_latents: u32,
+}
+
+impl FrameGrid {
+    /// The shortest clip on the grid that is not a still.
+    pub fn shortest_clip(&self) -> u32 {
+        self.chunk + self.tail
+    }
+
+    /// Whether `frames` is on the grid.
+    pub fn is_valid(&self, frames: u32) -> bool {
+        self.snap_down(frames) == Some(frames)
+    }
+
+    /// The largest count on the grid not above `frames`; `None` when `frames`
+    /// is neither one frame nor at least [`Self::shortest_clip`].
+    pub fn snap_down(&self, frames: u32) -> Option<u32> {
+        if frames == 1 {
+            Some(1)
+        } else if frames < self.shortest_clip() {
+            None
+        } else {
+            Some((frames - self.tail) / self.chunk * self.chunk + self.tail)
+        }
+    }
+
+    /// Latent frames a clip of `frames` encodes to; `None` off the grid.
+    pub fn latent_frames(&self, frames: u32) -> Option<u32> {
+        if !self.is_valid(frames) {
+            None
+        } else if frames == 1 {
+            Some(1)
+        } else {
+            Some((frames - self.tail) / self.chunk * self.chunk_latents + self.tail_latents)
+        }
+    }
+}
+
+impl std::fmt::Display for FrameGrid {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}n + {}", self.chunk, self.tail)
+    }
+}
+
+/// What a model family asks of the dataset pipeline: the bucket grid, the
+/// pixel convention of its VAE encoder, and its frame rule if it has one.
+///
+/// The trainer picks the family; nothing here names a model beyond the two
+/// constants.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DatasetFamily {
+    /// The family's name, for messages.
+    pub name: &'static str,
+    /// Every bucket dimension is a multiple of this: the VAE's spatial
+    /// compression times the denoiser's patch size.
+    pub align: u32,
+    /// The pixel values the VAE encoder takes.
+    pub pixels: PixelConvention,
+    /// The frame rule of a video family; `None` for an image family, whose
+    /// latents are rank 4.
+    pub frames: Option<FrameGrid>,
+}
+
+impl DatasetFamily {
+    /// Krea 2: 16-px boxes (VAE ×8, patch 2), `[-1, 1]` pixels, stills only.
+    /// The family of [`prepare_dataset`] and [`plan_dataset`].
+    pub const KREA2: Self = Self {
+        name: "Krea 2",
+        align: BUCKET_ALIGN,
+        pixels: PixelConvention::SignedUnit,
+        frames: None,
+    };
+
+    /// MiniMax H3 (#204): 32-px boxes (VAE ×16, patch 2), ImageNet-normalised
+    /// `[0, 1]` pixels, and clips of `17n + 5` frames encoding to `5n + 2`
+    /// latent frames. The family of [`prepare_clip_dataset`].
+    pub const MINIMAX_H3: Self = Self {
+        name: "MiniMax H3",
+        align: 32,
+        pixels: PixelConvention::Normalized {
+            mean: [0.485, 0.456, 0.406],
+            std: [0.229, 0.224, 0.225],
+        },
+        frames: Some(FrameGrid {
+            chunk: 17,
+            tail: 5,
+            chunk_latents: 5,
+            tail_latents: 2,
+        }),
+    };
+
+    /// The spatial bucket set of `config` on this family's grid: what
+    /// [`bucket_set`] is for Krea 2.
+    pub fn bucket_set(&self, config: &DatasetConfig) -> Result<Vec<Bucket>> {
+        match config.bucketing {
+            BucketMode::Aspects => {
+                // A knob that is known but ignored is this schema's quietest
+                // failure — a user sets `min_bucket_resolution`, sees the seven
+                // fixed buckets, and has nothing to read that says why. Refuse
+                // it instead.
+                if let Some(min_side) = config.min_bucket_resolution {
+                    bail!(
+                        "dataset.min_bucket_resolution = {min_side} is only meaningful with \
+                         `bucketing: grid`; the aspects set is generated from a fixed ratio \
+                         list and has no minimum side"
+                    );
+                }
+                aspect_buckets(config.resolution, self)
+            }
+            BucketMode::Grid => grid_buckets(
+                config.resolution,
+                config
+                    .min_bucket_resolution
+                    .unwrap_or_else(|| default_min_side(config.resolution, self.align)),
+                self,
+            ),
+        }
+    }
 }
 
 /// One resolution bucket.
@@ -235,15 +442,22 @@ impl Bucket {
 /// this value arrives straight from user YAML, so misconfiguration must
 /// surface as an error, not a panic.
 pub fn generate_buckets(resolution: u32) -> Result<Vec<Bucket>> {
-    if !resolution.is_multiple_of(BUCKET_ALIGN) {
+    aspect_buckets(resolution, &DatasetFamily::KREA2)
+}
+
+/// [`generate_buckets`] on `family`'s grid.
+fn aspect_buckets(resolution: u32, family: &DatasetFamily) -> Result<Vec<Bucket>> {
+    let grid = family.align;
+    if !resolution.is_multiple_of(grid) {
         bail!(
-            "dataset.resolution = {resolution} must be a multiple of {BUCKET_ALIGN} \
-             (Krea 2's compression × patch grid)"
+            "dataset.resolution = {resolution} must be a multiple of {grid} \
+             ({}'s compression × patch grid)",
+            family.name
         );
     }
     let align = |v: f64| -> u32 {
-        let stepped = (v / BUCKET_ALIGN as f64).round().max(1.0) as u32;
-        stepped * BUCKET_ALIGN
+        let stepped = (v / grid as f64).round().max(1.0) as u32;
+        stepped * grid
     };
     let mut buckets = Vec::new();
     for (aw, ah) in ASPECTS {
@@ -297,16 +511,24 @@ pub fn generate_buckets(resolution: u32) -> Result<Vec<Bucket>> {
 ///   and the partial-batch cost (batches never mix buckets) stops being worth
 ///   it — a cost that grows with resolution for exactly the same reason.
 pub fn generate_grid_buckets(resolution: u32, min_side: u32) -> Result<Vec<Bucket>> {
-    if !resolution.is_multiple_of(BUCKET_ALIGN) {
+    grid_buckets(resolution, min_side, &DatasetFamily::KREA2)
+}
+
+/// [`generate_grid_buckets`] on `family`'s grid.
+fn grid_buckets(resolution: u32, min_side: u32, family: &DatasetFamily) -> Result<Vec<Bucket>> {
+    let grid = family.align;
+    if !resolution.is_multiple_of(grid) {
         bail!(
-            "dataset.resolution = {resolution} must be a multiple of {BUCKET_ALIGN} \
-             (Krea 2's compression × patch grid)"
+            "dataset.resolution = {resolution} must be a multiple of {grid} \
+             ({}'s compression × patch grid)",
+            family.name
         );
     }
-    if min_side == 0 || !min_side.is_multiple_of(BUCKET_ALIGN) {
+    if min_side == 0 || !min_side.is_multiple_of(grid) {
         bail!(
             "dataset.min_bucket_resolution = {min_side} must be a non-zero multiple of \
-             {BUCKET_ALIGN} (Krea 2's compression × patch grid)"
+             {grid} ({}'s compression × patch grid)",
+            family.name
         );
     }
     if min_side > resolution {
@@ -339,11 +561,11 @@ pub fn generate_grid_buckets(resolution: u32, min_side: u32) -> Result<Vec<Bucke
     }
 
     let area = resolution as f64 * resolution as f64;
-    let max_side = align_down(area / min_side as f64);
+    let max_side = align_down(area / min_side as f64, grid);
     let mut buckets = Vec::new();
     let mut width = min_side;
     while width <= max_side {
-        let height = align_down(area / width as f64);
+        let height = align_down(area / width as f64, grid);
         if height >= min_side {
             for bucket in [
                 Bucket { width, height },
@@ -357,7 +579,7 @@ pub fn generate_grid_buckets(resolution: u32, min_side: u32) -> Result<Vec<Bucke
                 }
             }
         }
-        width += BUCKET_ALIGN;
+        width += grid;
     }
     Ok(buckets)
 }
@@ -367,8 +589,8 @@ pub fn generate_grid_buckets(resolution: u32, min_side: u32) -> Result<Vec<Bucke
 /// aspects from 1:4 to 4:1, which covers ordinary photography plus the
 /// panoramas the fixed list handles worst, without the bucket count a 16:1
 /// grid carries.
-fn default_min_side(resolution: u32) -> u32 {
-    align_down(resolution as f64 / 2.0)
+fn default_min_side(resolution: u32, align: u32) -> u32 {
+    align_down(resolution as f64 / 2.0, align)
 }
 
 /// The bucket set a run uses: dispatches on
@@ -377,28 +599,16 @@ fn default_min_side(resolution: u32) -> u32 {
 /// [`generate_grid_buckets`] stay callable directly so each generator can be
 /// tested for what it is.
 pub fn bucket_set(config: &DatasetConfig) -> Result<Vec<Bucket>> {
-    match config.bucketing {
-        BucketMode::Aspects => {
-            // `config.rs` carries no `deny_unknown_fields`, so a knob that is
-            // merely ignored is this schema's quietest failure — a user sets
-            // `min_bucket_resolution`, sees the seven fixed buckets, and has
-            // nothing to read that says why. Refuse it instead.
-            if let Some(min_side) = config.min_bucket_resolution {
-                bail!(
-                    "dataset.min_bucket_resolution = {min_side} is only meaningful with \
-                     `bucketing: grid`; the aspects set is generated from a fixed ratio \
-                     list and has no minimum side"
-                );
-            }
-            generate_buckets(config.resolution)
-        }
-        BucketMode::Grid => generate_grid_buckets(
-            config.resolution,
-            config
-                .min_bucket_resolution
-                .unwrap_or_else(|| default_min_side(config.resolution)),
-        ),
+    // The image pipeline does not list subdirectories, so a clips mode here
+    // would be accepted and ignored.
+    if config.clips != ClipMode::None {
+        bail!(
+            "dataset.clips = {} is only read by a video model family; this pipeline trains \
+             still images and does not read frame directories",
+            config.clips
+        );
     }
+    DatasetFamily::KREA2.bucket_set(config)
 }
 
 /// The largest [`BUCKET_ALIGN`]-aligned box with `bucket`'s aspect ratio that
@@ -423,6 +633,11 @@ pub fn bucket_set(config: &DatasetConfig) -> Result<Vec<Bucket>> {
 ///   conditioning cache (stem-keyed) is untouched either way, so the 4B text
 ///   encoder never re-runs.
 pub fn fit_bucket(bucket: Bucket, width: u32, height: u32) -> Bucket {
+    fit_bucket_aligned(bucket, width, height, BUCKET_ALIGN)
+}
+
+/// [`fit_bucket`] on a grid of `align` pixels.
+fn fit_bucket_aligned(bucket: Bucket, width: u32, height: u32, align: u32) -> Bucket {
     let scale = f64::max(
         bucket.width as f64 / width as f64,
         bucket.height as f64 / height as f64,
@@ -431,8 +646,8 @@ pub fn fit_bucket(bucket: Bucket, width: u32, height: u32) -> Bucket {
         return bucket;
     }
     Bucket {
-        width: align_down(bucket.width as f64 / scale),
-        height: align_down(bucket.height as f64 / scale),
+        width: align_down(bucket.width as f64 / scale, align),
+        height: align_down(bucket.height as f64 / scale, align),
     }
 }
 
@@ -536,6 +751,43 @@ pub(crate) fn read_caption(image: &Path) -> Result<Option<String>> {
     }
 }
 
+/// One image of a dataset folder: its path, caption, width and height.
+type ListedImage = (PathBuf, String, u32, u32);
+
+/// Every training image directly in `dir`, in `read_dir` order, and the
+/// images skipped for their format. Subdirectories are not entered.
+fn list_images(dir: &Path) -> Result<(Vec<ListedImage>, Vec<PathBuf>)> {
+    let mut images = Vec::new();
+    let mut skipped = Vec::new();
+    let read = std::fs::read_dir(dir)
+        .with_context(|| format!("reading dataset directory {}", dir.display()))?;
+    for entry in read {
+        let path = entry?.path();
+        if !is_dataset_image(&path) {
+            if is_skipped_image(&path) {
+                skipped.push(path);
+            }
+            continue;
+        }
+        let (width, height) = image::image_dimensions(&path)
+            .with_context(|| format!("reading dimensions of {}", path.display()))?;
+        let caption = read_caption(&path)?.unwrap_or_default();
+        images.push((path, caption, width, height));
+    }
+    Ok((images, skipped))
+}
+
+/// The error for a dataset folder with nothing to train on. `what` names what
+/// was looked for.
+fn no_media_error(dir: &Path, what: &str, skipped: Vec<PathBuf>) -> anyhow::Error {
+    let note = if skipped.is_empty() {
+        String::new()
+    } else {
+        format!("; skipped {}", describe_skipped(skipped))
+    };
+    anyhow::anyhow!("no .png/.jpg/.jpeg {what} found in {}{note}", dir.display())
+}
+
 /// Scan a kohya-style dataset folder: every `.png`/`.jpg`/`.jpeg` image (with
 /// an optional same-stem `.txt` caption), each assigned to its nearest
 /// bucket. Sorted by filename for determinism. Errors when the folder holds
@@ -560,30 +812,9 @@ pub(crate) fn scan_dataset(
 ) -> Result<Vec<DatasetEntry>> {
     // Pass 1: enumerate. No bucket is assigned here — `read_dir` order is
     // unspecified and must not reach any output.
-    let mut scanned: Vec<(PathBuf, String, u32, u32)> = Vec::new();
-    let mut skipped = Vec::new();
-    let read = std::fs::read_dir(dir)
-        .with_context(|| format!("reading dataset directory {}", dir.display()))?;
-    for entry in read {
-        let path = entry?.path();
-        if !is_dataset_image(&path) {
-            if is_skipped_image(&path) {
-                skipped.push(path);
-            }
-            continue;
-        }
-        let (width, height) = image::image_dimensions(&path)
-            .with_context(|| format!("reading dimensions of {}", path.display()))?;
-        let caption = read_caption(&path)?.unwrap_or_default();
-        scanned.push((path, caption, width, height));
-    }
+    let (mut scanned, skipped) = list_images(dir)?;
     if scanned.is_empty() {
-        let note = if skipped.is_empty() {
-            String::new()
-        } else {
-            format!("; skipped {}", describe_skipped(skipped))
-        };
-        bail!("no .png/.jpg/.jpeg images found in {}{note}", dir.display());
+        return Err(no_media_error(dir, "images", skipped));
     }
     scanned.sort_by(|a, b| a.0.cmp(&b.0));
 
@@ -649,27 +880,17 @@ pub(crate) fn scan_dataset(
 /// `decode_is_bit_identical_to_the_serial_reference`, which keeps the old
 /// loader verbatim as its oracle.
 pub fn decode_image_for_bucket(path: &Path, bucket: Bucket) -> Result<Vec<f32>> {
-    let img = image::open(path)
-        .with_context(|| format!("decoding {}", path.display()))?
-        .to_rgb8();
-    let (w, h) = (img.width(), img.height());
-    let (bw, bh) = (bucket.width, bucket.height);
-
-    // Cover: scale so both dimensions reach the bucket, then center-crop.
-    // `rw ≥ bw` and `rh ≥ bh` hold by construction (the scale is the max of
-    // the two ratios and the resize rounds up), so the crop window below is
-    // always inside the resized frame.
-    let scale = f64::max(bw as f64 / w as f64, bh as f64 / h as f64);
-    let rw = (w as f64 * scale).ceil() as u32;
-    let rh = (h as f64 * scale).ceil() as u32;
-    let resized = image::imageops::resize(&img, rw, rh, image::imageops::FilterType::Lanczos3);
+    let (resized, ox, oy) = cover_resize(path, bucket)?;
 
     // HWC u8 → CHW f32 in [-1, 1], one contiguous plane per channel. The
     // crop is applied as an offset into the resized frame's raw samples
     // (`ImageBuffer` is row-major RGB with no padding, so the row for output
     // `y` starts at `((oy + y) · rw + ox) · 3`).
-    let (ox, oy) = (((rw - bw) / 2) as usize, ((rh - bh) / 2) as usize);
-    let (bw, bh, rw) = (bw as usize, bh as usize, rw as usize);
+    let (bw, bh, rw) = (
+        bucket.width as usize,
+        bucket.height as usize,
+        resized.width() as usize,
+    );
     let raw = resized.as_raw();
     let mut data = vec![0.0f32; 3 * bh * bw];
     let (red, rest) = data.split_at_mut(bh * bw);
@@ -693,6 +914,79 @@ pub fn decode_image_for_bucket(path: &Path, bucket: Bucket) -> Result<Vec<f32>> 
             *g = px[1] as f32 / 127.5 - 1.0;
             *b = px[2] as f32 / 127.5 - 1.0;
         }
+    }
+    Ok(data)
+}
+
+/// Decode `path` and cover-resize it for `bucket`: the resized RGB8 frame, and
+/// the origin `(x, y)` of the centered `bucket`-sized crop inside it.
+fn cover_resize(path: &Path, bucket: Bucket) -> Result<(image::RgbImage, usize, usize)> {
+    let img = image::open(path)
+        .with_context(|| format!("decoding {}", path.display()))?
+        .to_rgb8();
+    let (w, h) = (img.width(), img.height());
+    let (bw, bh) = (bucket.width, bucket.height);
+
+    // Cover: scale so both dimensions reach the bucket, then center-crop.
+    // `rw ≥ bw` and `rh ≥ bh` hold by construction (the scale is the max of
+    // the two ratios and the resize rounds up), so the crop window is always
+    // inside the resized frame.
+    let scale = f64::max(bw as f64 / w as f64, bh as f64 / h as f64);
+    let rw = (w as f64 * scale).ceil() as u32;
+    let rh = (h as f64 * scale).ceil() as u32;
+    let resized = image::imageops::resize(&img, rw, rh, image::imageops::FilterType::Lanczos3);
+    Ok((resized, ((rw - bw) / 2) as usize, ((rh - bh) / 2) as usize))
+}
+
+/// Decode the frames of a clip for one bucket: host-side f32 laid out
+/// `data[c · f · h · w + t · h · w + y · w + x]`, the `[3, f, h, w]` a video
+/// VAE takes, in the `pixels` convention. Each frame is cover-resized and
+/// center-cropped exactly as [`decode_image_for_bucket`] does it.
+///
+/// Frames decode in parallel, at most [`decode_window`] at a time, because
+/// each in-flight decode also holds its RGB8 source and the resized frame. A
+/// failing frame is reported at the lowest failing index. Draws no RNG.
+pub fn decode_clip_for_bucket(
+    frames: &[PathBuf],
+    bucket: Bucket,
+    pixels: PixelConvention,
+) -> Result<Vec<f32>> {
+    let (bw, bh) = (bucket.width as usize, bucket.height as usize);
+    let plane = bw * bh;
+    let table = pixels.table();
+    let mut data = vec![0.0f32; 3 * frames.len() * plane];
+    let (red, rest) = data.split_at_mut(frames.len() * plane);
+    let (green, blue) = rest.split_at_mut(frames.len() * plane);
+    let window = decode_window();
+    let windows = frames
+        .chunks(window)
+        .zip(red.chunks_mut(window * plane))
+        .zip(green.chunks_mut(window * plane))
+        .zip(blue.chunks_mut(window * plane));
+    for (((frames, red), green), blue) in windows {
+        let decoded: Vec<Result<()>> = frames
+            .par_iter()
+            .zip(red.par_chunks_mut(plane))
+            .zip(green.par_chunks_mut(plane))
+            .zip(blue.par_chunks_mut(plane))
+            .map(|(((path, red), green), blue)| {
+                let (resized, ox, oy) = cover_resize(path, bucket)?;
+                let rw = resized.width() as usize;
+                let raw = resized.as_raw();
+                for y in 0..bh {
+                    let start = ((oy + y) * rw + ox) * 3;
+                    let src = raw[start..start + bw * 3].as_chunks::<3>().0;
+                    let row = y * bw..(y + 1) * bw;
+                    for (i, px) in src.iter().enumerate() {
+                        red[row.start + i] = table[0][px[0] as usize];
+                        green[row.start + i] = table[1][px[1] as usize];
+                        blue[row.start + i] = table[2][px[2] as usize];
+                    }
+                }
+                Ok(())
+            })
+            .collect();
+        decoded.into_iter().collect::<Result<()>>()?;
     }
     Ok(data)
 }
@@ -925,6 +1219,15 @@ impl DatasetCache {
         self.dir.join(format!(
             "{file_name}.{}x{}.{hash}.{}.latent.safetensors",
             bucket.width, bucket.height, self.fingerprint
+        ))
+    }
+
+    /// A clip-path latent: the bucket segment carries the frame count, so no
+    /// name here equals a [`Self::latent_path`], whatever the fingerprint.
+    fn clip_latent_path(&self, name: &str, bucket: ClipBucket, hash: &str) -> PathBuf {
+        self.dir.join(format!(
+            "{name}.{}x{}x{}.{hash}.{}.latent.safetensors",
+            bucket.width, bucket.height, bucket.frames, self.fingerprint
         ))
     }
 
@@ -1396,9 +1699,18 @@ impl PreparedDataset {
 
 /// Read and upload one item's latent, checking it against the plan.
 fn load_latent(item: &CachedItem, device: &Device) -> Result<Tensor<4>> {
-    let mut cached = read_cache_required(&item.latent_path, &["latent"])?;
+    read_latent(&item.latent_path, &item.latent_shape, device)
+}
+
+/// Read and upload the latent at `path`, checking it against the planned shape.
+fn read_latent<const D: usize>(
+    path: &Path,
+    planned: &[usize; D],
+    device: &Device,
+) -> Result<Tensor<D>> {
+    let mut cached = read_cache_required(path, &["latent"])?;
     let (values, shape) = cached.remove(0);
-    check_shape(&item.latent_path, "latent", &item.latent_shape, &shape)?;
+    check_shape(path, "latent", planned, &shape)?;
     Ok(Tensor::from_data(TensorData::new(values, shape), device))
 }
 
@@ -1499,10 +1811,17 @@ fn entry_paths<'a>(
 /// A file name cannot hold a NUL and the two hashes have a fixed length, so no
 /// two datasets feed the hasher the same bytes.
 fn content_hash(paths: &[EntryPaths<'_>]) -> String {
-    let mut files: Vec<_> = paths
-        .iter()
-        .map(|p| (p.file_name, &p.image_hash, &p.caption_hash))
-        .collect();
+    hash_files(
+        paths
+            .iter()
+            .map(|p| (p.file_name, &p.image_hash, &p.caption_hash))
+            .collect(),
+    )
+}
+
+/// One hash over `(name, media hash, caption hash)` of every entry, in name
+/// order.
+fn hash_files(mut files: Vec<(&str, &String, &String)>) -> String {
     files.sort_unstable();
     let mut hasher = Sha256::new();
     for (name, image, caption) in files {
@@ -1669,9 +1988,32 @@ fn all_entry_paths<'a>(
 /// Entries for other fingerprints and bucket shapes are **kept** while their
 /// content is current, since another config over the same dataset may use them.
 /// A run still training on superseded entries fails if they are deleted.
+///
+/// A frame directory's entries (#204) are judged the same way: its latent is
+/// current while the frames it was encoded from are still the directory's
+/// first ones, its conditioning while `<directory>.txt` is unchanged.
 pub fn stale_cache_files(dataset_dir: &Path) -> Result<Vec<PathBuf>> {
-    let mut buckets = bucket_set(&DatasetConfig::default())?;
-    let entries = scan_dataset(dataset_dir, &mut buckets, false)?;
+    let (images, skipped) = list_images(dataset_dir)?;
+    // Frame directories (#204), by name. Read leniently: whatever else a
+    // subdirectory holds, its numbered frames are what a clip entry hashed.
+    let mut clips: HashMap<String, (Vec<PathBuf>, String)> = HashMap::new();
+    for directory in frame_directories(dataset_dir)? {
+        let frames = numbered_frames(&directory)?;
+        if let (Some(name), false) = (
+            directory.file_name().and_then(|s| s.to_str()),
+            frames.is_empty(),
+        ) {
+            let frames = frames.into_iter().map(|(_, _, path)| path).collect();
+            clips.insert(name.to_string(), (frames, read_clip_caption(&directory)?));
+        }
+    }
+    if images.is_empty() && clips.is_empty() {
+        return Err(no_media_error(dataset_dir, "images", skipped));
+    }
+    let entries: Vec<(PathBuf, String)> = images
+        .into_iter()
+        .map(|(path, caption, _, _)| (path, caption))
+        .collect();
     let cache_dir = dataset_dir.join(".loractl-cache");
     let read = match std::fs::read_dir(&cache_dir) {
         Ok(read) => read,
@@ -1679,37 +2021,56 @@ pub fn stale_cache_files(dataset_dir: &Path) -> Result<Vec<PathBuf>> {
         Err(e) => return Err(e).with_context(|| format!("reading {}", cache_dir.display())),
     };
 
-    let live = entries
+    let mut live = entries
         .par_iter()
-        .map(|entry| {
+        .map(|(image_path, caption)| {
             let name = |part: Option<&std::ffi::OsStr>| {
                 part.and_then(|s| s.to_str())
                     .map(str::to_string)
-                    .with_context(|| format!("non-UTF-8 image name {}", entry.image_path.display()))
+                    .with_context(|| format!("non-UTF-8 image name {}", image_path.display()))
             };
             Ok([
-                (
-                    name(entry.image_path.file_name())?,
-                    image_hash(&entry.image_path)?,
-                ),
-                (
-                    name(entry.image_path.file_stem())?,
-                    caption_hash(&entry.caption),
-                ),
+                (name(image_path.file_name())?, image_hash(image_path)?),
+                (name(image_path.file_stem())?, caption_hash(caption)),
             ])
         })
         .collect::<Result<Vec<_>>>()?
         .into_iter()
         .flatten()
         .collect::<HashSet<_>>();
+    // A clip's caption entries are keyed by its directory name.
+    live.extend(
+        clips
+            .iter()
+            .map(|(name, (_, caption))| (name.clone(), caption_hash(caption))),
+    );
 
+    // The hash of a clip's first `frames` frames, once per length.
+    let mut clip_hashes: HashMap<(String, usize), Option<String>> = HashMap::new();
     let mut stale = Vec::new();
     for file in read {
         let path = file?.path();
         let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
             continue;
         };
-        if cache_key(name).is_some_and(|key| !key.is_some_and(|key| live.contains(&key))) {
+        let is_stale = match clip_latent_key(name) {
+            // A frame directory's latent is live while the frames it was
+            // encoded from are still the directory's first ones.
+            Some((source, frames, hash)) if clips.contains_key(source) => {
+                let current = match clip_hashes.entry((source.to_string(), frames)) {
+                    std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        entry.insert(match clips[source].0.get(..frames) {
+                            Some(frames) => Some(frames_hash(frames)?),
+                            None => None,
+                        })
+                    }
+                };
+                current.as_deref() != Some(hash)
+            }
+            _ => cache_key(name).is_some_and(|key| !key.is_some_and(|key| live.contains(&key))),
+        };
+        if is_stale {
             stale.push(path);
         }
     }
@@ -1758,6 +2119,20 @@ fn cache_key(name: &str) -> Option<Option<(String, String)>> {
             .zip(hash)
             .map(|(s, h)| (s.to_string(), h.to_string())),
     )
+}
+
+/// A clip-pipeline latent name as `(source name, frames, content hash)`:
+/// `{source}.{w}x{h}x{frames}.{hash}.{fingerprint}.latent.safetensors`.
+/// `None` for any other name, an image-pipeline latent's included.
+fn clip_latent_key(name: &str) -> Option<(&str, usize, &str)> {
+    let rest = name.strip_suffix(".latent.safetensors")?;
+    let mut parts = rest.rsplitn(4, '.').skip(1);
+    let hash = parts.next()?;
+    let mut sides = parts.next()?.split('x');
+    let source = parts.next()?;
+    let (_, _, frames) = (sides.next()?, sides.next()?, sides.next()?);
+    (sides.next().is_none() && hash.len() == HASH_LEN).then_some(())?;
+    Some((source, frames.parse().ok()?, hash))
 }
 
 /// A conditioning entry's `[1, s, n, d]` and mask `[1, s]` shapes.
@@ -2268,6 +2643,859 @@ pub fn plan_dataset(
         buckets,
         entries,
         empty_conditioning,
+        content_hash,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Clips (#204): frame directories and the rank-5 latent cache
+// ---------------------------------------------------------------------------
+
+/// One bucket of the clip pipeline: a pixel box and a frame count. Entries
+/// share a bucket only when all three agree, so every latent in a bucket has
+/// one shape.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClipBucket {
+    /// Pixel width, a multiple of the family's [`DatasetFamily::align`].
+    pub width: u32,
+    /// Pixel height, a multiple of the family's [`DatasetFamily::align`].
+    pub height: u32,
+    /// Frames trained on: 1 for a still, otherwise a count on the family's
+    /// [`FrameGrid`].
+    pub frames: u32,
+}
+
+impl ClipBucket {
+    /// The pixel box every frame is resized to.
+    fn spatial(&self) -> Bucket {
+        Bucket {
+            width: self.width,
+            height: self.height,
+        }
+    }
+}
+
+/// One entry of a clip dataset: a still image or a frame directory, its
+/// caption, and its bucket.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClipEntry {
+    /// The image file, or the frame directory.
+    pub source: PathBuf,
+    /// The frames trained on, in order: the image itself, or the first
+    /// `frames.len()` frames of the directory by frame number.
+    pub frames: Vec<PathBuf>,
+    /// Frames found in the directory (1 for an image). Above `frames.len()`
+    /// when the clip was trimmed to the frame grid.
+    pub found_frames: u32,
+    /// The caption: the same-stem `.txt` of an image, or `<directory>.txt`
+    /// beside a frame directory; empty when there is none.
+    pub caption: String,
+    /// Index into [`ClipDataset::buckets`].
+    pub bucket: usize,
+}
+
+impl ClipEntry {
+    fn is_frame_directory(&self) -> bool {
+        self.frames.first() != Some(&self.source)
+    }
+}
+
+/// A clip trimmed to the frame grid: the frames after `used` are not trained
+/// on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FrameSnap {
+    /// The frame directory.
+    pub source: PathBuf,
+    /// Frames in the directory.
+    pub found: u32,
+    /// Frames trained on: the first `used`.
+    pub used: u32,
+}
+
+/// One message for every clip a scan trimmed, or `None` when it trimmed none.
+/// Names at most three clips.
+///
+/// The text of a [`TrainEvent::Warning`](crate::TrainEvent::Warning), like the
+/// [`crate::envelope`] advisory.
+pub fn frame_snap_advisory(snaps: &[FrameSnap], family: &DatasetFamily) -> Option<String> {
+    if snaps.is_empty() {
+        return None;
+    }
+    let mut named: Vec<String> = snaps
+        .iter()
+        .take(3)
+        .map(|snap| {
+            format!(
+                "{} {} → {}",
+                snap.source
+                    .file_name()
+                    .unwrap_or(snap.source.as_os_str())
+                    .to_string_lossy(),
+                snap.found,
+                snap.used
+            )
+        })
+        .collect();
+    if snaps.len() > named.len() {
+        named.push("…".into());
+    }
+    let grid = family
+        .frames
+        .map(|grid| format!("{grid} "))
+        .unwrap_or_default();
+    let (count, train, their) = match snaps.len() {
+        1 => ("1 clip is".to_string(), "trains", "its"),
+        n => (format!("{n} clips are"), "train", "their"),
+    };
+    Some(format!(
+        "{count} off {}'s {grid}frame grid and {train} on {their} first frames only ({}); the \
+         frames after those are not encoded. Set `dataset.clips: exact` to make an off-grid \
+         clip an error instead",
+        family.name,
+        named.join(", ")
+    ))
+}
+
+/// One report from [`prepare_clip_dataset`] or [`plan_clip_dataset`].
+///
+/// Not a [`TrainEvent`](crate::TrainEvent), for the reason
+/// [`DatasetProgress`] is not one; the trainer maps it.
+#[derive(Debug, Clone, Copy)]
+pub enum ClipReport<'a> {
+    /// The scan trimmed these clips to the frame grid. Sent once, before any
+    /// entry is hashed or encoded, and not at all when nothing was trimmed.
+    /// [`frame_snap_advisory`] is its message.
+    FramesSnapped(&'a [FrameSnap]),
+    /// An entry is about to be processed.
+    Entry {
+        /// As [`DatasetProgress`]; `name` is the image's file name or the
+        /// frame directory's name.
+        progress: DatasetProgress<'a>,
+        /// Frames the entry trains on: 1 for a still.
+        frames: u32,
+    },
+}
+
+/// One prepared clip-pipeline example, planned: where its cached tensors live
+/// and their shapes. Holds no tensor, like [`CachedItem`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClipItem {
+    /// The `*.latent.safetensors` file holding `"latent"`.
+    pub latent_path: PathBuf,
+    /// The `*.cond.safetensors` file holding `"conditioning"` + `"mask"`.
+    pub cond_path: PathBuf,
+    /// `[1, c, t, h', w']`, `t` the latent frames.
+    pub latent_shape: [usize; 5],
+    /// `[1, s, n, d]`. `s` may differ between items.
+    pub cond_shape: [usize; 4],
+    /// `[1, s]`.
+    pub mask_shape: [usize; 2],
+    /// Index into [`ClipDataset::buckets`].
+    pub bucket: usize,
+}
+
+/// A prepared clip dataset: a plan over the on-disk cache, holding no tensor.
+#[derive(Debug, Clone)]
+pub struct ClipDataset {
+    /// One entry per still or clip, in path order.
+    pub items: Vec<ClipItem>,
+    /// The buckets the items use, in the order the scan first met them.
+    pub buckets: Vec<ClipBucket>,
+    /// The scan that produced [`Self::items`], index-for-index.
+    pub entries: Vec<ClipEntry>,
+    /// One hash over every entry's name, trained frames and caption, as
+    /// [`PreparedDataset::content_hash`] is over images.
+    pub content_hash: String,
+}
+
+/// The one item a forward trains on.
+///
+/// A single index and not a list: a clip family's conditioning is unpadded and
+/// unmasked, and its length sets where the media tokens sit, so two captions
+/// cannot share a forward. `dataset.batch_size` is not read here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClipBatchPlan {
+    /// Index into [`ClipDataset::buckets`].
+    pub bucket: usize,
+    /// Index into [`ClipDataset::items`].
+    pub item: usize,
+}
+
+/// One loaded item of a clip dataset.
+pub struct ClipBatch {
+    /// Latents `[1, c, t, h', w']`.
+    pub latents: Tensor<5>,
+    /// Conditioning `[1, s, n, d]`.
+    pub conditioning: Tensor<4>,
+    /// Conditioning mask `[1, s]`.
+    pub mask: Tensor<2, Int>,
+}
+
+impl ClipDataset {
+    /// One plan per item, bucket by bucket and in scan order within a bucket,
+    /// so consecutive steps train one shape.
+    pub fn batches(&self) -> Vec<ClipBatchPlan> {
+        (0..self.buckets.len())
+            .flat_map(|bucket| {
+                (0..self.items.len())
+                    .filter(move |&item| self.items[item].bucket == bucket)
+                    .map(move |item| ClipBatchPlan { bucket, item })
+            })
+            .collect()
+    }
+
+    /// Read one plan's cached tensors and upload them to `device`. Both files
+    /// must be present and hold the shapes the plan recorded. Draws no RNG.
+    pub fn load_batch(&self, plan: &ClipBatchPlan, device: &Device) -> Result<ClipBatch> {
+        let item = self.items.get(plan.item).with_context(|| {
+            format!(
+                "dataset item {} is out of range ({} items)",
+                plan.item,
+                self.items.len()
+            )
+        })?;
+        let latents = read_latent(&item.latent_path, &item.latent_shape, device)?;
+        let (conditioning, mask) =
+            load_conditioning(&item.cond_path, &item.cond_shape, &item.mask_shape, device)?;
+        Ok(ClipBatch {
+            latents,
+            conditioning,
+            mask,
+        })
+    }
+
+    /// Every clip the scan trimmed to the frame grid, in scan order.
+    pub fn frame_snaps(&self) -> Vec<FrameSnap> {
+        frame_snaps(&self.entries)
+    }
+}
+
+fn frame_snaps(entries: &[ClipEntry]) -> Vec<FrameSnap> {
+    entries
+        .iter()
+        .filter(|entry| entry.found_frames as usize != entry.frames.len())
+        .map(|entry| FrameSnap {
+            source: entry.source.clone(),
+            found: entry.found_frames,
+            used: entry.frames.len() as u32,
+        })
+        .collect()
+}
+
+/// Whether `path`'s name starts with a dot.
+fn is_hidden(path: &Path) -> bool {
+    path.file_name()
+        .is_some_and(|name| name.to_string_lossy().starts_with('.'))
+}
+
+/// A frame file's name prefix and frame number: the digits its stem ends in,
+/// and what comes before them. `None` when `path` is not a training image or
+/// its stem does not end in a number.
+fn frame_number(path: &Path) -> Option<(String, u64)> {
+    if !is_dataset_image(path) || !path.is_file() {
+        return None;
+    }
+    let stem = path.file_stem()?.to_str()?;
+    let digits = stem.bytes().rev().take_while(u8::is_ascii_digit).count();
+    let (prefix, number) = stem.split_at(stem.len() - digits);
+    Some((prefix.to_string(), number.parse().ok()?))
+}
+
+/// The numbered frames of `dir` as `(prefix, number, path)`, by frame number.
+/// Anything else in the directory is left out.
+fn numbered_frames(dir: &Path) -> Result<Vec<(String, u64, PathBuf)>> {
+    let mut frames = Vec::new();
+    for entry in std::fs::read_dir(dir)
+        .with_context(|| format!("reading frame directory {}", dir.display()))?
+    {
+        let path = entry?.path();
+        if is_hidden(&path) {
+            continue;
+        }
+        if let Some((prefix, number)) = frame_number(&path) {
+            frames.push((prefix, number, path));
+        }
+    }
+    frames.sort_by(|a, b| (a.1, &a.2).cmp(&(b.1, &b.2)));
+    Ok(frames)
+}
+
+/// The non-hidden subdirectories of a dataset folder, sorted.
+fn frame_directories(dir: &Path) -> Result<Vec<PathBuf>> {
+    let mut directories = Vec::new();
+    for entry in std::fs::read_dir(dir)
+        .with_context(|| format!("reading dataset directory {}", dir.display()))?
+    {
+        let path = entry?.path();
+        if path.is_dir() && !is_hidden(&path) {
+            directories.push(path);
+        }
+    }
+    directories.sort();
+    Ok(directories)
+}
+
+/// The trimmed caption of a frame directory: `<directory>.txt` beside it, or
+/// empty.
+fn read_clip_caption(dir: &Path) -> Result<String> {
+    let mut name = dir.file_name().unwrap_or_default().to_os_string();
+    name.push(".txt");
+    let path = dir.with_file_name(name);
+    match std::fs::read_to_string(&path) {
+        Ok(text) => Ok(text.trim().to_string()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => Err(e).with_context(|| format!("reading caption {}", path.display())),
+    }
+}
+
+/// A scanned still or clip, before it has a bucket.
+struct ScannedMedia {
+    source: PathBuf,
+    frames: Vec<PathBuf>,
+    found_frames: u32,
+    caption: String,
+    width: u32,
+    height: u32,
+}
+
+/// Read one frame directory as a clip.
+///
+/// Every non-hidden entry must be a `.png`/`.jpg`/`.jpeg` file whose stem ends
+/// in its frame number; the numbers must be consecutive, under one name
+/// prefix, and the frames one size. Each violation is an error naming the
+/// file. The frame count is then resolved against `grid` as `mode` says.
+fn scan_frame_directory(
+    dir: &Path,
+    mode: ClipMode,
+    family: &DatasetFamily,
+    grid: &FrameGrid,
+) -> Result<ScannedMedia> {
+    let name = |path: &Path| {
+        path.file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned()
+    };
+    for entry in std::fs::read_dir(dir)
+        .with_context(|| format!("reading frame directory {}", dir.display()))?
+    {
+        let path = entry?.path();
+        if !is_hidden(&path) && frame_number(&path).is_none() {
+            bail!(
+                "{} is not a numbered .png/.jpg/.jpeg frame. With dataset.clips = {mode}, every \
+                 subfolder of the dataset folder is a frame directory (hidden ones are skipped)",
+                path.display()
+            );
+        }
+    }
+    let frames = numbered_frames(dir)?;
+    let Some((prefix, _, first)) = frames.first() else {
+        bail!("frame directory {} holds no frames", dir.display());
+    };
+    if let Some((_, _, other)) = frames.iter().find(|(p, _, _)| p != prefix) {
+        bail!(
+            "frame directory {} mixes frame names: {} and {} do not share a prefix before the \
+             frame number",
+            dir.display(),
+            name(first),
+            name(other)
+        );
+    }
+    for pair in frames.windows(2) {
+        let ((_, a, a_path), (_, b, b_path)) = (&pair[0], &pair[1]);
+        if a == b {
+            bail!(
+                "frame {a} appears twice in {}: {} and {}",
+                dir.display(),
+                name(a_path),
+                name(b_path)
+            );
+        }
+        if *b != a + 1 {
+            bail!(
+                "frame directory {} is missing frame {}: {} is followed by {}",
+                dir.display(),
+                a + 1,
+                name(a_path),
+                name(b_path)
+            );
+        }
+    }
+
+    let sizes = frames
+        .par_iter()
+        .map(|(_, _, path)| {
+            image::image_dimensions(path)
+                .with_context(|| format!("reading dimensions of {}", path.display()))
+        })
+        .collect::<Vec<_>>()
+        .into_iter()
+        .collect::<Result<Vec<_>>>()?;
+    let (width, height) = sizes[0];
+    if let Some(((_, _, path), (w, h))) = frames
+        .iter()
+        .zip(&sizes)
+        .find(|(_, size)| **size != sizes[0])
+    {
+        bail!(
+            "{} is {w}×{h} but {} is {width}×{height}; the frames of a clip must be one size",
+            path.display(),
+            name(first)
+        );
+    }
+
+    let found = frames.len() as u32;
+    let Some(used) = grid.snap_down(found) else {
+        bail!(
+            "clip {} has {found} frames: {} trains a still (1 frame) or a clip of at least {} \
+             frames ({grid})",
+            dir.display(),
+            family.name,
+            grid.shortest_clip()
+        );
+    };
+    if used != found && mode == ClipMode::Exact {
+        bail!(
+            "clip {} has {found} frames, which is off {}'s {grid} frame grid ({used} below, {} \
+             above), and dataset.clips = exact does not trim. Remove frames, or set \
+             dataset.clips: snap to train on the first {used}",
+            dir.display(),
+            family.name,
+            used + grid.chunk
+        );
+    }
+    Ok(ScannedMedia {
+        source: dir.to_path_buf(),
+        frames: frames
+            .into_iter()
+            .take(used as usize)
+            .map(|(_, _, path)| path)
+            .collect(),
+        found_frames: found,
+        caption: read_clip_caption(dir)?,
+        width,
+        height,
+    })
+}
+
+/// Scan a dataset folder for the clip pipeline: every image as a one-frame
+/// entry and, unless `config.clips` is [`ClipMode::None`], every non-hidden
+/// subdirectory as a clip. Entries are in path order; each gets the nearest
+/// box of `family`'s bucket set and its resolved frame count.
+fn scan_clip_dataset(
+    config: &DatasetConfig,
+    family: &DatasetFamily,
+    grid: &FrameGrid,
+) -> Result<(Vec<ClipEntry>, Vec<ClipBucket>)> {
+    let generated = family.bucket_set(config)?;
+    let dir = &config.path;
+    let (images, skipped) = list_images(dir)?;
+    let mut scanned: Vec<ScannedMedia> = images
+        .into_iter()
+        .map(|(path, caption, width, height)| ScannedMedia {
+            frames: vec![path.clone()],
+            source: path,
+            found_frames: 1,
+            caption,
+            width,
+            height,
+        })
+        .collect();
+    if config.clips != ClipMode::None {
+        for directory in frame_directories(dir)? {
+            scanned.push(scan_frame_directory(
+                &directory,
+                config.clips,
+                family,
+                grid,
+            )?);
+        }
+    }
+    if scanned.is_empty() {
+        let what = match config.clips {
+            ClipMode::None => "images",
+            ClipMode::Snap | ClipMode::Exact => "images or frame directories",
+        };
+        return Err(no_media_error(dir, what, skipped));
+    }
+    scanned.sort_by(|a, b| a.source.cmp(&b.source));
+
+    let mut buckets: Vec<ClipBucket> = Vec::new();
+    let entries = scanned
+        .into_iter()
+        .map(|media| {
+            let nearest = generated[assign_bucket(&generated, media.width, media.height)];
+            let spatial = if config.no_upscale {
+                fit_bucket_aligned(nearest, media.width, media.height, family.align)
+            } else {
+                nearest
+            };
+            let bucket = ClipBucket {
+                width: spatial.width,
+                height: spatial.height,
+                frames: media.frames.len() as u32,
+            };
+            let index = buckets
+                .iter()
+                .position(|b| *b == bucket)
+                .unwrap_or_else(|| {
+                    buckets.push(bucket);
+                    buckets.len() - 1
+                });
+            ClipEntry {
+                source: media.source,
+                frames: media.frames,
+                found_frames: media.found_frames,
+                caption: media.caption,
+                bucket: index,
+            }
+        })
+        .collect();
+    Ok((entries, buckets))
+}
+
+/// The cache-key hash of a frame directory's frames: the hash of their
+/// [`image_hash`]es, in order. Fixed-length parts, so no two frame lists feed
+/// the hasher the same bytes.
+fn frames_hash(frames: &[PathBuf]) -> Result<String> {
+    let hashes = frames
+        .par_iter()
+        .map(|frame| image_hash(frame))
+        .collect::<Vec<_>>()
+        .into_iter()
+        .collect::<Result<Vec<_>>>()?;
+    let mut hasher = Sha256::new();
+    for hash in hashes {
+        hasher.update(hash);
+    }
+    Ok(short_hash(hasher))
+}
+
+/// The cache-key hash of what an entry trains on: an image's bytes, or a frame
+/// directory's trained frames. Frames past the trained count are not part of
+/// it.
+fn media_hash(entry: &ClipEntry) -> Result<String> {
+    if entry.is_frame_directory() {
+        frames_hash(&entry.frames)
+    } else {
+        image_hash(&entry.source)
+    }
+}
+
+/// One clip-pipeline entry's cache coordinates.
+struct ClipPaths<'a> {
+    /// The image's file name or the frame directory's name: the latent key.
+    name: &'a str,
+    /// The image's stem or the frame directory's name: the caption key.
+    stem: &'a str,
+    media_hash: String,
+    caption_hash: String,
+    latent: PathBuf,
+    cond: PathBuf,
+}
+
+fn clip_paths<'a>(
+    entry: &'a ClipEntry,
+    bucket: ClipBucket,
+    cache: &DatasetCache,
+) -> Result<ClipPaths<'a>> {
+    let utf8 = |part: Option<&'a std::ffi::OsStr>| {
+        part.and_then(|s| s.to_str())
+            .with_context(|| format!("non-UTF-8 name {}", entry.source.display()))
+    };
+    let name = utf8(entry.source.file_name())?;
+    let stem = if entry.is_frame_directory() {
+        name
+    } else {
+        utf8(entry.source.file_stem())?
+    };
+    let media_hash = media_hash(entry)?;
+    let caption_hash = caption_hash(&entry.caption);
+    Ok(ClipPaths {
+        name,
+        stem,
+        latent: cache.clip_latent_path(name, bucket, &media_hash),
+        cond: cache.cond_path(stem, &caption_hash),
+        media_hash,
+        caption_hash,
+    })
+}
+
+/// Everything [`prepare_clip_dataset`] and [`plan_clip_dataset`] derive before
+/// they touch a cache file, derived once so the two cannot disagree.
+struct ClipScan {
+    grid: FrameGrid,
+    entries: Vec<ClipEntry>,
+    buckets: Vec<ClipBucket>,
+    cache: DatasetCache,
+}
+
+/// Validate `config` for the clip pipeline, scan the folder, and report any
+/// trimmed clip.
+fn scan_clips(
+    config: &DatasetConfig,
+    family: &DatasetFamily,
+    fingerprint: &str,
+    report: &mut impl FnMut(ClipReport<'_>),
+) -> Result<ClipScan> {
+    config.validate()?;
+    let Some(grid) = family.frames else {
+        bail!(
+            "{} is an image family with no frame grid; its datasets go through prepare_dataset",
+            family.name
+        );
+    };
+    // An empty caption has no defined conditioning here: it encodes to zero
+    // tokens, and nothing consumes an unconditional branch.
+    for (key, rate) in [
+        ("dataset.caption_dropout_rate", config.caption_dropout_rate),
+        (
+            "dataset.caption_tag_dropout_rate",
+            config.caption_tag_dropout_rate,
+        ),
+    ] {
+        if rate > 0.0 {
+            bail!(
+                "{key} = {rate} is not supported for {} datasets: set it to 0",
+                family.name
+            );
+        }
+    }
+    let (entries, buckets) = scan_clip_dataset(config, family, &grid)?;
+    let snaps = frame_snaps(&entries);
+    if !snaps.is_empty() {
+        report(ClipReport::FramesSnapped(&snaps));
+    }
+    Ok(ClipScan {
+        grid,
+        entries,
+        buckets,
+        cache: DatasetCache::new(&config.path, fingerprint)?,
+    })
+}
+
+/// [`clip_paths`] for every entry, in scan order; each reads every frame it
+/// trains on.
+fn all_clip_paths<'a>(scan: &'a ClipScan) -> Result<Vec<ClipPaths<'a>>> {
+    scan.entries
+        .par_iter()
+        .map(|entry| clip_paths(entry, scan.buckets[entry.bucket], &scan.cache))
+        .collect::<Vec<_>>()
+        .into_iter()
+        .collect()
+}
+
+/// The shape of the clip latent at `path`, or `None` on a miss. A latent of
+/// another rank, or with a latent-frame count `bucket`'s frames do not encode
+/// to, is an error.
+fn cached_clip_latent_shape(
+    path: &Path,
+    bucket: ClipBucket,
+    grid: &FrameGrid,
+) -> Result<Option<[usize; 5]>> {
+    let Some(shapes) = read_cache_shapes(path, &["latent"])? else {
+        return Ok(None);
+    };
+    let shape = ranked::<5>(&shapes[0], "latent", path)?;
+    check_clip_latent(shape, bucket, grid, path)?;
+    Ok(Some(shape))
+}
+
+fn check_clip_latent(
+    shape: [usize; 5],
+    bucket: ClipBucket,
+    grid: &FrameGrid,
+    path: &Path,
+) -> Result<()> {
+    let expected = grid
+        .latent_frames(bucket.frames)
+        .expect("a scanned frame count is on the grid");
+    crate::cache_guard::check_latent_frames(shape[2], bucket.frames, expected as usize, path)
+}
+
+/// Scan, bucket, and encode-into-the-cache a dataset of stills and clips for
+/// a video model `family`: the clip counterpart of [`prepare_dataset`], and
+/// like it the encoding entry point ([`plan_clip_dataset`] is the training
+/// one).
+///
+/// - `encode_clip` maps `[1, 3, f, h, w]` pixels in `family`'s convention to
+///   the latent `[1, c, t, h', w']`. `f` is 1 or on the family's frame grid,
+///   and `t` must be the latent-frame count the grid gives it.
+/// - `encode_caption` maps a caption to its conditioning `[1, s, n, d]` and
+///   mask `[1, s]`. `s` may differ between captions.
+/// - `report` receives a [`ClipReport`]: trimmed clips first, then each entry
+///   before it is processed, with the frame count it trains on.
+///
+/// Both encoders run once per entry on a cache miss and never on a hit. The
+/// returned plan holds no tensor.
+///
+/// Entries are processed one at a time. A cache miss decodes the entry's
+/// frames into one `3 · f · h · w · 4`-byte buffer, which is the encoder's
+/// input and is dropped with the iteration, so the pass holds one clip however
+/// many the dataset has (`dataset_residency.rs`).
+pub fn prepare_clip_dataset(
+    config: &DatasetConfig,
+    family: &DatasetFamily,
+    fingerprint: &str,
+    device: &Device,
+    mut encode_clip: impl FnMut(Tensor<5>) -> Result<Tensor<5>>,
+    mut encode_caption: impl FnMut(&str) -> Result<(Tensor<4>, Tensor<2, Int>)>,
+    mut report: impl FnMut(ClipReport<'_>),
+) -> Result<ClipDataset> {
+    let scan = scan_clips(config, family, fingerprint, &mut report)?;
+    let cache_paths = all_clip_paths(&scan)?;
+    let total = scan.entries.len();
+
+    let mut items = Vec::with_capacity(total);
+    for (done, (entry, paths)) in scan.entries.iter().zip(&cache_paths).enumerate() {
+        let bucket = scan.buckets[entry.bucket];
+        report(ClipReport::Entry {
+            progress: DatasetProgress {
+                done,
+                total,
+                name: paths.name,
+                cached: paths.latent.is_file() && paths.cond.is_file(),
+                variant: None,
+            },
+            frames: bucket.frames,
+        });
+
+        let latent_shape = match cached_clip_latent_shape(&paths.latent, bucket, &scan.grid)? {
+            Some(shape) => shape,
+            None => {
+                let pixels =
+                    decode_clip_for_bucket(&entry.frames, bucket.spatial(), family.pixels)?;
+                // The key was hashed at scan time: storing newer pixels under
+                // it would poison the cache.
+                if media_hash(entry)? != paths.media_hash {
+                    bail!(
+                        "{} changed while the dataset was being encoded — re-run to encode the \
+                         new version",
+                        entry.source.display()
+                    );
+                }
+                let clip = Tensor::<5>::from_data(
+                    TensorData::new(
+                        pixels,
+                        [
+                            1,
+                            3,
+                            bucket.frames as usize,
+                            bucket.height as usize,
+                            bucket.width as usize,
+                        ],
+                    ),
+                    device,
+                );
+                let latent = encode_clip(clip)
+                    .with_context(|| format!("encoding {}", entry.source.display()))?;
+                let shape = latent.dims();
+                check_clip_latent(shape, bucket, &scan.grid, &paths.latent)?;
+                scan.cache
+                    .write(&paths.latent, vec![("latent", to_owned_f32(latent)?)])?;
+                shape
+            }
+        };
+
+        let (cond_shape, mask_shape) = match cached_cond_shapes(&paths.cond)? {
+            Some(shapes) => shapes,
+            None => {
+                let encoded = encode_caption(&entry.caption)
+                    .with_context(|| format!("encoding caption for {}", paths.stem))?;
+                write_conditioning(&scan.cache, &paths.cond, encoded)?
+            }
+        };
+
+        items.push(ClipItem {
+            latent_path: paths.latent.clone(),
+            cond_path: paths.cond.clone(),
+            latent_shape,
+            cond_shape,
+            mask_shape,
+            bucket: entry.bucket,
+        });
+    }
+
+    let content_hash = clip_content_hash(&cache_paths);
+    drop(cache_paths);
+    Ok(ClipDataset {
+        items,
+        buckets: scan.buckets,
+        entries: scan.entries,
+        content_hash,
+    })
+}
+
+/// [`ClipDataset::content_hash`], from the per-entry hashes the cache keys
+/// already needed.
+fn clip_content_hash(paths: &[ClipPaths<'_>]) -> String {
+    hash_files(
+        paths
+            .iter()
+            .map(|p| (p.name, &p.media_hash, &p.caption_hash))
+            .collect(),
+    )
+}
+
+/// Plan a run over an already-encoded clip dataset: the clip counterpart of
+/// [`plan_dataset`]. Takes no encoder and no device, so the training path
+/// cannot re-encode. An entry whose cache file is missing, truncated, non-F32,
+/// of the wrong rank or of the wrong latent-frame count is an error naming the
+/// file.
+pub fn plan_clip_dataset(
+    config: &DatasetConfig,
+    family: &DatasetFamily,
+    fingerprint: &str,
+    mut report: impl FnMut(ClipReport<'_>),
+) -> Result<ClipDataset> {
+    let scan = scan_clips(config, family, fingerprint, &mut report)?;
+    let cache_paths = all_clip_paths(&scan)?;
+    let total = scan.entries.len();
+
+    let mut items = Vec::with_capacity(total);
+    for (done, (entry, paths)) in scan.entries.iter().zip(&cache_paths).enumerate() {
+        let bucket = scan.buckets[entry.bucket];
+        report(ClipReport::Entry {
+            progress: DatasetProgress {
+                done,
+                total,
+                name: paths.name,
+                cached: paths.latent.is_file() && paths.cond.is_file(),
+                variant: None,
+            },
+            frames: bucket.frames,
+        });
+        let Some(latent_shape) = cached_clip_latent_shape(&paths.latent, bucket, &scan.grid)?
+        else {
+            bail!(
+                "latent cache miss after the encode phase — did the dataset change mid-run? \
+                 (missing {})",
+                paths.latent.display()
+            );
+        };
+        let Some((cond_shape, mask_shape)) = cached_cond_shapes(&paths.cond)? else {
+            bail!(
+                "conditioning cache miss after the encode phase — did the dataset change \
+                 mid-run? (missing {})",
+                paths.cond.display()
+            );
+        };
+        items.push(ClipItem {
+            latent_path: paths.latent.clone(),
+            cond_path: paths.cond.clone(),
+            latent_shape,
+            cond_shape,
+            mask_shape,
+            bucket: entry.bucket,
+        });
+    }
+
+    let content_hash = clip_content_hash(&cache_paths);
+    drop(cache_paths);
+    Ok(ClipDataset {
+        items,
+        buckets: scan.buckets,
+        entries: scan.entries,
         content_hash,
     })
 }

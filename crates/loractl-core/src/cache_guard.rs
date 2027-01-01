@@ -1,5 +1,6 @@
-//! One check on what the encoder cache hands back: the conditioning stack is
-//! exactly `max_length` positions long.
+//! Checks on what the encoder cache hands back. The first: the conditioning
+//! stack is exactly `max_length` positions long. ([`check_latent_frames`] is
+//! the clip cache's, documented on the function.)
 //!
 //! The cache ([`crate::dataset`]) keys on
 //! [`encoder_fingerprint`](crate::diffusion_trainer::encoder_fingerprint) and
@@ -62,9 +63,51 @@ pub fn check_conditioning_lengths(
     Ok(())
 }
 
+/// Bail unless a cached clip latent has the latent-frame count its pixel
+/// frames encode to.
+///
+/// The clip cache validates rank on read, as the image cache does, and the
+/// frame axis is the one a video VAE port gets wrong without changing rank:
+/// a missing tail drop, or a chunk encoded whole, is still `[1, c, t, h, w]`.
+/// `expected` is what the model family's frame rule gives `frames`
+/// ([`FrameGrid::latent_frames`](crate::dataset::FrameGrid::latent_frames)),
+/// so a latent of any other length was not encoded under that rule, whatever
+/// wrote it. `latent` is the cache file the latent is, or is about to be.
+pub fn check_latent_frames(
+    latent_frames: usize,
+    frames: u32,
+    expected: usize,
+    latent: &Path,
+) -> Result<()> {
+    if latent_frames != expected {
+        bail!(
+            "the latent for {} has {latent_frames} latent frames, but a clip of {frames} \
+             frames encodes to {expected}: the encoder that produced it does not follow the \
+             model family's frame rule. If that file exists, delete it and re-run the encode \
+             phase.",
+            latent.display()
+        );
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_latent_of_the_grid_length_passes_and_any_other_is_refused_by_name() {
+        let path = Path::new("/data/dogs/.loractl-cache/walk.64x64x22.latent.safetensors");
+        check_latent_frames(7, 22, 7, path).expect("5n + 2 for 17n + 5");
+        check_latent_frames(1, 1, 1, path).expect("a still");
+        // Ten: both chunks of a 22-frame clip kept whole, no tail drop.
+        let msg = check_latent_frames(10, 22, 7, path)
+            .expect_err("ten latent frames are not 22 frames' worth")
+            .to_string();
+        assert!(msg.contains("10 latent frames"), "{msg}");
+        assert!(msg.contains("22 frames encodes to 7"), "{msg}");
+        assert!(msg.contains("walk.64x64x22"), "{msg}");
+    }
 
     #[test]
     fn a_stack_of_the_configured_length_passes() {
