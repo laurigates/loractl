@@ -405,6 +405,31 @@ bench *args:
 decode-probe *args:
     cargo run --release -p loractl-core --example decode_probe -- "$@"
 
+# MiniMax H3's video VAE encoder on its real weights (#204): loads the file and
+# times the encode of synthetic clips, one H3_VAE_CASE line each. Runs on the CPU
+# unless `--backend cuda` is given, which is also what builds the cuda feature.
+# Needs the fp16 file ComfyUI uses, and no images. Nothing is compared with a
+# reference: see the example's header for what it does not show.
+# e.g. `just h3-vae-probe <vae.safetensors> --backend cuda --clip 512x512x39 --repeats 2`
+[group('probe')]
+h3-vae-probe *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    features=""
+    case " $* " in *" --backend cuda "*) features="--features cuda" ;; esac
+    # shellcheck disable=SC2086
+    cargo run --release -p loractl-core $features --example h3_vae_probe -- "$@"
+
+# MiniMax H3's 32B text encoder on its real weights (#204): encodes a few fixed
+# captions, one decoder layer in memory at a time, and prints the time and peak
+# memory of each as H3_COND_CASE lines. CPU only. It reads the whole 27 GB file
+# once per caption, so expect it to be slow. Takes the pinned tokenizer from
+# `$HF_HOME/loractl/`, or fetches it there (7 MB, no token needed).
+# e.g. `just h3-cond-probe <text_encoder.safetensors> --caption "a red fox"`
+[group('probe')]
+h3-cond-probe *args:
+    cargo run --release -p loractl-core --example h3_cond_probe -- "$@"
+
 # The offline arm of the bench: the tiny-krea2 fixture on ndarray, no GPU. Its
 # NUMBERS are meaningless (a 2-block toy at 32px) — it exists to keep the
 # harness itself runnable and honest on any host. Stages a dataset copy under
