@@ -11,6 +11,9 @@ date: 2026-08-09
 - **Milestones:** H3 feasibility spike, stage 1 of
   [#204](https://github.com/laurigates/loractl/issues/204)
 - **Deciders:** loractl maintainers
+- **Amended by:** [ADR-0015](0015-minimax-h3-feasibility-spike.md), which
+  answers the open questions below and replaces Decisions 2–4 with a
+  layer-streamed encode of the real 32 B
 - **Builds on:** [ADR-0004](0004-krea2-image-diffusion-target.md) (the Krea 2
   target, whose Qwen3-VL conditioner `qwen3vl.rs` implements),
   [ADR-0005](0005-int4-training-vram-bound.md) (the 24 GB envelope), and

@@ -827,6 +827,15 @@ and f16 gradients on real GPUs, and whether bf16 trains correctly on `metal`.
 ndarray stays the CPU backend although burn deprecates it; moving the encode to
 flex is #226. fusion stays off (#174).
 
+## MiniMax H3 video target (#204, in progress)
+
+A second target, and the first video model: MiniMax H3, a ~33B single-stream
+DiT with a Qwen3-VL-32B conditioner and a 3-D video VAE. Nothing of it has
+landed as a milestone yet. The feasibility spike and the decisions it led to are
+[ADR-0015](adrs/0015-minimax-h3-feasibility-spike.md), which amends
+[ADR-0013](adrs/0013-minimax-h3-conditioner.md); read those for the state of
+each gate.
+
 ## A note on the text side
 
 A smaller optional detour on the *text* side is **SmolLM2-135M** — a modern

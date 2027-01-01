@@ -19,4 +19,5 @@
 | [ADR-0012](0012-diffusion-resume-semantics.md) | 0012 — Diffusion resume: `steps` is a total, provenance is read, and the optimizer state lives in a sidecar | Accepted |
 | [ADR-0013](0013-minimax-h3-conditioner.md) | 0013 — MiniMax H3's conditioner: loractl's f32 encode path rules out the 32B, and a projected 4B is the only route that fits the box | Proposed |
 | [ADR-0014](0014-binary-releases-with-dist-and-homebrew.md) | 0014 — Binary releases: release-please tags, dist builds, and a Homebrew formula pushed with a GitHub App | Accepted |
+| [ADR-0015](0015-minimax-h3-feasibility-spike.md) | 0015 — MiniMax H3 feasibility spike: the int4 base fits once AdaLN leaves the quantized set, the weights on the GPU host are pruned int8 repacks, and sequence length is the new bound | Proposed |
 <!-- ADR-INDEX:END -->
