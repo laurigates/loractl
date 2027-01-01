@@ -298,6 +298,26 @@ without the LoRA, to compare the rest with. The last step is always sampled.
   `.loractl-cache/` (60 MiB each on Krea 2). `loractl cache prune` leaves these
   alone; delete them with `rm <dataset>/.loractl-cache/*.sample.safetensors`.
 
+## Checkpoint formats
+
+How a weight file is stored is detected from its contents, not from its name:
+
+| Stored as | Denoiser, text encoder | Training adapter | VAE |
+|---|---|---|---|
+| bf16, f16 or f32 | loads | loads | loads |
+| ComfyUI scaled fp8: `F8_E4M3` weights, each with a `weight_scale` | loads | loads | refused |
+| ComfyUI int8 ConvRot (`*_int8_convrot`): `I8` weights, each with a `weight_scale` and a `comfy_quant` marker that sets `convrot` | loads | refused | refused |
+| Other integer weights (plain int8, packed 4-bit) | refused | refused | refused |
+
+A quantized file is dequantized to float while it loads, one tensor at a time.
+It saves disk space and load-time memory, not training memory: the loaded model
+is the size it would be from a bf16 file. To train on a quantized base, set
+`compute.quant` and loractl quantizes the denoiser itself (see
+[Memory knobs](#memory-knobs--precision-checkpointing-quantization)).
+
+A refused file is an error that names the file and the tensor. For the denoiser
+and the training adapter it comes before the encode phase.
+
 ## Compute backend
 
 An optional `compute:` block selects the backend and device at run time:
