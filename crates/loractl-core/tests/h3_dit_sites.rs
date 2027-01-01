@@ -14,6 +14,7 @@ use loractl_core::cpu_device;
 use loractl_core::h3_dit::{AdaLn, H3Dit, H3DitConfig, H3Layout, H3Modality};
 use loractl_core::mmdit::BaseLinear;
 use std::collections::BTreeMap;
+use std::sync::{Mutex, MutexGuard};
 
 /// `mmdit`'s quantized-forward bounds (`tests/quant_mmdit.rs`): max deviation
 /// over the plain output's peak, and the cosine floor.
@@ -137,6 +138,18 @@ fn minimax_h3_counts_33_122_992_896_parameters() {
         H3DitConfig::minimax_h3_pruned().param_count(),
         33_122_992_896 - folded_away
     );
+}
+
+/// The values no tensor shape shows, from `transformer/config.json` of
+/// `MiniMaxAI/MiniMax-H3`.
+#[test]
+fn minimax_h3_has_the_released_epsilons_and_rope_base() {
+    for cfg in [H3DitConfig::minimax_h3(), H3DitConfig::minimax_h3_pruned()] {
+        assert_eq!(cfg.norm_eps, 1e-5);
+        assert_eq!(cfg.qk_norm_eps, 1e-5);
+        assert_eq!(cfg.final_norm_eps, 1e-5);
+        assert_eq!(cfg.rope_theta, 10000.0);
+    }
 }
 
 /// The safetensors header of the pruned checkpoint on the GPU host
@@ -273,10 +286,22 @@ fn flatten(t: Tensor<3>) -> Vec<f32> {
         .unwrap()
 }
 
+/// The CPU device's random stream belongs to the process, so a test that draws
+/// weights holds this for its whole run.
+static WEIGHT_DRAWS: Mutex<()> = Mutex::new(());
+
+/// A randomly initialized tiny model that has the same weights on every run,
+/// as long as the guard is held until they are drawn (at first use).
+fn seeded_model(device: &Device) -> (MutexGuard<'static, ()>, H3Dit) {
+    let guard = WEIGHT_DRAWS.lock().unwrap_or_else(|e| e.into_inner());
+    device.seed(204);
+    (guard, H3Dit::init(H3DitConfig::tiny(), device))
+}
+
 fn quantized_forward_matches_plain(value: QuantValue, rel_tol: f32, cos_min: f64) {
     let device = cpu_device();
     let cfg = H3DitConfig::tiny();
-    let plain = H3Dit::init(cfg.clone(), &device);
+    let (_draws, plain) = seeded_model(&device);
 
     let (video, audio, text, layout) = inputs(&cfg, &device);
     // The plain forward comes first: it draws the lazily initialized weights,
@@ -318,7 +343,8 @@ fn quantized_forward_matches_plain_within_int4_tolerance() {
 fn every_base_linear_is_quantized_and_enumerated() {
     let device = cpu_device();
     let cfg = H3DitConfig::tiny();
-    let mut model = H3Dit::init(cfg.clone(), &device).into_quantized(QuantValue::Q8S, &device);
+    let (_draws, model) = seeded_model(&device);
+    let mut model = model.into_quantized(QuantValue::Q8S, &device);
 
     let all = model.all_base_linears_mut();
     let quantized = |base: &BaseLinear| matches!(base, BaseLinear::Quant(_));

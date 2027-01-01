@@ -1088,17 +1088,8 @@ impl H3Dit {
         let mut store = SafetensorsStore::from_file(path)
             .skip_enum_variants(true)
             .with_from_adapter(PyTorchToBurnAdapter.chain(cast));
+        // The store itself fails on a missing parameter and on a wrong shape.
         let result = model.load_from(&mut store).with_context(context)?;
-        if !result.errors.is_empty() {
-            bail!("{}: load errors: {:?}", path.display(), result.errors);
-        }
-        if !result.missing.is_empty() {
-            bail!(
-                "{} is missing parameters: {:?}",
-                path.display(),
-                result.missing
-            );
-        }
         let unused: Vec<&String> = result.unused.iter().filter(|k| *k != ROPE_KEY).collect();
         if !unused.is_empty() {
             bail!(

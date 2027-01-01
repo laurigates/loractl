@@ -461,6 +461,53 @@ fn pruned_forward_tracks_the_full_forward_within_the_fold_residual() {
     assert!(fold.retained_energy > 0.999_999, "{}", fold.retained_energy);
 }
 
+/// The ends of the curve: `t = 1` (clean data) reads the last table row, and a
+/// timestep outside `[0, 1]` reads the nearer end.
+#[test]
+fn pruned_timesteps_at_and_past_the_ends_read_the_end_rows() {
+    let golden = golden();
+    let device = cpu_device();
+    let model = H3Dit::load(H3DitConfig::tiny(), Path::new(PRUNED), &device).expect("loads");
+    let table = model.adaln_t_table.as_ref().expect("a pruned model").val();
+    let [grid, rank] = table.dims();
+    let table = flatten(table);
+    let (first, last) = (&table[..rank], &table[(grid - 1) * rank..]);
+    assert!(max_abs_diff(first, last) > 1e-2, "the ends must differ");
+
+    let (video, audio, text, layout) = inputs(&golden, &device);
+    let layout = H3Layout {
+        timesteps: vec![0.0, 1.0, -0.5, 1.5],
+        ..layout
+    };
+    let trace = model.forward_trace(video, audio, text, &layout);
+    let want = [first, last, first, last].concat();
+    let drift = max_abs_diff(&flatten(trace.temb), &want);
+    assert!(drift <= 1e-6, "end rows drift {drift:e}");
+}
+
+/// A row that no index set names enters the block stack as zeros, as in
+/// diffusers, and leaves the named rows alone.
+#[test]
+fn a_row_no_index_set_names_is_zero_in_the_packed_sequence() {
+    let golden = golden();
+    let device = cpu_device();
+    let model = H3Dit::load(H3DitConfig::tiny(), Path::new(FULL), &device).expect("loads");
+    let (video, audio, text, layout) = inputs(&golden, &device);
+    let mut longer = layout.clone();
+    longer.timestep_indices.push(0);
+    longer.token_tags.push(H3Modality::Video);
+    longer.position_ids.push([0.0; 3]);
+
+    let packed = |layout: &H3Layout| {
+        let pre = model.prepare(video.clone(), audio.clone(), text.clone(), layout, None);
+        flatten(pre.x)
+    };
+    let (named, all) = (packed(&layout), packed(&longer));
+    let (rows, extra) = all.split_at(named.len());
+    assert_eq!(rows, named, "the named rows");
+    assert_eq!(extra, vec![0.0; golden.config.hidden_size], "the extra row");
+}
+
 #[test]
 fn rope_frequencies_recompute_to_the_shipped_buffer() {
     let golden = golden();
@@ -613,6 +660,12 @@ fn loader_refuses_missing_foreign_and_inconsistent_tensors() {
         load(&foreign).expect_err("a tensor has no parameter")
     );
     assert!(err.contains("to_gate_compress"), "{err}");
+
+    let misshapen = rewritten(FULL, "shape", |t| {
+        *tensor_mut(t, "blocks.1.attn.k_norm.weight") = RawTensor::f32(vec![3], &[1.0; 3]);
+    });
+    let err = format!("{:#}", load(&misshapen).expect_err("a wrong shape"));
+    assert!(err.contains("blocks.1.attn.k_norm.weight"), "{err}");
 
     // `rope.inv_freq` is recomputed, so a file whose buffer disagrees is not
     // this architecture.
