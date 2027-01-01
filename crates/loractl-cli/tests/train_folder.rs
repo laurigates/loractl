@@ -69,11 +69,11 @@ impl Fixture {
         }
     }
 
-    /// `loractl -q train . [ARGS]...` from inside the image folder.
-    fn train(&self, args: &[&str]) -> Output {
+    /// `loractl -q train CONFIG [ARGS]...` from inside the image folder.
+    fn train(&self, config: &str, args: &[&str]) -> Output {
         Command::new(env!("CARGO_BIN_EXE_loractl"))
             .current_dir(&self.images)
-            .args(["-q", "train", "."])
+            .args(["-q", "train", config])
             .args(args)
             .env_remove("RUST_LOG")
             .output()
@@ -88,7 +88,7 @@ impl Fixture {
 #[test]
 fn a_folder_is_captioned_then_trained_on() {
     let run = Fixture::new("ok", r#"echo "$1 clouds""#);
-    let output = run.train(&["--caption-with", run.captioner(), "--", "grey"]);
+    let output = run.train(".", &["--caption-with", run.captioner(), "--", "grey"]);
     let stderr = String::from_utf8(output.stderr).unwrap();
     assert!(output.status.success(), "{stderr}");
 
@@ -113,10 +113,27 @@ fn a_folder_is_captioned_then_trained_on() {
     );
 }
 
+/// The captioner follows `dataset.path`, not the config's own folder.
+#[test]
+fn a_config_elsewhere_captions_its_dataset() {
+    let run = Fixture::new("elsewhere", "echo clouds");
+    let inside = run.images.join("run.yaml");
+    let yaml = std::fs::read_to_string(&inside).unwrap();
+    let path = format!("dataset:\n  path: {}\n", run.images.display());
+    std::fs::write(run.root.join("run.yaml"), yaml.replace("dataset:\n", &path)).unwrap();
+    std::fs::remove_file(inside).unwrap();
+
+    let output = run.train("../run.yaml", &["--caption-with", run.captioner()]);
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(output.status.success(), "{stderr}");
+    let caption = std::fs::read_to_string(run.images.join("sky.txt")).unwrap();
+    assert_eq!(caption, "sks sky, clouds\n");
+}
+
 #[test]
 fn a_failed_caption_stops_before_training() {
     let run = Fixture::new("fail", "echo no vision >&2; exit 3");
-    let output = run.train(&["--caption-with", run.captioner()]);
+    let output = run.train(".", &["--caption-with", run.captioner()]);
     assert!(!output.status.success());
     let stderr = String::from_utf8(output.stderr).unwrap();
     for part in ["training was not started", "sky.png", "no vision"] {
@@ -128,12 +145,15 @@ fn a_failed_caption_stops_before_training() {
 #[test]
 fn a_config_the_trainer_refuses_is_reported_before_captioning() {
     let run = Fixture::new("refused", "echo clouds");
-    let output = run.train(&[
-        "--task",
-        "classification",
-        "--caption-with",
-        run.captioner(),
-    ]);
+    let output = run.train(
+        ".",
+        &[
+            "--task",
+            "classification",
+            "--caption-with",
+            run.captioner(),
+        ],
+    );
     assert!(!output.status.success());
     let stderr = String::from_utf8(output.stderr).unwrap();
     assert!(stderr.contains("flow-matching"), "{stderr}");

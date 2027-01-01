@@ -764,7 +764,9 @@ fn captions_check(
 ///
 /// `path` may also be a folder (see [`config_in_folder`]). Below every source
 /// sits one default: `dataset.path` is the folder the config is in. It is
-/// absolute because a resume compares dataset folders by name, and `.` has none.
+/// canonical because a resume compares dataset folders by name, and `.` and
+/// `..` have none. A folder name that is not UTF-8 cannot be a config value, so
+/// it gives no default.
 ///
 /// Every schema struct rejects unknown keys (#246), so the env layer only
 /// forwards variables addressing a [`TrainConfig::TOP_LEVEL_KEYS`] section:
@@ -783,9 +785,13 @@ fn load_config(path: &Path) -> Result<TrainConfig> {
         .context("a config file is always in a folder")?
         .canonicalize()
         .with_context(|| format!("resolving the folder of {}", path.display()))?;
-    Figment::new()
-        .merge(Serialized::default("dataset.path", folder))
-        .merge(Yaml::file(&path))
+    let defaults = match folder.to_str() {
+        Some(folder) => Figment::from(Serialized::default("dataset.path", folder)),
+        None => Figment::new(),
+    };
+    defaults
+        // Exact: `Yaml::file` would also look in every parent directory.
+        .merge(Yaml::file_exact(&path))
         .merge(
             Env::prefixed("LORACTL_")
                 .filter(|k| TrainConfig::is_env_key(k.as_str()))
@@ -1241,7 +1247,8 @@ fn train(cmd: TrainCmd) -> Result<ExitCode> {
     let mut trainer = select_trainer(&config);
 
     if let Some(program) = &cmd.caption_with {
-        // Captioning can take long or cost money, so refuse a bad config first.
+        // Captioning can take long or cost money, so refuse invalid config
+        // values first. A missing model or a resume conflict still shows later.
         trainer.validate(&config)?;
         // stderr: stdout is reserved for `adapter: <path>`.
         captions_draft(
@@ -1514,22 +1521,45 @@ mod tests {
     fn a_folder_resolves_to_its_one_yaml_and_is_the_dataset() {
         Jail::expect_with(|jail| {
             let images = jail.create_dir("images")?.canonicalize().unwrap();
-            jail.create_file("images/run.yml", &format!("steps: 7\n{YAML_IN_DATASET}"))?;
+            jail.create_dir("images/sub")?;
+            jail.create_dir("images/folder.yaml")?;
+            jail.create_file("images/run.YML", &format!("steps: 7\n{YAML_IN_DATASET}"))?;
             jail.create_file("images/._run.yml", "not a config")?;
             jail.create_file("images/a.txt", "a caption")?;
 
-            for given in ["images", "images/", "images/run.yml"] {
+            for given in ["images", "images/", "images/run.YML"] {
                 let config = resolve_config(&cmd_for(given)).expect(given);
                 assert_eq!(config.steps, 7, "{given}");
                 assert_eq!(config.dataset.path, images, "{given}");
             }
 
-            // From inside the folder the path must not stay `.`, which has no name.
-            jail.change_dir("images")?;
-            for given in [".", "run.yml"] {
+            // The default must not stay `.` or `..`, which have no name.
+            for (cwd, given) in [("images", "."), ("images", "run.YML"), ("images/sub", "..")] {
+                jail.change_dir(images.join("..").join(cwd))?;
                 let config = resolve_config(&cmd_for(given)).expect(given);
                 assert_eq!(config.dataset.path, images, "{given}");
             }
+            // Still in `images/sub`: a config in a parent directory is not picked up.
+            assert!(resolve_config(&cmd_for("run.YML")).is_err());
+            Ok(())
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_folder_name_that_is_not_utf8_only_loses_the_default() {
+        use std::os::unix::ffi::OsStrExt;
+        Jail::expect_with(|jail| {
+            let folder = jail
+                .directory()
+                .join(std::ffi::OsStr::from_bytes(b"caf\xe9"));
+            std::fs::create_dir(&folder).unwrap();
+            let mut cmd = cmd_for("");
+            cmd.config = folder.join("run.yaml");
+            std::fs::write(&cmd.config, YAML).unwrap();
+            assert_eq!(resolve_config(&cmd).expect("resolve").steps, 10);
+            std::fs::write(&cmd.config, YAML_IN_DATASET).unwrap();
+            assert!(resolve_config(&cmd).is_err());
             Ok(())
         });
     }
