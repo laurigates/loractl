@@ -5,9 +5,10 @@
 //! Positions are compared exactly: upstream builds them in f64 and the denoiser
 //! casts them to f32, which is the form loractl returns.
 //!
-//! Cases marked `loractl_own` are layouts the upstream text-to-video pipeline
-//! never builds: no audio rows, or a single frame. Their numbers come from the
-//! same upstream functions, called with those inputs.
+//! Cases marked `loractl_own` are layouts the upstream layout functions are
+//! never asked for: no audio rows, or a single frame. Their numbers come from
+//! the same upstream functions, called with those inputs. Clips under 5 seconds
+//! are not marked, although the upstream pipeline refuses them by duration.
 
 use burn::tensor::{Tensor, TensorData};
 use loractl_core::cpu_device;

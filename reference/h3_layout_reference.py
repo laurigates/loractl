@@ -26,9 +26,11 @@ Two checks tie the direct calls to the pipeline. The case `block` is also built
 by running the real layout block on a bare pipeline object, and the patchified
 rows are unpacked again by the pipeline's own unpack block.
 
-`loractl_own` marks layouts the text-to-video pipeline never builds: no audio
-rows (it always packs them), or a single frame (it snaps 1 frame up to 5). The
-numbers still come from the upstream functions, given those inputs.
+`loractl_own` marks layouts the upstream layout functions are never asked for:
+no audio rows (the pipeline always packs them), or a single frame (it snaps 1
+frame up to 5). The numbers still come from the upstream functions, given those
+inputs. Clips under 5 seconds are not marked: the pipeline refuses them by
+duration, after snapping, but they go through the same functions unchanged.
 
 Row ranges and run lengths replace the index, tag and timestep-index tensors;
 the script asserts that each tensor has that form before shortening it.
