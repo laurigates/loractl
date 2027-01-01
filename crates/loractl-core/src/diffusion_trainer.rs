@@ -1124,7 +1124,7 @@ pub fn load_fp8_module<M: ModuleSnapshot>(
     if !result.unused.is_empty() {
         bail!(
             "{what} at {} contains tensors the model does not consume \
-             (not a clean scaled-fp8 repack of this architecture): {:?}",
+             (not a clean scaled-fp8 or int8 ConvRot repack of this architecture): {:?}",
             path.display(),
             result.unused
         );

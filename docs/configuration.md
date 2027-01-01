@@ -315,8 +315,9 @@ is the size it would be from a bf16 file. To train on a quantized base, set
 `compute.quant` and loractl quantizes the denoiser itself (see
 [Memory knobs](#memory-knobs--precision-checkpointing-quantization)).
 
-A refused file is an error that names the file and the tensor. For the denoiser
-and the training adapter it comes before the encode phase.
+A refused file is an error that names the file and the tensor; a scaled-fp8
+VAE is refused with the file and the dtype only. For the denoiser and the
+training adapter the error comes before the encode phase.
 
 ## Compute backend
 
