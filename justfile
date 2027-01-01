@@ -583,6 +583,14 @@ export-reference:
 krea2-lora-keys-reference:
     uv run reference/krea2_lora_keys_reference.py --out crates/loractl-core/tests/golden
 
+# Regenerate the MiniMax H3 shape golden (#204, Gate 1): every denoiser tensor's
+# name and shape, from diffusers' H3 classes at a pinned commit on torch's meta
+# device. No weights. Fails if a published total no longer matches. Needs network
+# on the first run (the git dependency).
+[group('maintenance')]
+h3-shapes-reference:
+    uv run reference/h3_shapes_reference.py --out crates/loractl-core/tests/golden
+
 # Regenerate the optim.schedule golden from diffusers' own schedule code at a
 # pinned tag (#247). Pure-Python AST extraction; no torch.
 [group('maintenance')]

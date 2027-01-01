@@ -79,13 +79,73 @@ pub fn quant_scheme(value: QuantValue, device: &Device) -> QuantScheme {
 /// mis-scale every row.
 pub fn quantize_linear_weight(weight: Tensor<2>, value: QuantValue) -> Tensor<2> {
     let [d_out, d_in] = weight.dims();
+    assert_block_aligned(d_out, d_in);
+    let scheme = quant_scheme(value, &weight.device());
+    weight.quantize_dynamic(&scheme)
+}
+
+fn assert_block_aligned(d_out: usize, d_in: usize) {
     assert!(
-        d_in % QUANT_BLOCK == 0,
+        d_in.is_multiple_of(QUANT_BLOCK),
         "linear weight [{d_out}, {d_in}]: the input dim must be a multiple of the quant block \
          ({QUANT_BLOCK})"
     );
-    let scheme = quant_scheme(value, &weight.device());
-    weight.quantize_dynamic(&scheme)
+}
+
+/// The `u32` payload words and the f32 scales of one row under [`quant_scheme`]
+/// on a packed-u32 backend.
+fn packed_row(d_in: usize, value: QuantValue) -> [usize; 2] {
+    let words = (d_in * value.size_bits()).div_ceil(u32::BITS as usize);
+    [words, d_in / QUANT_BLOCK]
+}
+
+/// Bytes of data in a `[d_out, d_in]` weight quantized with [`quant_scheme`] on
+/// a packed-u32 backend (cubecl): the payload words plus one f32 scale per
+/// `[1, QUANT_BLOCK]` block. That is 0.625 bytes per parameter at int4 and 1.125
+/// at int8.
+///
+/// Not included: the row padding CUDA adds ([`cuda_resident_bytes`] has it),
+/// unused space in the allocator's pages, the CUDA context, the site's bias, and
+/// anything a forward allocates. The CPU backend stores one byte per value for
+/// both schemes, so there only the int8 figure applies.
+///
+/// A weight stored as [`dequant_chunk_rows`] chunks costs the same as one stored
+/// whole: chunks are whole rows, and every row costs the same.
+///
+/// Panics when `d_in` does not divide into blocks, as [`quantize_linear_weight`]
+/// does.
+pub fn packed_resident_bytes(d_out: usize, d_in: usize, value: QuantValue) -> u64 {
+    assert_block_aligned(d_out, d_in);
+    let [words, scales] = packed_row(d_in, value);
+    d_out as u64 * 4 * (words + scales) as u64
+}
+
+/// [`packed_resident_bytes`] plus the padding cubecl's CUDA server puts after
+/// each row, which depends on shape only.
+///
+/// burn allocates a quantized tensor's payload and scales with the "optimized"
+/// layout (`burn-cubecl-0.22.1/src/kernel/quantization/quantize.rs`), and the
+/// CUDA server pads each of their rows to a multiple of up to 512 bytes
+/// (`cubecl-server-0.11.4/src/allocator.rs`, `optimal_align`,
+/// `cubecl-cuda-0.11.4/src/runtime.rs`). The scale rows are short, so the cost
+/// is not small: 22% at int4 for `d_in = 5376`, 7% for 6144.
+///
+/// Read from that source, not measured. It excludes the rest of what
+/// [`packed_resident_bytes`] excludes.
+pub fn cuda_resident_bytes(d_out: usize, d_in: usize, value: QuantValue) -> u64 {
+    assert_block_aligned(d_out, d_in);
+    let row: usize = packed_row(d_in, value).map(cuda_row_bytes).iter().sum();
+    d_out as u64 * row as u64
+}
+
+/// The bytes between two rows of `elements` 4-byte values in cubecl's pitched
+/// CUDA layout.
+fn cuda_row_bytes(elements: usize) -> usize {
+    let bytes = elements * 4;
+    if elements == 1 {
+        return bytes;
+    }
+    bytes.next_multiple_of(bytes.next_power_of_two().clamp(16, 512))
 }
 
 /// Row-chunk layout for a `[d_out, d_in]` weight under a dequant-transient
