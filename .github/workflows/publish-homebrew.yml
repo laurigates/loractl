@@ -20,6 +20,7 @@ permissions: {}
 jobs:
   publish-homebrew-formula:
     runs-on: ubuntu-22.04
+    timeout-minutes: 10
     env:
       PLAN: ${{ inputs.plan }}
     steps:

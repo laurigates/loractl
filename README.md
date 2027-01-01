@@ -76,6 +76,9 @@ cargo run -p loractl-cli -- init --preset krea2 -o config/my-lora.yaml
 # Train the default synthetic LoRA-MLP demo from the example config
 cargo run -p loractl-cli -- train config/examples/lora.yaml
 
+# Or keep the config with the images and pass the folder
+cargo run -p loractl-cli -- train path/to/my-images
+
 # Override config fields from the CLI...
 cargo run -p loractl-cli -- train config/examples/lora.yaml --lr 5e-5 --steps 2000
 
