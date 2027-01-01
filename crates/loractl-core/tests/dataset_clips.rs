@@ -358,6 +358,20 @@ fn h3_buckets_align_to_32_and_krea2_buckets_are_unchanged() {
             "{bucket:?}"
         );
     }
+
+    // At 512 half the resolution is on both grids. At 544 it is 272, which is
+    // on Krea 2's grid only, so the default shortest side has to follow H3's.
+    let grid = DatasetConfig {
+        bucketing: loractl_core::config::BucketMode::Grid,
+        ..at(544)
+    };
+    for bucket in H3.bucket_set(&grid).unwrap() {
+        assert_eq!(
+            (bucket.width % 32, bucket.height % 32),
+            (0, 0),
+            "{bucket:?}"
+        );
+    }
 }
 
 /// `no_upscale` shrinks to the family's grid: a 50×50 still is a 32×32 box for
