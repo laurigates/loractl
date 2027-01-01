@@ -703,15 +703,21 @@ pub(crate) fn skipped_images_warning(dir: &Path) -> Result<Option<String>> {
             skipped.push(path);
         }
     }
+    Ok(skipped_images_advisory(dir, &skipped))
+}
+
+/// The warning text for `skipped`, the images of `dir` in formats training
+/// does not read, or `None` when there are none. Names at most three.
+pub fn skipped_images_advisory(dir: &Path, skipped: &[PathBuf]) -> Option<String> {
     if skipped.is_empty() {
-        return Ok(None);
+        return None;
     }
-    Ok(Some(format!(
+    Some(format!(
         "training skips {} in {}: only .png, .jpg and .jpeg files are read. Convert the skipped \
          files to train on them; `loractl captions check` lists them all",
-        describe_skipped(skipped),
+        describe_skipped(skipped.to_vec()),
         dir.display()
-    )))
+    ))
 }
 
 /// `2 image(s) in other formats (a.webp, b.webp)`, naming at most three.
@@ -2780,6 +2786,11 @@ pub fn frame_snap_advisory(snaps: &[FrameSnap], family: &DatasetFamily) -> Optio
 /// [`DatasetProgress`] is not one; the trainer maps it.
 #[derive(Debug, Clone, Copy)]
 pub enum ClipReport<'a> {
+    /// The dataset folder holds these images in formats the scan does not read
+    /// (`.webp` and similar), sorted. Sent once, before any other report, and
+    /// not at all when there are none. [`skipped_images_advisory`] is its
+    /// message.
+    ImagesSkipped(&'a [PathBuf]),
     /// The scan trimmed these clips to the frame grid. Sent once, before any
     /// entry is hashed or encoded, and not at all when nothing was trimmed.
     /// [`frame_snap_advisory`] is its message.
@@ -3099,15 +3110,17 @@ fn scan_frame_directory(
 /// Scan a dataset folder for the clip pipeline: every image as a one-frame
 /// entry and, unless `config.clips` is [`ClipMode::None`], every non-hidden
 /// subdirectory as a clip. Entries are in path order; each gets the nearest
-/// box of `family`'s bucket set and its resolved frame count.
+/// box of `family`'s bucket set and its resolved frame count. The last element
+/// is the images skipped for their format, sorted.
 fn scan_clip_dataset(
     config: &DatasetConfig,
     family: &DatasetFamily,
     grid: &FrameGrid,
-) -> Result<(Vec<ClipEntry>, Vec<ClipBucket>)> {
+) -> Result<(Vec<ClipEntry>, Vec<ClipBucket>, Vec<PathBuf>)> {
     let generated = family.bucket_set(config)?;
     let dir = &config.path;
-    let (images, skipped) = list_images(dir)?;
+    let (images, mut skipped) = list_images(dir)?;
+    skipped.sort();
     let mut scanned: Vec<ScannedMedia> = images
         .into_iter()
         .map(|(path, caption, width, height)| ScannedMedia {
@@ -3169,7 +3182,7 @@ fn scan_clip_dataset(
             }
         })
         .collect();
-    Ok((entries, buckets))
+    Ok((entries, buckets, skipped))
 }
 
 /// The cache-key hash of a frame directory's frames: the hash of their
@@ -3248,8 +3261,8 @@ struct ClipScan {
     cache: DatasetCache,
 }
 
-/// Validate `config` for the clip pipeline, scan the folder, and report any
-/// trimmed clip.
+/// Validate `config` for the clip pipeline, scan the folder, and report
+/// skipped images and trimmed clips.
 fn scan_clips(
     config: &DatasetConfig,
     family: &DatasetFamily,
@@ -3279,7 +3292,10 @@ fn scan_clips(
             );
         }
     }
-    let (entries, buckets) = scan_clip_dataset(config, family, &grid)?;
+    let (entries, buckets, skipped) = scan_clip_dataset(config, family, &grid)?;
+    if !skipped.is_empty() {
+        report(ClipReport::ImagesSkipped(&skipped));
+    }
     let snaps = frame_snaps(&entries);
     if !snaps.is_empty() {
         report(ClipReport::FramesSnapped(&snaps));
@@ -3341,8 +3357,8 @@ fn check_clip_latent(
 ///   and `t` must be the latent-frame count the grid gives it.
 /// - `encode_caption` maps a caption to its conditioning `[1, s, n, d]` and
 ///   mask `[1, s]`. `s` may differ between captions.
-/// - `report` receives a [`ClipReport`]: trimmed clips first, then each entry
-///   before it is processed, with the frame count it trains on.
+/// - `report` receives a [`ClipReport`]: skipped images, then trimmed clips,
+///   then each entry before it is processed, with the frame count it trains on.
 ///
 /// Both encoders run once per entry on a cache miss and never on a hit. The
 /// returned plan holds no tensor.

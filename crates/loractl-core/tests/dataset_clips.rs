@@ -12,7 +12,8 @@ use loractl_core::cpu_device;
 use loractl_core::dataset::{
     Bucket, ClipBucket, ClipDataset, ClipReport, DatasetFamily, FrameSnap, PixelConvention,
     decode_clip_for_bucket, decode_image_for_bucket, frame_snap_advisory, generate_buckets,
-    plan_clip_dataset, plan_dataset, prepare_clip_dataset, prepare_dataset, stale_cache_files,
+    plan_clip_dataset, plan_dataset, prepare_clip_dataset, prepare_dataset,
+    skipped_images_advisory, stale_cache_files,
 };
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
@@ -139,6 +140,7 @@ fn mock_encode_caption(caption: &str) -> anyhow::Result<(Tensor<4>, Tensor<2, In
 /// What a run did, in the order it did it.
 #[derive(Debug, Clone, PartialEq)]
 enum Seen {
+    Skipped(Vec<PathBuf>),
     Snapped(Vec<FrameSnap>),
     Entry {
         name: String,
@@ -176,6 +178,7 @@ fn prepare(config: &DatasetConfig) -> anyhow::Result<(ClipDataset, Vec<Seen>)> {
         },
         |report| {
             seen.borrow_mut().push(match report {
+                ClipReport::ImagesSkipped(images) => Seen::Skipped(images.to_vec()),
                 ClipReport::FramesSnapped(snaps) => Seen::Snapped(snaps.to_vec()),
                 ClipReport::Entry { progress, frames } => Seen::Entry {
                     name: progress.name.to_string(),
@@ -652,6 +655,105 @@ fn the_snap_advisory_stays_one_line_for_many_clips() {
     assert!(!message.contains("clip_3"), "{message}");
     assert!(message.contains('…'), "{message}");
     assert_eq!(frame_snap_advisory(&[], &H3), None, "nothing to report");
+}
+
+/// Images in a format the scan does not read are reported before anything
+/// else, by both entry points, and not at all when there are none.
+#[test]
+fn stills_in_unread_formats_are_reported_before_anything_else() {
+    let dir = temp_dataset_dir("clips-skipped");
+    write_frame(&dir.join("photo.png"), SIDE, SIDE, 30);
+    write_clip(&dir, "long", 25);
+    let config = config(&dir, ClipMode::Snap);
+    let (_, seen) = prepare(&config).expect("nothing to skip");
+    assert!(
+        !seen.iter().any(|s| matches!(s, Seen::Skipped(_))),
+        "{seen:?}"
+    );
+
+    let skipped = vec![dir.join("a.webp"), dir.join("b.HEIC")];
+    for path in skipped.iter().rev() {
+        std::fs::write(path, "not read").unwrap();
+    }
+    let (_, seen) = prepare(&config).expect("skipped images are not an error");
+    assert_eq!(seen[0], Seen::Skipped(skipped.clone()));
+    assert!(matches!(seen[1], Seen::Snapped(_)), "{seen:?}");
+    assert_eq!(
+        seen.iter()
+            .filter(|s| matches!(s, Seen::Skipped(_)))
+            .count(),
+        1
+    );
+    let message = skipped_images_advisory(&dir, &skipped).expect("two images are skipped");
+    assert!(
+        message.contains("2 image(s) in other formats (a.webp, b.HEIC)"),
+        "{message}"
+    );
+    assert_eq!(skipped_images_advisory(&dir, &[]), None);
+
+    let mut planned = Vec::new();
+    plan_clip_dataset(&config, &H3, "mock-v1", |r| {
+        if let ClipReport::ImagesSkipped(images) = r {
+            planned.push(images.to_vec());
+        }
+    })
+    .expect("warm plan");
+    assert_eq!(planned, [skipped]);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// The advisories `text` (a source file) must turn into warnings and does not.
+/// Empty for a file that does not run the clip encode.
+fn missing_clip_advisories(text: &str) -> Vec<&'static str> {
+    let code: String = text
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    if !code.contains("prepare_clip_dataset(") {
+        return Vec::new();
+    }
+    ["frame_snap_advisory(", "skipped_images_advisory("]
+        .into_iter()
+        .filter(|call| !code.contains(call))
+        .collect()
+}
+
+/// Tripwire for #204: nothing in core runs the clip encode yet, so nothing
+/// emits its warnings. The file that first calls `prepare_clip_dataset` must
+/// send both advisories to its event sink.
+#[test]
+fn whatever_runs_the_clip_encode_also_reports_its_advisories() {
+    assert_eq!(
+        missing_clip_advisories("prepare_clip_dataset(&c, |r| {})"),
+        ["frame_snap_advisory(", "skipped_images_advisory("]
+    );
+    assert!(missing_clip_advisories("// prepare_clip_dataset(").is_empty());
+
+    let mut pending = vec![Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
+    let mut scanned = 0;
+    while let Some(dir) = pending.pop() {
+        for entry in std::fs::read_dir(&dir).expect("read src") {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                pending.push(path);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                scanned += 1;
+                // The definition site.
+                if path.ends_with("src/dataset.rs") {
+                    continue;
+                }
+                let missing = missing_clip_advisories(&std::fs::read_to_string(&path).unwrap());
+                assert!(
+                    missing.is_empty(),
+                    "{} calls prepare_clip_dataset without {missing:?}: emit each as a \
+                     TrainEvent::Warning from the ClipReport callback",
+                    path.display()
+                );
+            }
+        }
+    }
+    assert!(scanned > 10, "the scan read only {scanned} files");
 }
 
 /// Under `clips: exact` an off-grid clip is an error, not a trim.
