@@ -1992,34 +1992,53 @@ fn all_entry_paths<'a>(
 /// A frame directory's entries (#204) are judged the same way: its latent is
 /// current while the frames it was encoded from are still the directory's
 /// first ones, its conditioning while `<directory>.txt` is unchanged.
+/// Subdirectories are read only when the cache holds a clip-pipeline latent.
+///
+/// A folder with no image is an error, unless the cache holds a latent of one
+/// of its frame directories: images that are missing by mistake must not make
+/// their whole cache stale.
 pub fn stale_cache_files(dataset_dir: &Path) -> Result<Vec<PathBuf>> {
     let (images, skipped) = list_images(dataset_dir)?;
+    let cache_dir = dataset_dir.join(".loractl-cache");
+    let cached: Vec<PathBuf> = match std::fs::read_dir(&cache_dir) {
+        Ok(read) => read
+            .map(|file| Ok(file?.path()))
+            .collect::<Result<_>>()
+            .with_context(|| format!("reading {}", cache_dir.display()))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", cache_dir.display())),
+    };
+    let clip_sources: HashSet<&str> = cached
+        .iter()
+        .filter_map(|path| clip_latent_key(path.file_name()?.to_str()?))
+        .map(|(source, _, _)| source)
+        .collect();
     // Frame directories (#204), by name. Read leniently: whatever else a
     // subdirectory holds, its numbered frames are what a clip entry hashed.
     let mut clips: HashMap<String, (Vec<PathBuf>, String)> = HashMap::new();
-    for directory in frame_directories(dataset_dir)? {
-        let frames = numbered_frames(&directory)?;
-        if let (Some(name), false) = (
-            directory.file_name().and_then(|s| s.to_str()),
-            frames.is_empty(),
-        ) {
-            let frames = frames.into_iter().map(|(_, _, path)| path).collect();
-            clips.insert(name.to_string(), (frames, read_clip_caption(&directory)?));
+    if !clip_sources.is_empty() {
+        for directory in frame_directories(dataset_dir)? {
+            let frames = numbered_frames(&directory)?;
+            if let (Some(name), false) = (
+                directory.file_name().and_then(|s| s.to_str()),
+                frames.is_empty(),
+            ) {
+                let frames = frames.into_iter().map(|(_, _, path)| path).collect();
+                clips.insert(name.to_string(), (frames, read_clip_caption(&directory)?));
+            }
         }
     }
-    if images.is_empty() && clips.is_empty() {
+    if images.is_empty()
+        && !clips
+            .keys()
+            .any(|name| clip_sources.contains(name.as_str()))
+    {
         return Err(no_media_error(dataset_dir, "images", skipped));
     }
     let entries: Vec<(PathBuf, String)> = images
         .into_iter()
         .map(|(path, caption, _, _)| (path, caption))
         .collect();
-    let cache_dir = dataset_dir.join(".loractl-cache");
-    let read = match std::fs::read_dir(&cache_dir) {
-        Ok(read) => read,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(e).with_context(|| format!("reading {}", cache_dir.display())),
-    };
 
     let mut live = entries
         .par_iter()
@@ -2048,8 +2067,7 @@ pub fn stale_cache_files(dataset_dir: &Path) -> Result<Vec<PathBuf>> {
     // The hash of a clip's first `frames` frames, once per length.
     let mut clip_hashes: HashMap<(String, usize), Option<String>> = HashMap::new();
     let mut stale = Vec::new();
-    for file in read {
-        let path = file?.path();
+    for path in &cached {
         let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
             continue;
         };
@@ -2071,7 +2089,7 @@ pub fn stale_cache_files(dataset_dir: &Path) -> Result<Vec<PathBuf>> {
             _ => cache_key(name).is_some_and(|key| !key.is_some_and(|key| live.contains(&key))),
         };
         if is_stale {
-            stale.push(path);
+            stale.push(path.clone());
         }
     }
     stale.sort();

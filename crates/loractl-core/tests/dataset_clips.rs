@@ -1183,6 +1183,100 @@ fn stale_cache_files_understands_clip_entries() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// A still the clip pipeline cached is judged by its own bytes: live as
+/// encoded, stale once the image is edited or removed.
+#[test]
+fn stale_cache_files_judges_a_clip_pipeline_still_by_its_content() {
+    let dir = temp_dataset_dir("clips-stale-still");
+    let photo = dir.join("photo.png");
+    write_frame(&photo, 100, 75, 90);
+    write_clip(&dir, "walk", 22);
+    let config = config(&dir, ClipMode::Snap);
+    let (first, _) = prepare(&config).expect("cold");
+    let (old_still, clip) = (&first.items[0], &first.items[1]);
+    let name = old_still.latent_path.file_name().unwrap().to_string_lossy();
+    assert!(name.starts_with("photo.png.96x64x1."), "{name}");
+    assert_eq!(stale_cache_files(&dir).unwrap(), Vec::<PathBuf>::new());
+
+    write_frame(&photo, 100, 75, 250);
+    let old_latent = vec![old_still.latent_path.clone()];
+    assert_eq!(stale_cache_files(&dir).unwrap(), old_latent);
+    let (second, _) = prepare(&config).expect("re-encode");
+    assert_eq!(stale_cache_files(&dir).unwrap(), old_latent);
+
+    // With the image gone its entries are stale, and the clip's are not.
+    std::fs::remove_file(&photo).unwrap();
+    let mut expected = vec![
+        old_still.latent_path.clone(),
+        second.items[0].latent_path.clone(),
+        old_still.cond_path.clone(),
+    ];
+    expected.sort();
+    let stale = stale_cache_files(&dir).unwrap();
+    assert_eq!(stale, expected);
+    assert!(!stale.contains(&clip.latent_path) && !stale.contains(&clip.cond_path));
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A cache the image pipeline wrote is judged by the images alone, whatever
+/// the subfolders hold: loractl's own previews (`sample-100.png`) are numbered
+/// frames by name, and a folder whose images were moved away must still be an
+/// error, not a cache to delete.
+#[test]
+fn a_subfolder_of_previews_does_not_make_an_image_cache_prunable() {
+    let dir = temp_dataset_dir("clips-stale-previews");
+    let dog = dir.join("dog.png");
+    write_frame(&dog, SIDE, SIDE, 30);
+    write_frame(&dir.join("out.png"), SIDE, SIDE, 60);
+    let out = dir.join("out");
+    std::fs::create_dir(&out).unwrap();
+    write_frame(&out.join("sample-100.png"), SIDE, SIDE, 90);
+    let krea2 = DatasetConfig {
+        path: dir.clone(),
+        resolution: SIDE,
+        ..Default::default()
+    };
+    let image = prepare_dataset(
+        &krea2,
+        "mock-v1",
+        &cpu_device(),
+        |x: Tensor<4>| Ok(x),
+        mock_encode_caption,
+        |_| {},
+    )
+    .expect("Krea 2 prepare");
+    assert_eq!(stale_cache_files(&dir).unwrap(), Vec::<PathBuf>::new());
+
+    // `out/` does not stand in for the removed `out.png`.
+    std::fs::remove_file(dir.join("out.png")).unwrap();
+    let mut expected = vec![
+        image.items[1].latent_path.clone(),
+        image.items[1].cond_path.clone(),
+    ];
+    expected.sort();
+    assert_eq!(stale_cache_files(&dir).unwrap(), expected);
+
+    // With every image gone the folder is refused, with or without a cache.
+    std::fs::rename(&dog, out.join("dog.png")).unwrap();
+    let refused = |why: &str| {
+        let err = stale_cache_files(&dir).expect_err(why).to_string();
+        assert!(err.contains("no .png/.jpg/.jpeg images"), "{why}: {err}");
+    };
+    refused("an image cache whose images are gone");
+
+    // Clip-pipeline latents of stills that are gone too change nothing: `out`
+    // is not a clip this cache knows.
+    let still = dir.join("photo.png");
+    write_frame(&still, SIDE, SIDE, 120);
+    prepare(&config(&dir, ClipMode::None)).expect("a still through the clip pipeline");
+    std::fs::remove_file(&still).unwrap();
+    refused("no cached latent belongs to a subfolder");
+
+    std::fs::remove_dir_all(dir.join(".loractl-cache")).unwrap();
+    refused("no cache at all");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 // ---------------------------------------------------------------------------
 // Pixels, RNG, config
 // ---------------------------------------------------------------------------
