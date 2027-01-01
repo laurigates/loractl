@@ -39,10 +39,12 @@
 //! - `tenants`, `tenants_after`: the other processes on the card and what each
 //!   holds, before and after. If they differ, the whole-card figures moved for a
 //!   reason that is not this probe.
-//! - `status`: `ok`, or `INVALID` when the device logged a warning or a kept
-//!   tensor could not be read back. Since cubecl 0.11 a failed allocation is
-//!   logged and not raised, so an `INVALID` line is not a measurement. The exit
-//!   code is non-zero then.
+//! - `missing_values`: values of the arm that the run was not holding when the
+//!   card was read, counted from the kept tensors' own shapes.
+//! - `status`: `ok`, or `INVALID` when the device logged a warning, a kept tensor
+//!   could not be read back, or `missing_values` is not 0. Since cubecl 0.11 a
+//!   failed allocation is logged and not raised, so an `INVALID` line is not a
+//!   measurement. The exit code is non-zero then.
 //!
 //! It does not measure activations or a training step (`step_probe` does), and it
 //! says nothing about whether the AdaLN projections can be removed or folded.
@@ -179,15 +181,21 @@ impl Arm {
         values as u64 * 4
     }
 
-    fn quantized_bytes(&self, size: fn(usize, usize, QuantValue) -> u64, value: QuantValue) -> u64 {
-        self.quantized.iter().map(|&[o, i]| size(o, i, value)).sum()
+    /// The whole arm: the quantized weights by `size`, plus the f32 tensors.
+    fn resident_bytes(&self, size: fn(usize, usize, QuantValue) -> u64, value: QuantValue) -> u64 {
+        let quantized: u64 = self.quantized.iter().map(|&[o, i]| size(o, i, value)).sum();
+        quantized + self.plain_bytes()
+    }
+
+    fn params(&self) -> usize {
+        self.quantized.iter().map(|[o, i]| o * i).sum()
     }
 
     /// The least free memory that can hold the arm while its largest f32 weight
     /// is still there. The CUDA context and unused page space come on top.
     fn bytes_needed(&self, value: QuantValue) -> u64 {
         let largest = self.quantized.iter().map(|[o, i]| o * i).max().unwrap_or(0);
-        self.quantized_bytes(cuda_resident_bytes, value) + self.plain_bytes() + largest as u64 * 4
+        self.resident_bytes(cuda_resident_bytes, value) + largest as u64 * 4
     }
 }
 
@@ -356,6 +364,11 @@ impl PeakWatch {
     }
 }
 
+/// Bytes in whole MiB, rounded up.
+fn mib(bytes: u64) -> u64 {
+    bytes.div_ceil(1 << 20)
+}
+
 /// One run's readings. A reading is `None` where the host has no `nvidia-smi` or
 /// the backend no allocator report.
 struct Report {
@@ -376,12 +389,13 @@ struct Report {
     tenants: Option<Tenants>,
     tenants_after: Option<Tenants>,
     unreadable: usize,
+    missing_values: u64,
     device_warnings: u64,
 }
 
 impl Report {
     fn is_valid(&self) -> bool {
-        self.device_warnings == 0 && self.unreadable == 0
+        self.device_warnings == 0 && self.unreadable == 0 && self.missing_values == 0
     }
 }
 
@@ -390,14 +404,13 @@ impl fmt::Display for Report {
         fn or_unavailable(reading: Option<impl fmt::Display>) -> String {
             reading.map_or("unavailable".into(), |r| r.to_string())
         }
-        let mib = |bytes: u64| bytes.div_ceil(1 << 20);
         write!(
             f,
             "QUANT_FOOTPRINT_SUMMARY arm={} value=int{} sites={} params={} analytic_mib={} \
              cuda_mib={} plain_mib={} cleanup_every={} baseline_mib={} peak_mib={} \
              after_load_mib={} after_reclaim_mib={} allocator_in_use_mib={} \
              allocator_reserved_mib={} tenants={} tenants_after={} unreadable={} \
-             device_warnings={} status={}",
+             missing_values={} device_warnings={} status={}",
             self.arm,
             self.value.size_bits(),
             self.sites,
@@ -415,6 +428,7 @@ impl fmt::Display for Report {
             or_unavailable(self.tenants.as_ref()),
             or_unavailable(self.tenants_after.as_ref()),
             self.unreadable,
+            self.missing_values,
             self.device_warnings,
             if self.is_valid() { "ok" } else { "INVALID" },
         )
@@ -472,21 +486,26 @@ fn measure(arm: &Arm, args: &Args, device: &Device) -> Result<Report> {
     let peak_mib = watch.finish();
     let tenants_after = tenants();
 
+    let kept: usize = (plain.iter().map(|t| t.shape().num_elements()))
+        .chain(quantized.iter().map(|q| q.shape().num_elements()))
+        .sum();
+    let plain_bytes = arm.plain_bytes();
+    let expected = arm.params() as u64 + plain_bytes / 4;
+
     // After every reading, because it allocates.
     let unreadable = (plain.into_iter().map(is_readable))
         .chain(quantized.into_iter().map(|q| is_readable(q.dequantize())))
         .filter(|readable| !readable)
         .count();
 
-    let plain_bytes = arm.plain_bytes();
     Ok(Report {
         arm: args.arm.clone(),
         value: args.value,
         cleanup_every: args.cleanup_every,
         sites: arm.quantized.len(),
-        params: arm.quantized.iter().map(|[o, i]| o * i).sum(),
-        analytic_bytes: arm.quantized_bytes(packed_resident_bytes, args.value) + plain_bytes,
-        cuda_bytes: arm.quantized_bytes(cuda_resident_bytes, args.value) + plain_bytes,
+        params: arm.params(),
+        analytic_bytes: arm.resident_bytes(packed_resident_bytes, args.value),
+        cuda_bytes: arm.resident_bytes(cuda_resident_bytes, args.value),
         plain_bytes,
         baseline_mib,
         peak_mib,
@@ -497,6 +516,7 @@ fn measure(arm: &Arm, args: &Args, device: &Device) -> Result<Report> {
         tenants: tenants_before,
         tenants_after,
         unreadable,
+        missing_values: expected.abs_diff(kept as u64),
         device_warnings: DEVICE_WARNINGS.load(Ordering::Relaxed),
     })
 }
@@ -522,7 +542,7 @@ fn main() -> Result<()> {
     let device = gpu()?;
 
     let free = free_vram_mib().context("nvidia-smi gave no free memory; nothing to measure")?;
-    let needed = arm.bytes_needed(args.value).div_ceil(1 << 20);
+    let needed = mib(arm.bytes_needed(args.value));
     println!(
         "{}: needs at least {needed} MiB, {free} MiB free; other processes: {}",
         args.arm,
@@ -538,10 +558,11 @@ fn main() -> Result<()> {
     println!("{report}");
     ensure!(
         report.is_valid(),
-        "the device logged {} warning(s) and {} tensor(s) could not be read back; the figures \
-         above are not a measurement",
+        "the device logged {} warning(s), {} tensor(s) could not be read back and {} value(s) were \
+         not kept; the figures above are not a measurement",
         report.device_warnings,
-        report.unreadable
+        report.unreadable,
+        report.missing_values
     );
     Ok(())
 }
@@ -602,6 +623,31 @@ mod tests {
         assert_eq!(arm.plain_bytes(), PLAIN_VALUES * 4);
     }
 
+    /// MiB at int4 as data, at int4 on cuda and at int8 on cuda. Worked out apart
+    /// from this code, from the row rules in `quant.rs`'s docs.
+    #[test]
+    fn the_predicted_resident_base_of_each_arm() {
+        let predicted = |arm: &Arm| {
+            [
+                arm.resident_bytes(packed_resident_bytes, QuantValue::Q4S),
+                arm.resident_bytes(cuda_resident_bytes, QuantValue::Q4S),
+                arm.resident_bytes(cuda_resident_bytes, QuantValue::Q8S),
+            ]
+            .map(mib)
+        };
+        for (name, expected) in [
+            ("krea2", [7640, 8074, 14160]),
+            ("h3-all", [19740, 23380, 39741]),
+            ("h3-no-adaln", [11988, 13930, 23203]),
+            ("h3-pruned", [14704, 16563, 25445]),
+        ] {
+            assert_eq!(predicted(&build_arm(name).unwrap()), expected, "{name}");
+        }
+        let mut quantized_part = build_arm("h3-pruned").unwrap();
+        quantized_part.plain.clear();
+        assert_eq!(predicted(&quantized_part), [11485, 13344, 22225]);
+    }
+
     #[test]
     fn an_arm_needs_room_for_its_largest_f32_weight() {
         let arm = Arm {
@@ -656,31 +702,73 @@ mod tests {
         measure(&arm, &args, &cpu_device()).unwrap()
     }
 
+    /// Row bytes of the two weights as payload plus scales: 32 + 8 and 16 + 4 at
+    /// int4, 64 + 8 and 32 + 4 at int8. On cuda the 8 bytes of scales take 16.
+    /// The 160 f32 values are 640 bytes.
     #[test]
-    fn a_run_reads_every_tensor_back_and_is_valid() {
-        for value in [QuantValue::Q4S, QuantValue::Q8S] {
+    fn a_run_keeps_and_reads_back_the_whole_arm() {
+        for (value, analytic, cuda) in [
+            (QuantValue::Q4S, 8 * 40 + 4 * 20, 8 * 48 + 4 * 20),
+            (QuantValue::Q8S, 8 * 72 + 4 * 36, 8 * 80 + 4 * 36),
+        ] {
             let report = tiny_report(value);
+            assert_eq!((report.sites, report.params), (2, 640));
+            assert_eq!(report.analytic_bytes, analytic + 640);
+            assert_eq!(report.cuda_bytes, cuda + 640);
+            assert_eq!(report.plain_bytes, 640);
+            assert_eq!(report.missing_values, 0);
             assert_eq!(report.unreadable, 0);
             assert!(report.is_valid());
-            let line = report.to_string();
-            assert!(!line.contains('\n'));
-            assert!(
-                line.starts_with(&format!(
-                    "QUANT_FOOTPRINT_SUMMARY arm=tiny value=int{} sites=2 params=640 ",
-                    value.size_bits()
-                )),
-                "{line}"
-            );
-            assert!(line.ends_with("device_warnings=0 status=ok"), "{line}");
         }
     }
 
     #[test]
-    fn a_warning_or_an_unreadable_tensor_invalidates_the_run() {
-        for (device_warnings, unreadable) in [(1, 0), (0, 1)] {
+    fn the_summary_is_one_line_with_every_reading_under_its_name() {
+        let tenant = |name: &str| {
+            Some(Tenants(vec![Tenant {
+                name: name.into(),
+                mib: "7".into(),
+            }]))
+        };
+        let report = Report {
+            arm: "tiny".into(),
+            value: QuantValue::Q8S,
+            cleanup_every: 1,
+            sites: 2,
+            params: 3,
+            analytic_bytes: 4 << 20,
+            // Not a whole MiB, so it rounds up.
+            cuda_bytes: (4 << 20) + 1,
+            plain_bytes: 6 << 20,
+            baseline_mib: Some(7),
+            peak_mib: Some(8),
+            after_load_mib: Some(9),
+            after_reclaim_mib: None,
+            allocator_in_use_bytes: Some(11 << 20),
+            allocator_reserved_bytes: Some(12 << 20),
+            tenants: tenant("before"),
+            tenants_after: tenant("after"),
+            unreadable: 0,
+            missing_values: 0,
+            device_warnings: 0,
+        };
+        assert_eq!(
+            report.to_string(),
+            "QUANT_FOOTPRINT_SUMMARY arm=tiny value=int8 sites=2 params=3 analytic_mib=4 \
+             cuda_mib=5 plain_mib=6 cleanup_every=1 baseline_mib=7 peak_mib=8 after_load_mib=9 \
+             after_reclaim_mib=unavailable allocator_in_use_mib=11 allocator_reserved_mib=12 \
+             tenants=before:7 tenants_after=after:7 unreadable=0 missing_values=0 \
+             device_warnings=0 status=ok"
+        );
+    }
+
+    #[test]
+    fn a_warning_or_an_unreadable_or_missing_tensor_invalidates_the_run() {
+        for (device_warnings, unreadable, missing_values) in [(1, 0, 0), (0, 1, 0), (0, 0, 1)] {
             let report = Report {
                 device_warnings,
                 unreadable,
+                missing_values,
                 ..tiny_report(QuantValue::Q4S)
             };
             assert!(!report.is_valid());
