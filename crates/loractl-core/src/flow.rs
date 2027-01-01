@@ -11,7 +11,8 @@
 //!
 //! - **Time coordinate: `t = 0` is DATA, `t = 1` is NOISE** — the
 //!   SD3/diffusers/FLUX/kohya convention, and the *opposite* of the original
-//!   Lipman/Liu flow-matching papers. Do not mix the two.
+//!   Lipman/Liu flow-matching papers. Do not mix the two. MiniMax H3's model
+//!   time and target are reversed too; those live in [`crate::h3_flow`].
 //! - Interpolation (SD3 Eq. 13): `x_t = (1 − t)·x_0 + t·ε`, `ε ~ N(0, I)`.
 //! - Velocity / v-prediction target: `v = dx_t/dt = ε − x_0` (noise minus
 //!   data).
