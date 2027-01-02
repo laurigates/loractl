@@ -4,7 +4,9 @@
 //! random weights, two captions of 5 and 3 tokens), which the reference script
 //! also compares with ComfyUI's port. Regenerate with `just moss-dit-reference`.
 //!
-//! The real checkpoint is not covered: the released weights need a download.
+//! The released weights are covered by an opt-in test, since they need a
+//! download: `just moss-dit-real-reference <denoiser>`, then
+//! `just test-moss-dit-real`.
 
 mod common;
 
@@ -42,12 +44,16 @@ struct Golden(BTreeMap<String, (Vec<usize>, Vec<f32>)>);
 
 impl Golden {
     fn open() -> Self {
-        let bytes = std::fs::read(GOLDEN).expect("run `just moss-dit-reference`");
+        Self::read(GOLDEN)
+    }
+
+    fn read(path: &str) -> Self {
+        let bytes = std::fs::read(path).unwrap_or_else(|e| panic!("{path}: {e}"));
         let file = SafeTensors::deserialize(&bytes).unwrap();
         let tensors = file.tensors().into_iter().map(|(name, t)| {
             assert_eq!(t.dtype(), Dtype::F32, "{name}");
-            let values = t.data().chunks_exact(4);
-            let values = values.map(|b| f32::from_le_bytes(b.try_into().unwrap()));
+            let values = t.data().as_chunks::<4>().0.iter();
+            let values = values.map(|b| f32::from_le_bytes(*b));
             (name, (t.shape().to_vec(), values.collect()))
         });
         Self(tensors.collect())
@@ -144,7 +150,7 @@ fn load_error(checkpoint: &Checkpoint) -> String {
     let path = dir.0.join("model.safetensors");
     write_checkpoint(&path, checkpoint);
     let result = MossDit::load(MossDitConfig::tiny(), &path, &cpu_device());
-    format!("{:#}", result.err().expect("the load fails"))
+    format!("{:#}", result.expect_err("the load fails"))
 }
 
 /// Every adapter of the golden, at its sites.
@@ -582,4 +588,28 @@ fn both_layouts_load_quantized() {
         let floor = if value == QuantValue::Q8S { 0.999 } else { 0.9 };
         assert!(similarity > floor, "{value:?}: cosine {similarity}");
     }
+}
+
+/// The first blocks of a released checkpoint at their real widths.
+#[test]
+#[ignore = "needs released weights: `just moss-dit-real-reference <denoiser>`"]
+fn the_real_weights_match_upstream() {
+    let dir = Path::new("tests/fixtures/moss-dit-real");
+    let path = dir.join("golden.safetensors");
+    let g = Golden::read(path.to_str().unwrap());
+    let bytes = std::fs::read(&path).unwrap();
+    let (_, header) = SafeTensors::read_metadata(&bytes).unwrap();
+    let meta = header.metadata().clone().unwrap();
+    let layers = meta["layers"].parse().unwrap();
+    let lens: Vec<usize> = serde_json::from_str(&meta["text_lens"]).unwrap();
+
+    let device = cpu_device();
+    let config = MossDitConfig::moss_image_truncated(layers);
+    let model = MossDit::load(config, &dir.join("model.safetensors"), &device).unwrap();
+    let text = MossText::new(g.tensor("context", &device), lens).unwrap();
+    let output = model.forward(g.tensor("latent", &device), &text, g.values("sigma"));
+    let (got, want) = (flat(output), g.values("output"));
+    let peak = want.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+    assert_stage("output", &got, want, 1e-3 * peak);
+    assert!(cosine(&got, want) > 0.999_99);
 }
