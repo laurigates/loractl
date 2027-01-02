@@ -600,6 +600,18 @@ training-adapter-merge-reference:
 flow-reference:
     uv run reference/flow_reference.py > crates/loractl-core/tests/golden/flow_toy.json
 
+# Regenerate the MiniMax H3 flow-convention golden (#204) from diffusers' own
+# scheduler. Needs network: uv installs diffusers from a pinned git commit.
+[group('maintenance')]
+h3-flow-reference:
+    uv run reference/h3_flow_reference.py > crates/loractl-core/tests/golden/h3_flow.json
+
+# Regenerate the MiniMax H3 packed-sequence layout golden (#204) from diffusers'
+# own pipeline code. Needs network: uv installs diffusers from a pinned git commit.
+[group('maintenance')]
+h3-layout-reference:
+    uv run reference/h3_layout_reference.py > crates/loractl-core/tests/golden/h3_layout.json
+
 # Regenerate the checked-in tiny-GPT-2 parity fixture (weights + golden; torch via uv).
 [group('maintenance')]
 gpt2-tiny-reference:
@@ -646,6 +658,14 @@ qwen3vl-real-reference:
 [group('maintenance')]
 mmdit-reference:
     uv run reference/mmdit_reference.py --out crates/loractl-core/tests/fixtures
+
+# Regenerate the checked-in tiny MiniMax H3 denoiser fixtures (#204): the full
+# and the pruned AdaLN form, each with its golden. Installs diffusers at a
+# pinned commit and downloads its layout converter at the same commit; torch
+# via uv. No model weights are downloaded.
+[group('maintenance')]
+h3-dit-reference:
+    uv run reference/h3_dit_reference.py --out crates/loractl-core/tests/fixtures
 
 # Regenerate the checked-in Krea 2 sampler golden from the tiny MMDiT weights
 # (downloads krea-ai/krea-2's sampling.py at a pinned commit; torch via uv).
