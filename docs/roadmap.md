@@ -57,8 +57,7 @@ VAE, and text encoder were all greenfield in burn.
   `injectable_sites`); GPT-2's attach is re-expressed through it.
   `export_adapters` writes a kohya-ss `.safetensors` (transposed
   `lora_down`/`lora_up` + `.alpha` scalar) so a LoRA loads in ComfyUI/Krea,
-  proven offline against a golden. A `PeftDiffusers` format is reserved behind
-  the `AdapterNameMapper` seam. The Krea 2 export's key names are additionally
+  proven offline against a golden. The Krea 2 export's key names are additionally
   pinned against ComfyUI's *own* LoRA key map (`tests/krea2_lora_keys.rs`,
   golden from pinned upstream source) — a golden alone pins our convention, not
   the consumer's, which is the gap

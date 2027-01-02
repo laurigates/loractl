@@ -63,6 +63,11 @@ The rule for any outward-facing interop export:
   accepted, so the contract assertion can't pass vacuously, and kill-test it:
   sabotaging the mapper to identity must fail it (588/588 for #137 — the exact
   count the issue claimed the shipped export had, which the test reports as 0).
+  Where the consumer also accepts the un-renamed form, that test would pass
+  vacuously, so take the teeth from forms the consumer rejects: ComfyUI reads a
+  bare MiniMax H3 path, and `tests/h3_lora_keys.rs` kills a `transformer.`
+  prefix, the Krea 2 mapper and a kohya-flattened mapper instead (600/600
+  each) and pins the prefix in a test of its own.
 
 Same instinct as `diagnose-at-the-failure-point` and
 `verify-upstream-before-patching`: the authoritative source is the consumer's

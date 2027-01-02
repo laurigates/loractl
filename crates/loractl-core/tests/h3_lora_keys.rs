@@ -13,8 +13,8 @@
 //!
 //! **One difference from Krea 2.** ComfyUI also accepts the *bare* native path
 //! of an H3 weight, so an export that forgot the prefix passes the acceptance
-//! test. musubi-tuner converts only keys with the `diffusion_model.` prefix,
-//! which is why a separate test pins it.
+//! test. musubi-tuner converts only prefixed keys (`diffusion_model.` or
+//! `transformer.`), which is why a separate test pins the prefix.
 //!
 //! **What this file cannot show: the row order of the two fused weights.** The
 //! consumer reads the rows of `qkv_proj` as `[q; k; v]` and of `mlp.fc1` as

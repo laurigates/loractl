@@ -72,6 +72,8 @@ SWIGLU_LINES = [
     "gate, up = x.chunk(2, dim=-1)",
     "torch.nn.functional.silu(gate).mul_(up)",
 ]
+# The name the MLP passes has to reach that function.
+SWIGLU_MAP_LINE = '"swiglu": _swiglu_eager,'
 
 
 def fetch(template: str, commit: str, path: str) -> str:
@@ -138,6 +140,7 @@ def assert_row_order(model_src: str, ops_src: str) -> None:
         (extract(model_src, "Attention"), [QKV_LINE], "minimax Attention"),
         (extract(model_src, "MLP"), [FC1_LINE], "minimax MLP"),
         (extract(ops_src, "_swiglu_eager"), SWIGLU_LINES, "_swiglu_eager"),
+        (ops_src, [SWIGLU_MAP_LINE], "comfy/ops.py INPUT_ACT_EAGER"),
     ]:
         require_lines(block, lines, where, consequence)
 
