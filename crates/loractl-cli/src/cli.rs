@@ -2430,6 +2430,55 @@ mod tests {
         });
     }
 
+    /// #204: `dataset.clips` has no CLI flag, so the file and env layers are
+    /// its whole surface. Pins the default of every config without the key,
+    /// the YAML spellings (`off` must reach core as a string, not as YAML's
+    /// boolean), env over file, and the vocabulary in a typo's error.
+    #[test]
+    fn env_layer_reaches_dataset_clips() {
+        use loractl_core::config::ClipMode;
+        Jail::expect_with(|jail| {
+            jail.create_file("config.yaml", YAML)?;
+            let config = resolve_config(&cmd_for("config.yaml")).expect("resolve");
+            assert_eq!(config.dataset.clips, ClipMode::None);
+
+            for (text, mode) in [
+                ("snap", ClipMode::Snap),
+                ("exact", ClipMode::Exact),
+                ("none", ClipMode::None),
+                ("off", ClipMode::None),
+            ] {
+                jail.create_file(
+                    "clips.yaml",
+                    &format!(
+                        "steps: 10\n\
+                         model:\n  base: synthetic\n\
+                         dataset:\n  path: unused\n  clips: {text}\n\
+                         lora: {{}}\n"
+                    ),
+                )?;
+                let config = resolve_config(&cmd_for("clips.yaml")).expect("resolve");
+                assert_eq!(config.dataset.clips, mode, "clips: {text}");
+            }
+
+            jail.set_env("LORACTL_DATASET__CLIPS", "EXACT");
+            let config = resolve_config(&cmd_for("clips.yaml")).expect("resolve");
+            assert_eq!(
+                config.dataset.clips,
+                ClipMode::Exact,
+                "env beats the file for the same key"
+            );
+
+            jail.set_env("LORACTL_DATASET__CLIPS", "trim");
+            let err = resolve_config(&cmd_for("clips.yaml")).expect_err("typo must fail");
+            assert!(
+                format!("{err:#}").contains("none|snap|exact"),
+                "error should name the vocabulary: {err:#}"
+            );
+            Ok(())
+        });
+    }
+
     /// #220: the tag-dropout keys have no CLI flags either.
     #[test]
     fn env_layer_reaches_the_tag_dropout_keys() {

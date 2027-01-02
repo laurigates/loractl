@@ -32,9 +32,13 @@
 //! measurement window and look exactly like a residency regression.
 
 use burn::tensor::{Int, Tensor, TensorData};
+use loractl_core::config::ClipMode;
 use loractl_core::config::DatasetConfig;
 use loractl_core::cpu_device;
-use loractl_core::dataset::{PreparedDataset, plan_dataset, prepare_dataset};
+use loractl_core::dataset::{
+    Bucket, ClipReport, DatasetFamily, MAX_DECODE_WINDOW, PixelConvention, PreparedDataset,
+    decode_clip_for_bucket, plan_dataset, prepare_clip_dataset, prepare_dataset,
+};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -507,5 +511,212 @@ fn a_warm_encode_pass_allocates_no_decode_buffer() {
         warm < DECODED,
         "a warm pass allocated {warm} B — as much as a whole {DECODED} B decoded \
          buffer, so it is decoding images it will not use"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// #204 — a cold clip encode holds one clip, not the dataset.
+// ---------------------------------------------------------------------------
+
+/// Frames per clip in the clip tests: the shortest clip on H3's grid.
+const CLIP_FRAMES: usize = 22;
+/// The side of the clip frames, and the resolution they are bucketed at.
+const CLIP_SIDE: u32 = 64;
+/// One decoded clip: `[3, f, h, w]` f32, `3 · 22 · 64² · 4` bytes (1.03 MiB).
+/// Not the size [`SAFETENSORS_WRITE_BUFFER`] leaves out.
+const CLIP_DECODED: isize =
+    3 * CLIP_FRAMES as isize * (CLIP_SIDE as isize) * (CLIP_SIDE as isize) * 4;
+
+/// `count` frame directories of [`CLIP_FRAMES`] identical frames each.
+fn temp_clip_dataset(tag: &str, count: usize) -> PathBuf {
+    let dir = temp_dataset_sized(tag, 0, CLIP_SIDE);
+    for clip in 0..count {
+        let frames = dir.join(format!("clip{clip}"));
+        std::fs::create_dir(&frames).unwrap();
+        for frame in 1..=CLIP_FRAMES {
+            image::RgbImage::from_fn(CLIP_SIDE, CLIP_SIDE, |x, y| {
+                image::Rgb([(x % 256) as u8, (y % 256) as u8, frame as u8])
+            })
+            .save(frames.join(format!("{frame:04}.png")))
+            .unwrap();
+        }
+    }
+    dir
+}
+
+/// Run `prepare_clip_dataset` over `dir` inside `pool` with a fixed-size mock
+/// latent and return its peak host allocation and the entries it saw.
+fn peak_during_clip_prepare(pool: &rayon::ThreadPool, dir: &Path) -> (isize, usize) {
+    let config = DatasetConfig {
+        clips: ClipMode::Snap,
+        ..config_at(dir, CLIP_SIDE)
+    };
+    let mut entries = 0;
+    let baseline = arm_peak();
+    pool.install(|| {
+        let device = cpu_device();
+        prepare_clip_dataset(
+            &config,
+            &DatasetFamily::MINIMAX_H3,
+            "clip-prepass-v1",
+            &device,
+            |_| {
+                Ok(Tensor::from_data(
+                    TensorData::new(vec![0.5f32; 4 * 7 * 4 * 4], [1, 4, 7, 4, 4]),
+                    &cpu_device(),
+                ))
+            },
+            |_| mock_cond(8),
+            |report| {
+                if let ClipReport::Entry { .. } = report {
+                    entries += 1;
+                }
+            },
+        )
+        .expect("prepare clips");
+    });
+    (peak_above(baseline), entries)
+}
+
+/// Decoding a clip holds every one of its frames, because the encoder takes
+/// them as one tensor. What must not happen is holding several clips: a
+/// pre-pass window like the image path's would be 16 clips, and a 39-frame
+/// clip at 512 px is 123 MB.
+///
+/// Flatness is measured on one thread for the reason
+/// [`the_cold_encode_pre_pass_is_bounded_by_the_decode_window`] gives; the
+/// ceiling is checked on [`WINDOW`] threads, where it holds for every
+/// interleaving. Kill test: decoding every entry before the first encode
+/// fails both.
+#[test]
+fn a_cold_clip_encode_holds_one_clip_not_the_dataset() {
+    let _guard = MEASURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let cold = |pool: &rayon::ThreadPool, tag: &str, count: usize| {
+        let dir = temp_clip_dataset(tag, count);
+        let (peak, entries) = peak_during_clip_prepare(pool, &dir);
+        std::fs::remove_dir_all(&dir).ok();
+        assert_eq!(entries, count, "every clip was processed");
+        peak
+    };
+
+    let serial = pool_of(1);
+    let small = cold(&serial, "clip-prepass-small", 2);
+    let big = cold(&serial, "clip-prepass-big", 10);
+    // Anti-vacuity: a clip really was decoded into one buffer.
+    assert!(
+        small >= CLIP_DECODED,
+        "a cold pass should hold one {CLIP_DECODED} B decoded clip, saw {small} B"
+    );
+    assert!(
+        (big - small).abs() <= CLIP_DECODED / 2,
+        "peak moved {} B between 2 and 10 clips on one thread; the pass must hold one clip, \
+         not the dataset",
+        big - small
+    );
+
+    // One clip, plus the in-flight frame decodes: each holds its RGB8 source
+    // and the resized frame, a small fraction of the clip buffer here.
+    // Measured at 1.15–1.27 MB; two clips held at once are 2.2 MB.
+    let pool = fixed_pool();
+    let bound = CLIP_DECODED * 3 / 2;
+    for (label, count) in [("2 clips", 2), ("10 clips", 10)] {
+        let peak = cold(&pool, "clip-prepass-windowed", count);
+        assert!(
+            peak <= bound,
+            "{label}: peak host residency {peak} B exceeds {bound} B (one {CLIP_DECODED} B \
+             clip, plus slack)"
+        );
+    }
+}
+
+/// A warm clip pass reads headers and decodes no frame: it cannot allocate a
+/// clip buffer, discarded or not.
+#[test]
+fn a_warm_clip_pass_allocates_no_decode_buffer() {
+    let _guard = MEASURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let pool = fixed_pool();
+    let dir = temp_clip_dataset("clip-prepass-warm", 3);
+
+    let (cold, _) = peak_during_clip_prepare(&pool, &dir);
+    assert!(
+        cold >= CLIP_DECODED,
+        "the cold pass must decode: expected ≥ {CLIP_DECODED} B live, saw {cold} B"
+    );
+    let (warm, entries) = peak_during_clip_prepare(&pool, &dir);
+    std::fs::remove_dir_all(&dir).ok();
+    assert_eq!(entries, 3);
+    // Measured at ~0.1 MB: header reads, frame hashing and the plan's paths.
+    assert!(
+        warm < CLIP_DECODED / 4,
+        "a warm pass allocated {warm} B against a {CLIP_DECODED} B clip buffer, so it is \
+         decoding frames it will not use"
+    );
+}
+
+/// The frames of one clip decode at most `decode_window()` at a time, however
+/// many threads the pool has.
+///
+/// A clip's frames are one entry, so the entry window above does not bound
+/// them: without a cap a 64-core machine would hold 64 decoded sources. The
+/// cost of one in-flight decode is read off a one-frame run (its peak less
+/// the frame's buffer), and a pool of twice [`MAX_DECODE_WINDOW`] threads must
+/// stay within `MAX_DECODE_WINDOW` of them. Measured on 14 cores: 1.57 MB per
+/// decode, 18–20 MB capped, 35 MB with the cap removed.
+#[test]
+fn clip_frame_decodes_in_flight_are_capped_by_the_decode_window() {
+    let _guard = MEASURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    /// Large sources into a small box: the in-flight cost dominates the clip.
+    const SOURCE: u32 = 512;
+    const FRAMES: usize = 48;
+    let bucket = Bucket {
+        width: 32,
+        height: 32,
+    };
+    let frame_buffer = 3 * 32 * 32 * 4;
+    let clip_buffer = FRAMES as isize * frame_buffer;
+
+    // One frame, copied: what a frame shows does not matter here.
+    let dir = temp_dataset_sized("clip-in-flight", 0, SOURCE);
+    let first = dir.join("0000.png");
+    image::RgbImage::from_fn(SOURCE, SOURCE, |x, y| {
+        image::Rgb([(x % 256) as u8, (y % 256) as u8, 0])
+    })
+    .save(&first)
+    .unwrap();
+    let frames: Vec<PathBuf> = (0..FRAMES)
+        .map(|i| {
+            let path = dir.join(format!("{i:04}.png"));
+            if i > 0 {
+                std::fs::copy(&first, &path).unwrap();
+            }
+            path
+        })
+        .collect();
+    let peak = |threads: usize, frames: &[PathBuf]| {
+        let pool = pool_of(threads);
+        let baseline = arm_peak();
+        pool.install(|| {
+            std::hint::black_box(
+                decode_clip_for_bucket(frames, bucket, PixelConvention::SignedUnit)
+                    .expect("decode"),
+            );
+        });
+        peak_above(baseline)
+    };
+
+    let per_decode = peak(1, &frames[..1]) - frame_buffer;
+    // Anti-vacuity: a decode holds at least its RGB8 source.
+    assert!(
+        per_decode >= (SOURCE * SOURCE * 3) as isize,
+        "one in-flight decode should hold its {SOURCE}px source, saw {per_decode} B"
+    );
+    let wide = peak(2 * MAX_DECODE_WINDOW, &frames);
+    std::fs::remove_dir_all(&dir).ok();
+    let bound = clip_buffer + MAX_DECODE_WINDOW as isize * per_decode + per_decode / 2;
+    assert!(
+        wide <= bound,
+        "{} threads held {wide} B, above the {bound} B of {MAX_DECODE_WINDOW} in-flight \
+         decodes of {per_decode} B each",
+        2 * MAX_DECODE_WINDOW
     );
 }

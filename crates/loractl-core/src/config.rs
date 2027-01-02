@@ -543,6 +543,66 @@ impl<'de> Deserialize<'de> for BucketMode {
     }
 }
 
+/// Whether frame directories in the dataset folder train as clips, and what
+/// happens to a clip whose frame count is off the model's frame grid (#204).
+///
+/// A clip is a directory of numbered frame images beside its same-named
+/// `.txt` caption. Only a video model family reads them
+/// ([`crate::dataset::prepare_clip_dataset`]); the image pipeline refuses any
+/// value but [`None`](Self::None).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ClipMode {
+    /// Subdirectories of the dataset folder are not read: the default, and
+    /// what every config without the key does.
+    #[default]
+    None,
+    /// Every subdirectory is a clip. A frame count off the family's grid is
+    /// trimmed down to the nearest count on it, keeping the first frames, and
+    /// the trim is reported ([`crate::dataset::ClipReport::FramesSnapped`]).
+    Snap,
+    /// Every subdirectory is a clip, and a frame count off the grid is an
+    /// error naming the directory.
+    Exact,
+}
+
+// No CLI flag and no `clap::ValueEnum`, as for [`BucketMode`]: a property of
+// the dataset, set in YAML or through `LORACTL_DATASET__CLIPS`.
+impl FromStr for ClipMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.to_ascii_lowercase().as_str() {
+            "none" | "off" => Ok(Self::None),
+            "snap" => Ok(Self::Snap),
+            "exact" => Ok(Self::Exact),
+            other => Err(format!("unknown clips mode {other:?} (none|snap|exact)")),
+        }
+    }
+}
+
+impl std::fmt::Display for ClipMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::None => "none",
+            Self::Snap => "snap",
+            Self::Exact => "exact",
+        })
+    }
+}
+
+// Through `FromStr`, so YAML and env accept the same spellings; see
+// [`BackendKind`]'s `Deserialize`.
+impl<'de> Deserialize<'de> for ClipMode {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let s = String::deserialize(deserializer)?;
+        s.parse().map_err(serde::de::Error::custom)
+    }
+}
+
 /// Upper bound of [`DatasetConfig::caption_tag_dropout_variants`]. Far above any
 /// affordable cache; it keeps a typo from exhausting memory.
 const MAX_TAG_DROPOUT_VARIANTS: u32 = 1024;
@@ -681,6 +741,13 @@ pub struct DatasetConfig {
     /// Env override: `LORACTL_DATASET__CAPTION_KEEP_TAGS` (no CLI flag).
     #[serde(default = "defaults::caption_keep_tags")]
     pub caption_keep_tags: u32,
+
+    /// Whether frame directories train as clips, and the frame policy (#204).
+    /// Default [`ClipMode::None`]: subdirectories are not read.
+    ///
+    /// Env override: `LORACTL_DATASET__CLIPS` (no CLI flag).
+    #[serde(default)]
+    pub clips: ClipMode,
 }
 
 impl DatasetConfig {
@@ -737,6 +804,7 @@ impl Default for DatasetConfig {
             caption_tag_dropout_rate: 0.0,
             caption_tag_dropout_variants: defaults::caption_tag_dropout_variants(),
             caption_keep_tags: defaults::caption_keep_tags(),
+            clips: ClipMode::default(),
         }
     }
 }
@@ -1582,6 +1650,34 @@ mod tests {
         let mut listed = TrainConfig::TOP_LEVEL_KEYS.to_vec();
         listed.sort_unstable();
         assert_eq!(listed, fields);
+    }
+
+    /// `dataset.clips` takes its three spellings in any case, writes the
+    /// canonical one back, and names the vocabulary on a typo.
+    #[test]
+    fn clip_mode_parses_serializes_and_defaults_to_none() {
+        assert_eq!(DatasetConfig::default().clips, ClipMode::None);
+        for (text, mode) in [
+            ("none", ClipMode::None),
+            ("off", ClipMode::None),
+            ("snap", ClipMode::Snap),
+            ("SNAP", ClipMode::Snap),
+            ("exact", ClipMode::Exact),
+        ] {
+            assert_eq!(text.parse::<ClipMode>(), Ok(mode), "{text}");
+        }
+        for mode in [ClipMode::None, ClipMode::Snap, ClipMode::Exact] {
+            let written = serde_json::to_value(mode).unwrap();
+            assert_eq!(written, mode.to_string());
+            assert_eq!(serde_json::from_value::<ClipMode>(written).unwrap(), mode);
+        }
+        let err = "trim".parse::<ClipMode>().unwrap_err();
+        assert!(err.contains("none|snap|exact"), "{err}");
+
+        let doc = r#"{"model": {"base": "synthetic"}, "lora": {},
+            "dataset": {"path": "", "clips": "exact"}}"#;
+        let config: TrainConfig = serde_json::from_str(doc).unwrap();
+        assert_eq!(config.dataset.clips, ClipMode::Exact);
     }
 
     /// Each malformed value is refused with a message naming its key.

@@ -40,15 +40,16 @@ fn normals(domain: u64, seed: u64, step: u64, row: usize, len: usize) -> Vec<f32
         .collect()
 }
 
-/// The timesteps `t`, `[b]`, and the noise `ε`, `[b, z, h, w]`, of one training
-/// step on a batch of latents. `flow` carries the shift resolved for the batch.
-pub(crate) fn step_draws(
+/// The timesteps `t`, `[b]`, and the noise `ε`, in the latents' shape, of one
+/// training step on a batch of latents: `[b, z, h, w]` for images,
+/// `[b, z, t, h, w]` for clips. `flow` carries the shift resolved for the batch.
+pub(crate) fn step_draws<const D: usize>(
     seed: u64,
     step: u64,
-    latents: [usize; 4],
+    latents: [usize; D],
     flow: FlowConfig,
     device: &Device,
-) -> (Tensor<1>, Tensor<4>) {
+) -> (Tensor<1>, Tensor<D>) {
     let u = timestep_normals(seed, step, latents[0], device);
     (
         logit_to_t(u, flow),
@@ -71,11 +72,17 @@ fn timestep_normals(seed: u64, step: u64, batch: usize, device: &Device) -> Tens
     Tensor::from_data(TensorData::new(values, [batch]), device)
 }
 
-/// The standard-normal noise `ε` for a batch of latents, `[b, z, h, w]`.
-fn latent_noise(seed: u64, step: u64, shape: [usize; 4], device: &Device) -> Tensor<4> {
-    let [batch, z, h, w] = shape;
-    let values = (0..batch)
-        .flat_map(|row| normals(NOISE_DOMAIN, seed, step, row, z * h * w))
+/// The standard-normal noise `ε` for a batch of latents of any rank: axis 0 is
+/// the batch, and row `i` is row `i`'s stream laid out over the other axes.
+fn latent_noise<const D: usize>(
+    seed: u64,
+    step: u64,
+    shape: [usize; D],
+    device: &Device,
+) -> Tensor<D> {
+    let row_len: usize = shape[1..].iter().product();
+    let values = (0..shape[0])
+        .flat_map(|row| normals(NOISE_DOMAIN, seed, step, row, row_len))
         .collect::<Vec<f32>>();
     Tensor::from_data(TensorData::new(values, shape), device)
 }
@@ -149,6 +156,27 @@ mod tests {
             assert!(all_differ(&t, &other_t), "{t:?} {other_t:?}");
             assert!(all_differ(&eps, &other_eps), "{eps:?} {other_eps:?}");
         }
+    }
+
+    /// A clip latent `[b, z, t, h, w]` draws the same row stream an image
+    /// latent of as many elements does, so the frame axis adds no new key.
+    #[test]
+    fn clip_noise_is_the_row_stream_over_five_axes() {
+        let device = cpu_device();
+        let (t, eps) = step_draws(42, 7, [2, 3, 4, 2, 2], FlowConfig::default(), &device);
+        assert_eq!(t.dims(), [2]);
+        assert_eq!(eps.dims(), [2, 3, 4, 2, 2]);
+        let eps = eps.into_data().try_to_vec::<f32>().unwrap();
+        assert_eq!(eps[..48], normals(NOISE_DOMAIN, 42, 7, 0, 48));
+        assert_eq!(eps[48..], normals(NOISE_DOMAIN, 42, 7, 1, 48));
+
+        let image = latent_noise(42, 7, [2, 12, 2, 2], &device);
+        assert_eq!(image.into_data().try_to_vec::<f32>().unwrap(), eps);
+        let (image_t, _) = step_draws(42, 7, [2, 12, 2, 2], FlowConfig::default(), &device);
+        assert_eq!(
+            image_t.into_data().try_to_vec::<f32>().unwrap(),
+            t.into_data().try_to_vec::<f32>().unwrap()
+        );
     }
 
     /// Row `i` of the batch is row `i`'s own stream, whatever the batch size.

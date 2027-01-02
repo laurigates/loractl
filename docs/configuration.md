@@ -25,7 +25,8 @@ loractl train path/to/my-images
   the config.
 - **Do not write output into the image folder itself.** Preview images would be
   trained on by the next run. A subfolder is fine, because subfolders are not
-  scanned.
+  scanned — unless [`dataset.clips`](#clips) is set, which reads every
+  subfolder as a clip.
 
 ## Dataset
 
@@ -47,6 +48,8 @@ dataset:
   # caption_tag_dropout_rate: 0.2   # (#220) chance per tag — default 0 (off)
   # caption_tag_dropout_variants: 4 # cached tag subsets per caption
   # caption_keep_tags: 1            # leading tags that never drop
+  # clips: none              # (#204) none | snap | exact — subfolders of
+  #                          # frames as clips; video models only, see "Clips"
 ```
 
 - **Any size and aspect ratio is accepted — no pre-processing needed.** Each
@@ -216,6 +219,54 @@ Two consequences worth planning for:
   the expensive half — the text encoder is keyed on caption identity, not
   geometry. Flipping `no_upscale` re-encodes only the images it actually
   affects.
+
+### Clips
+
+`clips` makes the subfolders of the dataset folder train as clips. Only a video
+model reads them: MiniMax H3 (#204), whose trainer has not landed. With a Krea 2
+model any value but `none` is refused, because that pipeline does not read
+subfolders. YAML + env only (`LORACTL_DATASET__CLIPS`).
+
+| `clips` | Subfolders | A frame count off the model's grid |
+|---|---|---|
+| `none` (default) | not read | — |
+| `snap` | each one is a clip | trimmed down to the grid, keeping the first frames, with a warning that counts the trimmed clips and names the first three |
+| `exact` | each one is a clip | an error naming the folder |
+
+A clip is a folder of numbered frames with its caption beside it. An image file
+in the dataset folder is a one-frame example, as before.
+
+```text
+my-clips/
+  walk/0001.png … 0039.png
+  walk.txt
+  portrait.png
+  portrait.txt
+```
+
+- **Frames** are `.png`, `.jpg` or `.jpeg` files whose name ends in the frame
+  number (`0001.png`, `frame_0001.png`). They are ordered by that number. The
+  numbers must run without a gap, under one name prefix, and the frames must
+  be one size; anything else in the folder is an error naming the file. Hidden
+  files and hidden folders are skipped. Video files are not decoded: extract
+  the frames first, for example
+  `mkdir walk && ffmpeg -i walk.mp4 -vf fps=24 walk/%04d.png`.
+- **Frame rate.** MiniMax H3 works at a fixed 24 frames per second, and a folder
+  of frames does not record a rate. The frames are taken to be 24 fps, and
+  loractl cannot check this: frames extracted at 60 fps train as slow motion.
+- **Frame counts.** MiniMax H3 encodes one frame, or `17n + 5` frames (22, 39,
+  56, …). Under `snap` a 45-frame clip trains on its first 39 and the other six
+  are not encoded. A clip of 2 to 21 frames is an error under either setting.
+- **`resolution` must be a multiple of 32** for MiniMax H3 (16 for Krea 2).
+- **`caption_dropout_rate` and `caption_tag_dropout_rate` must be 0** for a
+  clip dataset.
+- **Keep output out of the dataset folder** while `clips` is set: an output
+  subfolder would be read as a clip and refused.
+- **The cache** holds one latent per clip, keyed by the folder name, the frames
+  it trained on and their count. Editing a frame past the trained count
+  re-encodes nothing. `loractl cache prune` keeps the entries of current clips.
+  In a folder without images it runs only when the cache holds a latent of one
+  of the clips, and is an error otherwise.
 
 Latents and conditioning are encoded once and cached under
 `<dataset>/.loractl-cache/`, keyed by file name, **content**, bucket shape, and
