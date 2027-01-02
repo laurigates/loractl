@@ -1,0 +1,72 @@
+# A MOSS-Image LoRA run on the files of a ComfyUI install. The adapter loads in
+# ComfyUI's MOSS-Image workflow with the ordinary LoRA loader.
+#
+# `base` is the root that the relative paths below join onto. To train from a
+# download of OpenMOSS-Team/MOSS-Image-Base instead, set `base` to that folder
+# and delete denoiser, text_encoder and vae: loractl then reads transformer/,
+# text_encoder/, tokenizer/ and vae/ in it.
+
+task: flow-matching
+
+model:
+  base: /home/you/ComfyUI/models    # your ComfyUI models/ root
+  variant: moss-image               # Base and SFT have the same architecture
+  # bf16, f16, f32 and scaled-fp8 files load. ComfyUI's int8 files
+  # (`*_int8_convrot*`) are refused: get the bf16 ones and set `compute.quant`
+  # below.
+  #   Comfy-Org/MOSS-Image: diffusion_models/moss_image_base_bf16.safetensors
+  #   Comfy-Org/Qwen3.5:    text_encoders/qwen3.5_9b_bf16.safetensors
+  denoiser:     diffusion_models/moss_image_base_bf16.safetensors
+  text_encoder: text_encoders/qwen3.5_9b_bf16.safetensors
+  vae:          vae/flux2-vae.safetensors     # flux2-vae_small works as well
+  # tokenizer: omitted, because ComfyUI has no tokenizer file. loractl fetches
+  #            MOSS-Image's own once (20 MB, SHA-256 pinned, cached under
+  #            HF_HOME). Any other tokenizer is refused.
+
+dataset:
+  path: /path/to/dataset            # images + same-named .txt captions. For
+                                    # `loractl train` only, delete this line to
+                                    # use the folder this file is in
+  resolution: 512                   # multiple of 16. Nothing has been measured
+                                    # for this model yet: run
+                                    # `just step-probe <this file> --steps 3`
+                                    # first, and again after raising it
+  batch_size: 1
+
+lora:
+  rank: 16
+  alpha: 16.0
+  targets:
+    # Every projection of the 42 blocks, as ai-toolkit and KohakuMossTrainer
+    # train. `text_embedder\.` would add the text refiner.
+    - pattern: '^layers\.\d+\.proj\.'
+
+optim:
+  lr: 1.0e-4
+
+steps: 1000
+seed: 42
+
+output:
+  dir: output/moss-image-lora
+  name: moss-image-lora
+  checkpoint_every: 250
+  # sample_every stays 0: preview images are not supported for MOSS-Image.
+
+# cuda trains in f32 only. The 5.1B model then takes 20 GB before anything is
+# trained, so a 24 GB card needs the frozen base quantized. int4 halves the base
+# again at a larger rounding error.
+compute:
+  backend: cuda
+  precision: f32
+  quant: int8
+  grad_checkpointing: true          # needs lora.dropout 0
+
+# Timesteps: what this file leaves out takes MOSS-Image's own values, a
+# logit-normal(1.09, 0.95) without a shift. That is the last training stage of
+# the technical report and KohakuMossTrainer's default, without their cutoff and
+# 1% uniform share.
+# flow:
+#   logit_mean: 1.09
+#   logit_std: 0.95
+#   shift: 1.0
