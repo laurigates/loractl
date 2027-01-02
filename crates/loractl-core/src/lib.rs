@@ -18,6 +18,8 @@
 //! - [`flow`] — the rectified-flow (flow-matching) objective's math: the
 //!   data↔noise interpolation, the v-prediction target, and the logit-normal
 //!   + shift timestep sampler (milestone 8).
+//! - [`h3_layout`] — MiniMax H3's packed `[text | audio | video]` sequence: row
+//!   order, modality tags, per-row times and rotary positions (#204).
 //! - [`QwenVae`] — the Qwen-Image latent VAE (Krea 2's autoencoder): images
 //!   ↔ normalized f8/16-channel latents, with encode/decode parity vs.
 //!   diffusers (milestone 9).
@@ -85,6 +87,7 @@ pub mod export;
 pub mod flow;
 pub mod fp8;
 pub mod gpt2;
+pub mod h3_layout;
 pub mod hf;
 pub mod history;
 pub mod image_sample;
