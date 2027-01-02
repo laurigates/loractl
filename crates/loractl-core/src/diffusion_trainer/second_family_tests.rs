@@ -299,6 +299,8 @@ impl Bundle {
             .unwrap();
             std::fs::write(dataset.join(format!("{i}.txt")), caption).unwrap();
         }
+        // The toy encoder opens no file, but the trainer looks for it.
+        std::fs::write(root.join("vae.safetensors"), []).unwrap();
         let shards = root.join("text_encoder");
         std::fs::create_dir_all(&shards).unwrap();
         std::fs::write(shards.join("a.safetensors"), [0; 1024]).unwrap();
@@ -335,6 +337,7 @@ impl Bundle {
             model: ModelConfig {
                 base: self.0.to_string_lossy().into_owned(),
                 variant: ModelVariant::TinyKrea2,
+                vae: Some("vae.safetensors".into()),
                 ..Default::default()
             },
             lora: LoraConfig {

@@ -2211,6 +2211,21 @@ pub(crate) fn prepare_with(
     })
 }
 
+/// Whether [`prepare_with`] would have to encode an image of `config`. Reads
+/// the image files up to the first whose latent is not in the cache.
+pub(crate) fn any_latent_missing(config: &DatasetConfig, fingerprint: &str) -> Result<bool> {
+    let mut buckets = bucket_set(config)?;
+    let entries = scan_dataset(&config.path, &mut buckets, config.no_upscale)?;
+    let cache = DatasetCache::new(&config.path, fingerprint)?;
+    for entry in &entries {
+        let bucket = buckets[entry.bucket];
+        if !entry_paths(entry, bucket, &cache)?.latent.is_file() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// The captions [`prepare_with`] would have to encode, so that an encoder can
 /// take many in one call.
 pub(crate) struct MissingCaptions {

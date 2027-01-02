@@ -477,3 +477,134 @@ fn unsupported_settings_are_refused() {
     );
     assert!(!dir.0.join("out").exists());
 }
+
+fn warnings_before_work(config: &TrainConfig) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let mut working = false;
+    let _ = DiffusionTrainer.train(config, &mut |event| match event {
+        TrainEvent::Warning { message } if !working => warnings.push(message),
+        TrainEvent::Phase { .. } => working = true,
+        _ => {}
+    });
+    warnings
+}
+
+/// `blocks\.` is the usual Krea 2 pattern. Here it matches the text refiner's
+/// blocks alone.
+#[test]
+fn targets_that_miss_every_block_are_warned_about_and_still_train() {
+    let _lock = lock();
+    let dir = TempDir::new("targets");
+    let mut config = config(&dir, "out", 1);
+    let mut warned = |variant, pattern: &str| {
+        config.model.variant = variant;
+        config.lora.targets[0].pattern = pattern.into();
+        let mut warnings = warnings_before_work(&config);
+        warnings.retain(|w| w.contains("lora.targets"));
+        warnings
+    };
+    let [warning] = &warned(ModelVariant::MossImage, r"blocks\.")[..] else {
+        panic!("one warning");
+    };
+    for part in ["10 of MOSS-Image's 263", DEFAULT_TARGETS, "text_embedder"] {
+        assert!(warning.contains(part), "{warning}");
+    }
+    for pattern in [DEFAULT_TARGETS, r"^layers\.41\.", r"proj"] {
+        assert_eq!(warned(ModelVariant::MossImage, pattern), [""; 0]);
+    }
+    assert_eq!(warned(ModelVariant::Krea2, r"blocks\.27\."), [""; 0]);
+
+    dataset(&dir);
+    config.model.variant = ModelVariant::TinyMossImage;
+    config.lora.targets[0].pattern = r"blocks\.".into();
+    let (_, adapter) = train(&config);
+    let names = tensors(&adapter);
+    assert!(!names.is_empty());
+    for name in names.keys() {
+        assert!(name.contains("text_embedder"), "{name}");
+    }
+}
+
+/// A copy of a checkpoint folder without its last shard, and that shard's name.
+fn without_last_shard(from: &Path, to: &Path) -> String {
+    std::fs::create_dir_all(to).unwrap();
+    let mut shards = Vec::new();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_name().unwrap().to_str().unwrap().to_string();
+        std::fs::copy(&path, to.join(&name)).unwrap();
+        if name.contains("-of-") {
+            shards.push(name);
+        }
+    }
+    shards.sort();
+    let last = shards.pop().unwrap();
+    assert!(!shards.is_empty());
+    std::fs::remove_file(to.join(&last)).unwrap();
+    last
+}
+
+#[test]
+fn a_missing_denoiser_shard_is_reported_first() {
+    let dir = TempDir::new("denoiser-shard");
+    let mut config = config(&dir, "out", 1);
+    let folder = dir.0.join("transformer");
+    let missing = without_last_shard(&fixture("tiny-moss-image/transformer"), &folder);
+    config.model.denoiser = Some(folder);
+    // No dataset exists, so getting as far as the encode would say so.
+    let text = refusal(&config);
+    assert!(text.contains(&missing), "{text}");
+    assert!(!dir.0.join("out").exists());
+}
+
+fn cached(images: &Path, kind: &str) -> usize {
+    let Ok(entries) = std::fs::read_dir(images.join(".loractl-cache")) else {
+        return 0;
+    };
+    entries
+        .filter(|e| {
+            let name = e.as_ref().unwrap().file_name();
+            name.to_str()
+                .unwrap()
+                .ends_with(&format!(".{kind}.safetensors"))
+        })
+        .count()
+}
+
+/// The caption encode is the long part of a cold run, so a file that the run
+/// needs after it is looked for before.
+#[test]
+fn missing_encoder_files_are_reported_before_the_caption_encode() {
+    let _lock = lock();
+    let dir = TempDir::new("encoder-files");
+    let images = dataset(&dir);
+    let whole = config(&dir, "out", 1);
+
+    let mut no_vae = whole.clone();
+    no_vae.model.vae = Some(dir.0.join("gone-vae.safetensors"));
+    let text = refusal(&no_vae);
+    assert!(text.contains("gone-vae.safetensors"), "{text}");
+    assert!(text.contains("model.vae"), "{text}");
+    assert_eq!(cached(&images, "cond"), 0, "captions were encoded");
+
+    let mut no_shard = whole.clone();
+    let folder = dir.0.join("text_encoder");
+    let missing = without_last_shard(&fixture("tiny-qwen35/text_encoder"), &folder);
+    no_shard.model.text_encoder = Some(folder);
+    let text = refusal(&no_shard);
+    assert!(text.contains(&missing), "{text}");
+    assert_eq!(cached(&images, "cond"), 0, "captions were encoded");
+
+    // With every latent cached, a new caption needs no VAE.
+    train(&whole);
+    std::fs::write(images.join("sky.txt"), "another sky").unwrap();
+    train(&no_vae);
+    assert_eq!(cached(&images, "cond"), 5);
+
+    // One image more does.
+    std::fs::copy(images.join("sky.png"), images.join("new.png")).unwrap();
+    std::fs::write(images.join("new.txt"), "a new sky").unwrap();
+    let text = refusal(&no_vae);
+    assert!(text.contains("gone-vae.safetensors"), "{text}");
+    assert_eq!(cached(&images, "cond"), 5, "captions were encoded");
+}

@@ -121,7 +121,7 @@ impl WeightFile {
 
 /// The safetensors files of the checkpoint at `path`: the file itself, the
 /// shards an `*.index.json` names, or what a folder in the HF layout holds under
-/// the file name `stem`.
+/// the file name `stem`. Every shard an index names has to exist.
 pub(crate) fn checkpoint_files(path: &Path, stem: &str) -> Result<Vec<PathBuf>> {
     let index = if path.is_dir() {
         let index = path.join(format!("{stem}.safetensors.index.json"));
@@ -158,7 +158,13 @@ pub(crate) fn checkpoint_files(path: &Path, stem: &str) -> Result<Vec<PathBuf>> 
                 Path::new(&shard).file_name() == Some(shard.as_ref()),
                 "the shard index {shown} names '{shard}', which is not a plain file name"
             );
-            Ok(index.with_file_name(shard))
+            let file = index.with_file_name(&shard);
+            ensure!(
+                file.is_file(),
+                "the shard index {shown} names '{shard}', but there is no file at {}",
+                file.display()
+            );
+            Ok(file)
         })
         .collect()
 }

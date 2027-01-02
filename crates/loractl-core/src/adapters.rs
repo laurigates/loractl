@@ -30,6 +30,7 @@
 //! CLI — it is pure `Module` + functions.
 
 use crate::config::{LoraConfig, TargetSpec};
+use crate::family::FamilyInfo;
 use crate::lora::LoraDelta;
 use anyhow::{Context, Result, bail};
 use burn::module::Module;
@@ -138,6 +139,36 @@ pub fn validate_targets(sites: &[LoraSite], cfg: &LoraConfig) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// A warning for when `cfg.targets` match sites of `family`'s denoiser and none
+/// of them is in its blocks, where nearly all of its weights are.
+pub(crate) fn missed_blocks_warning(
+    family: &FamilyInfo,
+    sites: &[LoraSite],
+    cfg: &LoraConfig,
+) -> Result<Option<String>> {
+    let compiled = compile_targets(cfg)?;
+    let matched: Vec<&LoraSite> = sites
+        .iter()
+        .filter(|site| compiled.iter().any(|(re, _)| re.is_match(&site.path)))
+        .collect();
+    let blocks = Regex::new(family.block_targets)?;
+    let Some(first) = matched.first() else {
+        return Ok(None);
+    };
+    if matched.iter().any(|site| blocks.is_match(&site.path)) {
+        return Ok(None);
+    }
+    Ok(Some(format!(
+        "lora.targets match {} of {}'s {} injectable sites and none in its blocks, so the blocks \
+         will not train (the first match is {}); the pattern for every block is '{}'",
+        matched.len(),
+        family.name,
+        sites.len(),
+        first.path,
+        family.block_targets
+    )))
 }
 
 /// Build the adapter set for a base model from its injectable `sites` and the

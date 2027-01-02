@@ -78,14 +78,14 @@
 //! two-armed factory on `model.base`).
 
 use crate::adamw::lora_adamw;
-use crate::adapters::{LoraAdapters, build_adapters, validate_targets};
+use crate::adapters::{LoraAdapters, build_adapters, missed_blocks_warning, validate_targets};
 use crate::compute::cpu_device;
 use crate::config::{
     BackendKind, ComputeConfig, ModelConfig, ModelVariant, Precision, Quant, TaskKind, TrainConfig,
 };
 use crate::dataset::{
-    MissingCaptions, SampleConditioning, TagDropoutCost, plan_for_step, plan_with, prepare_with,
-    reachable_tag_variants, tag_dropout_cost,
+    MissingCaptions, SampleConditioning, TagDropoutCost, any_latent_missing, plan_for_step,
+    plan_with, prepare_with, reachable_tag_variants, tag_dropout_cost,
 };
 use crate::device_watch::{DeviceFailure, DeviceWatch, explain};
 use crate::event::{PhaseCounters, PhaseName, TrainEvent};
@@ -413,8 +413,17 @@ impl DiffusionTrainer {
         };
         let newer_note = crate::resume::refuse_newer_checkpoint(config, plan.as_ref())?;
 
+        let variant = config.model.variant;
+        let targets_note = missed_blocks_warning(
+            &FamilyInfo::of(variant),
+            &injectable_sites(variant),
+            &config.lora,
+        )?;
+
         // The same check runs again where each file is loaded, which is after
-        // the dataset encode. A missing file is left to that load to report.
+        // the dataset encode. A denoiser or training adapter that is not there
+        // at all is left to that load to report; a denoiser with a shard missing
+        // is refused here.
         let base = PathBuf::from(&config.model.base);
         let denoiser = denoiser_path(&config.model, &base);
         let denoiser = match denoiser.exists() {
@@ -422,12 +431,12 @@ impl DiffusionTrainer {
             false => Vec::new(),
         };
         let adapter = training_adapter_path(&config.model, &base)
-            .map(|path| (path, WeightFile::TrainingAdapter));
+            .map(|path| (path, WeightFile::TrainingAdapter))
+            .filter(|(path, _)| path.is_file());
         for (path, kind) in denoiser
             .into_iter()
             .map(|path| (path, WeightFile::Denoiser))
             .chain(adapter)
-            .filter(|(path, _)| path.is_file())
         {
             crate::fp8::refuse_integer_weights(&path, kind)?;
         }
@@ -441,7 +450,8 @@ impl DiffusionTrainer {
         sink(TrainEvent::Started {
             total_steps: config.steps.max(1),
         });
-        for message in [resume_note, newer_note].into_iter().flatten() {
+        let notes = [resume_note, newer_note, targets_note];
+        for message in notes.into_iter().flatten() {
             sink(TrainEvent::Warning { message });
         }
         std::fs::create_dir_all(&config.output.dir)
@@ -561,6 +571,15 @@ fn encode_with<F: ModelFamily>(
         let missing = MissingCaptions::find(&config.dataset, fingerprint)?;
         together = missing.len();
         if together > 0 {
+            // The images come after the captions, which can take hours.
+            let vae = vae_path(&config.model, Path::new(&config.model.base));
+            if !vae.is_file() && any_latent_missing(&config.dataset, fingerprint)? {
+                bail!(
+                    "the dataset has images to encode, which needs the VAE, and there is no file \
+                     at {}; set model.vae",
+                    vae.display()
+                );
+            }
             run.phase(
                 PhaseName::Encode,
                 format!("encoding {together} captions together"),

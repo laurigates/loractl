@@ -77,8 +77,8 @@ pub struct FamilyInfo {
     pub base_model_version: &'static str,
     /// The key layout of the adapter file.
     pub export_format: ExportFormat,
-    /// A `lora.targets` pattern that matches every projection of the denoiser's
-    /// blocks, as messages suggest it.
+    /// A `lora.targets` pattern that matches every injectable site in the
+    /// denoiser's blocks and no other, as messages suggest it.
     pub block_targets: &'static str,
     /// The `flow` values a config file gets for the fields it leaves out.
     pub flow: FlowConfig,
@@ -341,5 +341,32 @@ pub trait Denoiser: Module {
             x = self.block(index, x, &context, adapters);
         }
         self.head(x, &context)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn in_a_block<F: ModelFamily>(_: &F, path: &str) -> bool {
+        (0..100).any(|i| path.starts_with(&format!("{}.", F::Denoiser::block_path(i))))
+    }
+
+    /// The warning about targets that miss the blocks relies on it.
+    #[test]
+    fn block_targets_match_the_sites_in_blocks_and_no_others() {
+        for variant in [
+            ModelVariant::Krea2,
+            ModelVariant::Krea2Turbo,
+            ModelVariant::TinyKrea2,
+            ModelVariant::MossImage,
+            ModelVariant::TinyMossImage,
+        ] {
+            let pattern = regex::Regex::new(FamilyInfo::of(variant).block_targets).unwrap();
+            for site in injectable_sites(variant) {
+                let inside = with_family!(variant, |family| in_a_block(family, &site.path));
+                assert_eq!(pattern.is_match(&site.path), inside, "{}", site.path);
+            }
+        }
     }
 }
