@@ -1,5 +1,17 @@
 # Changelog
 
+## [2.4.0](https://github.com/laurigates/loractl/compare/v2.3.0...v2.4.0) (2027-01-01)
+
+
+### Features
+
+* **cli:** train from a dataset folder and caption it first ([#329](https://github.com/laurigates/loractl/issues/329)) ([e2a8f8d](https://github.com/laurigates/loractl/commit/e2a8f8d8fcf646a766da32976639783468e13f82))
+
+
+### Performance Improvements
+
+* **core:** dequantize scaled-fp8 weights on all cores ([#324](https://github.com/laurigates/loractl/issues/324)) ([02b8cf1](https://github.com/laurigates/loractl/commit/02b8cf14472b16aac062ecba2f3bfeb7caca1630))
+
 ## [2.3.0](https://github.com/laurigates/loractl/compare/v2.2.0...v2.3.0) (2026-12-31)
 
 
