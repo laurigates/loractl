@@ -49,6 +49,7 @@ jobs:
   # so the shared burn tree compiles once under a single rust-cache — a matrix
   # would rebuild burn once per feature. No GPU is needed to lint. Commands mirror
   # the justfile recipes `lint-mnist`, `lint-gpt2-real`, `lint-vae-real`,
+  # `lint-flux2-vae-real`,
   # `lint-qwen3vl-real`, `lint-mmdit-real`, `lint-wgpu`, `lint-metal`, `lint-cuda`,
   # `lint-flex`, `lint-plot` (CI parity).
   feature-lints:
@@ -67,6 +68,8 @@ jobs:
         run: cargo clippy -p loractl-core --all-targets --features gpt2-real -- -D warnings
       - name: clippy (qwen-vae-real)
         run: cargo clippy -p loractl-core --all-targets --features qwen-vae-real -- -D warnings
+      - name: clippy (flux2-vae-real)
+        run: cargo clippy -p loractl-core --all-targets --features flux2-vae-real -- -D warnings
       - name: clippy (qwen3vl-real)
         run: cargo clippy -p loractl-core --all-targets --features qwen3vl-real -- -D warnings
       - name: clippy (mmdit-real)
