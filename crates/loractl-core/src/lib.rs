@@ -29,6 +29,8 @@
 //!   trunk projections (milestone 11).
 //! - [`MossDit`] — the MOSS-Image denoiser, with parity vs the official model
 //!   and LoRA sites on its blocks and its text refiner (#236).
+//! - [`qwen35`]/[`moss_cond`] — MOSS-Image's caption conditioner: the Qwen3.5
+//!   hybrid text trunk, encoded one decoder layer at a time (#236).
 //! - [`dataset`] — the image dataset pipeline: kohya-style folder scanning,
 //!   aspect-ratio bucketing, and one-time latent/conditioning caching
 //!   (milestone 12).
@@ -100,9 +102,11 @@ mod loss_scale;
 pub mod metadata;
 pub mod mmdit;
 pub mod model;
+pub mod moss_cond;
 pub mod moss_dit;
 pub mod probe;
 pub mod quant;
+pub mod qwen35;
 pub mod qwen3vl;
 pub mod qwen_vae;
 pub mod resume;
