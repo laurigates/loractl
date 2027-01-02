@@ -1,0 +1,42 @@
+# The tiny MOSS-Image fixture on ndarray: what `step_probe` and `bench_step` do
+# with a MOSS-Image config, without a GPU or weights. Run via
+# `just moss-probe-offline`, which stages the dataset. The numbers say nothing
+# about the real model.
+
+task: flow-matching
+
+model:
+  base: crates/loractl-core/tests/fixtures
+  variant: tiny-moss-image
+  denoiser: tiny-moss-image/transformer
+  text_encoder: tiny-qwen35/text_encoder
+  tokenizer: tiny-qwen35/tokenizer/tokenizer.json
+  vae: tiny-flux2-vae/diffusers.safetensors
+
+dataset:
+  path: tmp/moss-probe/dataset
+  resolution: 32
+  batch_size: 2
+
+lora:
+  rank: 4
+  alpha: 8.0
+  targets:
+    - pattern: '^layers\.\d+\.proj\.'
+
+optim:
+  lr: 1.0e-2
+
+steps: 8
+seed: 42
+
+output:
+  dir: tmp/moss-probe/out
+  name: moss-probe
+
+resume:
+  auto: false
+
+compute:
+  quant: int8
+  grad_checkpointing: true

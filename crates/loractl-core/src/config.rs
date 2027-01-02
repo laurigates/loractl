@@ -6,14 +6,19 @@
 //! source of truth for what a run does.
 
 use crate::dataset::BUCKET_ALIGN;
+use crate::family::FamilyInfo;
 pub use crate::schedule::{ScheduleConfig, ScheduleKind};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::str::FromStr;
 
 /// Everything needed to run one training job.
+///
+/// A `flow` field that the source leaves out gets the value the model variant
+/// is trained with, in [`TrainConfig::deserialize`]. From then on `flow` is what
+/// the run uses, as it is in a config built in Rust.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(from = "WrittenConfig")]
 pub struct TrainConfig {
     /// Number of optimization steps to run.
     ///
@@ -21,16 +26,13 @@ pub struct TrainConfig {
     /// that continues a 200-step artifact with `steps: 500` runs steps
     /// 201..=500, and re-running an already-complete config trains *zero*
     /// steps rather than another full pass. See [`ResumeConfig`].
-    #[serde(default = "defaults::steps")]
     pub steps: u64,
 
     /// RNG seed, for reproducible runs.
-    #[serde(default)]
     pub seed: u64,
 
     /// Which training objective this run drives (M8, #19). Defaults to
     /// `classification` (the M2 demo), so every pre-M8 config runs unchanged.
-    #[serde(default)]
     pub task: TaskKind,
 
     /// The base model to adapt.
@@ -43,33 +45,29 @@ pub struct TrainConfig {
     pub dataset: DatasetConfig,
 
     /// Optimizer settings (has sensible defaults).
-    #[serde(default)]
     pub optim: OptimConfig,
 
     /// Output/checkpointing settings (has sensible defaults).
-    #[serde(default)]
     pub output: OutputConfig,
 
     /// Where a run picks training back up from (#180). Defaults to the
     /// historical behaviour — auto-resume from `output.dir/output.name` when
     /// that file already exists — so a config with no `resume:` block runs
     /// exactly as before.
-    #[serde(default)]
     pub resume: ResumeConfig,
 
     /// Compute backend + device (defaults to the ndarray CPU backend, so an
     /// existing config with no `compute:` block runs exactly as before).
-    #[serde(default)]
     pub compute: ComputeConfig,
 
     /// Rectified-flow sampler settings — only consulted when
-    /// `task: flow-matching` (defaults to the SD3/kohya production values).
-    #[serde(default)]
+    /// `task: flow-matching`. A field left out of a config file takes the
+    /// default of `model.variant` ([`FamilyInfo::flow`](crate::family::FamilyInfo::flow)):
+    /// the SD3/kohya production values for Krea 2.
     pub flow: FlowConfig,
 
     /// What the preview images of a Krea 2 run show and how they are sampled
     /// (#221). [`OutputConfig::sample_every`] switches them on.
-    #[serde(default)]
     pub sample: SampleConfig,
 
     /// Author-supplied provenance embedded in the exported LoRA's
@@ -77,8 +75,58 @@ pub struct TrainConfig {
     /// Everything a *run* already knows — rank, alpha, lr, steps, buckets,
     /// tag frequency — is derived, not configured. See
     /// [`crate::metadata`].
-    #[serde(default)]
     pub metadata: MetadataConfig,
+}
+
+/// [`TrainConfig`] as a source writes it: the same keys, with the `flow` fields
+/// it does not mention still unset.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WrittenConfig {
+    #[serde(default = "defaults::steps")]
+    steps: u64,
+    #[serde(default)]
+    seed: u64,
+    #[serde(default)]
+    task: TaskKind,
+    model: ModelConfig,
+    lora: LoraConfig,
+    dataset: DatasetConfig,
+    #[serde(default)]
+    optim: OptimConfig,
+    #[serde(default)]
+    output: OutputConfig,
+    #[serde(default)]
+    resume: ResumeConfig,
+    #[serde(default)]
+    compute: ComputeConfig,
+    #[serde(default)]
+    flow: WrittenFlow,
+    #[serde(default)]
+    sample: SampleConfig,
+    #[serde(default)]
+    metadata: MetadataConfig,
+}
+
+impl From<WrittenConfig> for TrainConfig {
+    fn from(written: WrittenConfig) -> Self {
+        let model_flow = FamilyInfo::of(written.model.variant).flow;
+        Self {
+            steps: written.steps,
+            seed: written.seed,
+            task: written.task,
+            model: written.model,
+            lora: written.lora,
+            dataset: written.dataset,
+            optim: written.optim,
+            output: written.output,
+            resume: written.resume,
+            compute: written.compute,
+            flow: written.flow.or(model_flow),
+            sample: written.sample,
+            metadata: written.metadata,
+        }
+    }
 }
 
 impl TrainConfig {
@@ -247,8 +295,9 @@ pub struct ModelConfig {
     /// opt-in real-MNIST path, `--features mnist`), or a local path to a
     /// Krea-2-Raw-layout checkpoint directory (`raw.safetensors`,
     /// `text_encoder/model.safetensors`, `tokenizer/tokenizer.json`,
-    /// `vae/diffusion_pytorch_model.safetensors`) — which routes the run to
-    /// the M14 [`DiffusionTrainer`](crate::DiffusionTrainer). The routing
+    /// `vae/diffusion_pytorch_model.safetensors`) or a MOSS-Image one
+    /// (`transformer/`, `text_encoder/`, and the same tokenizer and VAE names) —
+    /// which routes the run to the M14 [`DiffusionTrainer`](crate::DiffusionTrainer). The routing
     /// itself is [`select_trainer`](crate::select_trainer).
     ///
     /// The four `*_path` overrides below let each component live **outside**
@@ -278,17 +327,20 @@ pub struct ModelConfig {
     /// instead of `base/<variant default | checkpoint>`. Absolute paths are
     /// used verbatim; relative paths join onto `base`. fp8-vs-bf16 (including
     /// ComfyUI's scaled-fp8 with `comfy_quant` markers) is auto-detected from
-    /// the header. A repack with integer weights (ComfyUI's int8 files) is
+    /// the header. A folder of shards with its index, as MOSS-Image's
+    /// `transformer/`, works too. A repack with integer weights (ComfyUI's int8 files) is
     /// refused before the encode phase; use bf16/f16/f32 or scaled-fp8 and set
     /// `compute.quant` instead. Env: `LORACTL_MODEL__DENOISER`.
     #[serde(default)]
     pub denoiser: Option<PathBuf>,
-    /// Full path to the **text encoder** file (Qwen3-VL), overriding
-    /// `base/text_encoder/model.safetensors`. Absolute verbatim; relative
+    /// Full path to the **text encoder**, overriding the one under `base`:
+    /// Qwen3-VL's file `text_encoder/model.safetensors` for Krea 2, Qwen3.5-9B's
+    /// folder `text_encoder` or a single file for MOSS-Image. Absolute verbatim; relative
     /// joins onto `base`. Env: `LORACTL_MODEL__TEXT_ENCODER`.
     #[serde(default)]
     pub text_encoder: Option<PathBuf>,
-    /// Full path to the **VAE** file (Qwen-Image), overriding
+    /// Full path to the **VAE** file (Qwen-Image, or FLUX.2 for MOSS-Image),
+    /// overriding
     /// `base/vae/diffusion_pytorch_model.safetensors`. Absolute verbatim;
     /// relative joins onto `base`. Env: `LORACTL_MODEL__VAE`.
     #[serde(default)]
@@ -305,7 +357,9 @@ pub struct ModelConfig {
     /// otherwise set this field to a local `tokenizer.json` (any copy whose
     /// SHA-256 matches the pin) to skip the download entirely. An override that
     /// names a **missing** file is an error, never a silent fetch. Either
-    /// failure surfaces at startup, before any checkpoint loads.
+    /// failure surfaces at startup, before any checkpoint loads. MOSS-Image has
+    /// its own pinned tokenizer, in an open repo, and accepts no other
+    /// (`hf::fetch_moss_tokenizer`).
     #[serde(default)]
     pub tokenizer: Option<PathBuf>,
     /// Optional path to a LoRA **training adapter** (`.safetensors`) merged into
@@ -345,7 +399,7 @@ impl Default for ModelConfig {
     }
 }
 
-/// The known Krea 2 architecture variants (M14).
+/// The model architectures loractl trains.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ModelVariant {
@@ -361,6 +415,11 @@ pub enum ModelVariant {
     /// The dimension-matched tiny test bundle
     /// (`reference/krea2_reference.py`).
     TinyKrea2,
+    /// MOSS-Image (#236), Base or SFT: both have this architecture.
+    MossImage,
+    /// The tiny MOSS-Image test bundle
+    /// (`reference/moss_image_train_reference.py`).
+    TinyMossImage,
 }
 
 // FromStr + Deserialize-through-FromStr: the same layer-parity pattern as
@@ -373,8 +432,11 @@ impl FromStr for ModelVariant {
             "krea2" | "krea-2" => Ok(Self::Krea2),
             "krea2-turbo" | "krea2turbo" | "turbo" => Ok(Self::Krea2Turbo),
             "tiny-krea2" | "tinykrea2" => Ok(Self::TinyKrea2),
+            "moss-image" | "moss_image" | "mossimage" => Ok(Self::MossImage),
+            "tiny-moss-image" | "tiny_moss_image" | "tinymossimage" => Ok(Self::TinyMossImage),
             other => Err(format!(
-                "unknown model variant {other:?} (krea2|krea2-turbo|tiny-krea2)"
+                "unknown model variant {other:?} \
+                 (krea2|krea2-turbo|tiny-krea2|moss-image|tiny-moss-image)"
             )),
         }
     }
@@ -1321,10 +1383,9 @@ impl<'de> Deserialize<'de> for ShiftMode {
 ///
 /// Controls the logit-normal timestep sampler and the shift transform (see
 /// [`crate::flow`]). Only consulted when [`TrainConfig::task`] is
-/// [`TaskKind::FlowMatching`]. `#[serde(default)]` plus the hand-written
-/// `Default` means every existing YAML/JSON — which carries no `flow:` block —
-/// deserializes exactly as before, onto the SD3 Eq. 19 sampler defaults and
-/// the kohya/SD3-scheduler production shift.
+/// [`TaskKind::FlowMatching`]. The `Default` is the SD3 Eq. 19 sampler with the
+/// kohya/SD3-scheduler production shift, which Krea 2 uses. Another model
+/// family may have its own defaults: see [`TrainConfig`].
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct FlowConfig {
@@ -1358,6 +1419,57 @@ pub struct FlowConfig {
     /// μ at `max_image_seq_len`. A LOG shift, like [`Self::base_shift`].
     /// Krea 2: `1.15`.
     pub max_shift: f64,
+}
+
+/// The [`FlowConfig`] fields a source writes. One that is written counts even
+/// where it equals the default.
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct WrittenFlow {
+    #[serde(deserialize_with = "written")]
+    logit_mean: Option<f64>,
+    #[serde(deserialize_with = "written")]
+    logit_std: Option<f64>,
+    #[serde(deserialize_with = "written")]
+    shift: Option<f64>,
+    #[serde(deserialize_with = "written")]
+    shift_mode: Option<ShiftMode>,
+    #[serde(deserialize_with = "written")]
+    base_image_seq_len: Option<usize>,
+    #[serde(deserialize_with = "written")]
+    max_image_seq_len: Option<usize>,
+    #[serde(deserialize_with = "written")]
+    base_shift: Option<f64>,
+    #[serde(deserialize_with = "written")]
+    max_shift: Option<f64>,
+}
+
+/// A value that is there. Without this an explicit `null` would read as an
+/// absent field.
+fn written<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
+}
+
+impl WrittenFlow {
+    /// The written fields, and `default`'s for the others.
+    fn or(self, default: FlowConfig) -> FlowConfig {
+        FlowConfig {
+            logit_mean: self.logit_mean.unwrap_or(default.logit_mean),
+            logit_std: self.logit_std.unwrap_or(default.logit_std),
+            shift: self.shift.unwrap_or(default.shift),
+            shift_mode: self.shift_mode.unwrap_or(default.shift_mode),
+            base_image_seq_len: self
+                .base_image_seq_len
+                .unwrap_or(default.base_image_seq_len),
+            max_image_seq_len: self.max_image_seq_len.unwrap_or(default.max_image_seq_len),
+            base_shift: self.base_shift.unwrap_or(default.base_shift),
+            max_shift: self.max_shift.unwrap_or(default.max_shift),
+        }
+    }
 }
 
 impl Default for FlowConfig {
@@ -1437,6 +1549,91 @@ mod tests {
         "lora": {},
         "dataset": {"path": ""}
     }"#;
+
+    /// The JSON body of the HTTP API.
+    fn from_json(variant: &str, flow: &str) -> serde_json::Result<TrainConfig> {
+        serde_json::from_str(&format!(
+            r#"{{"model": {{"base": "b", "variant": "{variant}"}}, "lora": {{}},
+                "dataset": {{"path": ""}}{flow}}}"#
+        ))
+    }
+
+    #[test]
+    fn krea_2_resolves_to_the_general_flow_defaults() {
+        for variant in ["krea2", "krea2-turbo", "tiny-krea2"] {
+            for flow in ["", r#", "flow": {}"#] {
+                let config = from_json(variant, flow).unwrap();
+                assert_eq!(config.flow, FlowConfig::default());
+            }
+            let config = from_json(variant, r#", "flow": {"shift": 5}"#).unwrap();
+            let want = FlowConfig {
+                shift: 5.0,
+                ..FlowConfig::default()
+            };
+            assert_eq!(config.flow, want);
+        }
+    }
+
+    #[test]
+    fn moss_image_fills_in_only_the_flow_fields_nobody_wrote() {
+        let own = FlowConfig {
+            logit_mean: 1.09,
+            logit_std: 0.95,
+            shift: 1.0,
+            ..FlowConfig::default()
+        };
+        for variant in ["moss-image", "tiny-moss-image"] {
+            assert_eq!(from_json(variant, "").unwrap().flow, own);
+            let config = from_json(variant, r#", "flow": {"logit_mean": 0.0}"#).unwrap();
+            let want = FlowConfig {
+                logit_mean: 0.0,
+                ..own
+            };
+            assert_eq!(config.flow, want);
+        }
+
+        // All of the general defaults, written out.
+        let general = serde_json::to_string(&FlowConfig::default()).unwrap();
+        let config = from_json("moss-image", &format!(r#", "flow": {general}"#)).unwrap();
+        assert_eq!(config.flow, FlowConfig::default());
+
+        // So a config that was resolved once stays what it is.
+        let again = serde_json::to_string(&config).unwrap();
+        let again: TrainConfig = serde_json::from_str(&again).unwrap();
+        assert_eq!(again.flow, config.flow);
+    }
+
+    #[test]
+    fn a_flow_value_that_is_no_value_is_an_error() {
+        for flow in [
+            r#", "flow": {"shift": null}"#,
+            r#", "flow": {"shfit": 1.0}"#,
+            r#", "flow": {"shift": "x"}"#,
+        ] {
+            let err = from_json("moss-image", flow).unwrap_err().to_string();
+            assert!(
+                err.contains("invalid type") || err.contains("shfit"),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_variant_reads_back_as_it_is_written() {
+        for variant in [
+            ModelVariant::Krea2,
+            ModelVariant::Krea2Turbo,
+            ModelVariant::TinyKrea2,
+            ModelVariant::MossImage,
+            ModelVariant::TinyMossImage,
+        ] {
+            let name = serde_json::to_string(&variant).unwrap();
+            let read: ModelVariant = serde_json::from_str(&name).unwrap();
+            assert_eq!(read, variant, "{name}");
+            let err = "no-such-model".parse::<ModelVariant>().unwrap_err();
+            assert!(err.contains(name.trim_matches('"')), "{err}");
+        }
+    }
 
     /// The hand-written [`Default`] impls and the `#[serde(default …)]`
     /// attributes are two descriptions of the same defaults, and nothing in

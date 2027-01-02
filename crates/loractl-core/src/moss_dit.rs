@@ -122,6 +122,17 @@ impl MossDitConfig {
         }
     }
 
+    /// The denoiser of the tiny end-to-end bundle: [`tiny`](Self::tiny) with
+    /// the widths of the tiny VAE's latent and the tiny text encoder's states.
+    /// Must match `TINY` in `reference/moss_image_train_reference.py`.
+    pub fn tiny_bundle() -> Self {
+        Self {
+            text_dim: 32,
+            latent_channels: 16,
+            ..Self::tiny()
+        }
+    }
+
     /// The released model, Base and SFT alike.
     pub fn moss_image() -> Self {
         Self {

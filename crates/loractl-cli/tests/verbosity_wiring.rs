@@ -198,3 +198,33 @@ fn a_run_without_a_terminal_prints_its_phases() {
     assert!(!quiet.contains("load: MMDiT"), "{quiet}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A Krea 2 pattern on MOSS-Image trains none of its blocks. A flagless run says
+/// so before it does anything else: this one fails next, for want of a dataset.
+#[test]
+fn targets_that_miss_every_block_are_warned_about() {
+    let dir = std::env::temp_dir().join(format!("loractl-missed-blocks-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let config = dir.join("moss.yaml");
+    let text = r"
+steps: 1
+task: flow-matching
+model: { base: nowhere, variant: moss-image }
+lora: { targets: [{ pattern: 'blocks\.' }] }
+dataset: { path: no-such-dataset }
+output: { dir: out }
+";
+    std::fs::write(&config, text).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_loractl"))
+        .arg("train")
+        .arg(&config)
+        .current_dir(&dir)
+        .env_remove("RUST_LOG")
+        .output()
+        .expect("run `loractl train`");
+    let console = console(&out);
+    assert!(!out.status.success(), "{console}");
+    assert!(console.contains("10 of MOSS-Image's 263"), "{console}");
+    assert!(console.contains(r"^layers\.\d+\.proj\."), "{console}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -153,7 +153,7 @@ enum Command {
 
     /// Scaffold a starter training config from a template (to stdout, or a file
     /// with `-o`). Presets: `synthetic` (default), `wgpu`, `flow`, `krea2`,
-    /// `krea2-comfyui` (scattered ComfyUI file paths).
+    /// `krea2-comfyui` (scattered ComfyUI file paths), `moss-image-comfyui`.
     Init(InitCmd),
 
     /// Manage a dataset's `.loractl-cache/` of encoded images and captions.
@@ -207,6 +207,9 @@ enum Preset {
     /// (`model.{denoiser,text_encoder,vae}` overrides) — no restructuring,
     /// no duplicate files, no symlinks. Edit the placeholder paths first.
     Krea2Comfyui,
+    /// A MOSS-Image run pointing at a ComfyUI install's files. Edit the
+    /// placeholder paths first.
+    MossImageComfyui,
 }
 
 impl Preset {
@@ -220,6 +223,9 @@ impl Preset {
             Preset::Krea2Comfyui => {
                 include_str!("../../../config/examples/krea2-comfyui.yaml")
             }
+            Preset::MossImageComfyui => {
+                include_str!("../../../config/examples/moss-image-comfyui.yaml")
+            }
         }
     }
 
@@ -232,6 +238,7 @@ impl Preset {
             Preset::Flow => "flow",
             Preset::Krea2 => "krea2",
             Preset::Krea2Comfyui => "krea2-comfyui",
+            Preset::MossImageComfyui => "moss-image-comfyui",
         }
     }
 }
@@ -363,8 +370,8 @@ struct TrainCmd {
 
     /// Override `model.tokenizer`: path to a `tokenizer.json` (#101).
     /// Absolute verbatim; relative joins onto `model.base`. Without this (and
-    /// with no `base/tokenizer/tokenizer.json`), the model-invariant Qwen3-VL
-    /// tokenizer is fetched once and cached; naming a missing file here is an
+    /// with no `base/tokenizer/tokenizer.json`), the model's tokenizer
+    /// (Qwen3-VL's or MOSS-Image's) is fetched once and cached; naming a missing file here is an
     /// error, never a silent fetch.
     #[arg(long)]
     tokenizer: Option<PathBuf>,
@@ -2324,6 +2331,34 @@ mod tests {
             let config = resolve_config(&cmd_for("config.yaml")).expect("resolve");
             assert_eq!(config.compute.precision, Precision::F16);
             assert!(config.compute.grad_checkpointing);
+            Ok(())
+        });
+    }
+
+    /// The timestep defaults follow `model.variant`, and every `flow` value that
+    /// a layer writes is kept, also one that equals Krea 2's default.
+    #[test]
+    fn flow_defaults_follow_the_variant_and_written_values_win() {
+        Jail::expect_with(|jail| {
+            let flow = |jail: &mut Jail, yaml: &str| -> figment::error::Result<(f64, f64, f64)> {
+                let base = "model:\n  base: /models\nlora: {}\ndataset:\n  path: unused\n";
+                jail.create_file("config.yaml", &format!("{base}{yaml}"))?;
+                let flow = resolve_config(&cmd_for("config.yaml"))
+                    .expect("resolve")
+                    .flow;
+                Ok((flow.logit_mean, flow.logit_std, flow.shift))
+            };
+            assert_eq!(flow(jail, "")?, (0.0, 1.0, 3.0));
+
+            jail.set_env("LORACTL_MODEL__VARIANT", "moss-image");
+            assert_eq!(flow(jail, "")?, (1.09, 0.95, 1.0));
+            assert_eq!(flow(jail, "flow: {}\n")?, (1.09, 0.95, 1.0));
+            // In the file, equal to the general default.
+            assert_eq!(flow(jail, "flow:\n  shift: 3.0\n")?, (1.09, 0.95, 3.0));
+            // In the environment, over the file, as an integer.
+            jail.set_env("LORACTL_FLOW__LOGIT_MEAN", "0");
+            jail.set_env("LORACTL_FLOW__LOGIT_STD", "1.0");
+            assert_eq!(flow(jail, "flow:\n  logit_mean: 0.7\n")?, (0.0, 1.0, 1.0));
             Ok(())
         });
     }

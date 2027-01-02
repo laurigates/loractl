@@ -970,6 +970,28 @@ async fn a_config_the_trainer_refuses_is_400_and_creates_no_run() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+/// The trainer's warning that `lora.targets` miss the model's blocks is in the
+/// event stream. The run fails right after it, because it has no dataset.
+#[tokio::test(flavor = "multi_thread")]
+async fn targets_that_miss_every_block_stream_a_warning() {
+    let base = test_base("missed-blocks");
+    let app = app_with(Arc::new(loractl_core::select_trainer), &base);
+    let mut config = config_json(RUN_DIR, 1, 1);
+    config["task"] = "flow-matching".into();
+    config["model"]["variant"] = "moss-image".into();
+    config["lora"] = serde_json::json!({ "targets": [{ "pattern": r"blocks\." }] });
+    let (status, body) = post_config(&app, config).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+
+    let response = app.oneshot(get_events(1)).await.unwrap();
+    let text = body_string(response.into_body()).await;
+    let events = types(&parse_sse(&text));
+    assert_eq!(events[..2], ["started", "warning"], "{text}");
+    assert!(text.contains("10 of MOSS-Image's 263"), "{text}");
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 /// Test 13 (burst contract — regression guard for #45): a large, tight burst
 /// of events followed by a terminal must be delivered to the subscriber with
 /// ZERO loss, in order, and the stream must close.

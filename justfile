@@ -143,10 +143,20 @@ lint-gpt2-real:
 lint-vae-real:
     cargo clippy -p loractl-core --all-targets --features qwen-vae-real -- -D warnings
 
+# Lint the opt-in flux2-vae-real feature path (compiles the ignored real-VAE test).
+[group('quality')]
+lint-flux2-vae-real:
+    cargo clippy -p loractl-core --all-targets --features flux2-vae-real -- -D warnings
+
 # Lint the opt-in qwen3vl-real feature path (compiles the ignored real-encoder test).
 [group('quality')]
 lint-qwen3vl-real:
     cargo clippy -p loractl-core --all-targets --features qwen3vl-real -- -D warnings
+
+# Lint the opt-in qwen35-real feature path (compiles the ignored real MOSS-Image conditioner tests).
+[group('quality')]
+lint-qwen35-real:
+    cargo clippy -p loractl-core --all-targets --features qwen35-real -- -D warnings
 
 # Lint the opt-in mmdit-real feature path (compiles the ignored real-MMDiT test).
 [group('quality')]
@@ -299,11 +309,29 @@ test-gpt2-real:
 test-vae-real:
     cargo test --release -p loractl-core --features qwen-vae-real -- --ignored real_qwen_vae_encode_decode_matches_diffusers_golden
 
+# Run the opt-in real FLUX.2 VAE encode parity test (needs
+# `just flux2-vae-real-reference` first).
+[group('test')]
+test-flux2-vae-real:
+    cargo test --release -p loractl-core --features flux2-vae-real --test flux2_vae_real -- --ignored
+
 # Run the opt-in real Krea-2-Raw text-encoder parity test (needs
 # `just qwen3vl-real-reference` first). --release: a 4B-parameter forward.
 [group('test')]
 test-qwen3vl-real:
     cargo test --release -p loractl-core --features qwen3vl-real -- --ignored real_qwen3vl_conditioning_matches_transformers_golden
+
+# Check MOSS-Image's real tokenizer against transformers' token ids (needs
+# `just moss-tokenizer-reference` first).
+[group('test')]
+test-moss-tokenizer-real:
+    cargo test -p loractl-core --features qwen35-real --test qwen35_real -- --ignored real_moss_tokenizer_matches_transformers
+
+# Run the opt-in real Qwen3.5-9B conditioning parity test (needs
+# `just qwen35-real-reference` first). --release: a 9B-parameter forward.
+[group('test')]
+test-qwen35-real:
+    cargo test --release -p loractl-core --features qwen35-real --test qwen35_real -- --ignored --nocapture real_moss_conditioning_matches_transformers_golden
 
 # Run the opt-in real Krea-2-Raw MMDiT staged-parity test (needs
 # `just mmdit-real-reference` first). Depth-truncated real widths — see the test docs.
@@ -354,10 +382,10 @@ run-cuda config="config/examples/lora.yaml":
 # krea2() depth on cuda as int8 (default) or int4 and report coverage, resident
 # VRAM (int8 ≈ 13–15 GB, int4 ≈ 8 GB), and real-weight dequant error.
 # Linux+NVIDIA + a 24 GB GPU; needs the multi-GB checkpoint. int4: `just
-# quant-probe <denoiser> int4`.
+# quant-probe <denoiser> int4`; MOSS-Image: `just quant-probe <denoiser> int8 moss-image`.
 [group('probe')]
-quant-probe denoiser quant="int8":
-    cargo run --release -p loractl-core --features cuda --example quant_probe -- {{denoiser}} --quant {{quant}}
+quant-probe denoiser quant="int8" variant="krea2":
+    cargo run --release -p loractl-core --features cuda --example quant_probe -- {{denoiser}} --quant {{quant}} --variant {{variant}}
 
 # ADR-0005 step-VRAM probe (#96, #25): run a few REAL DiffusionTrainer steps
 # from a config and report peak resident VRAM per LoRA target set, so this is
@@ -422,6 +450,16 @@ bench-offline *args:
     mkdir -p tmp/bench/dataset
     cp crates/loractl-core/tests/fixtures/dataset-tiny/* tmp/bench/dataset/
     cargo run --release -p loractl-core --example bench_step -- config/probes/tiny-bench.yaml "$@"
+
+# What `step_probe` and `bench_step` do with a MOSS-Image config, offline: the
+# tiny fixture on ndarray. The numbers are meaningless.
+[group('probe')]
+moss-probe-offline:
+    rm -rf tmp/moss-probe
+    mkdir -p tmp/moss-probe/dataset
+    cp crates/loractl-core/tests/fixtures/dataset-tiny/* tmp/moss-probe/dataset/
+    cargo run -p loractl-core --example step_probe -- config/probes/tiny-moss-image.yaml --steps 3
+    cargo run -p loractl-core --example bench_step -- config/probes/tiny-moss-image.yaml
 
 # Materialize a PINNED PUBLIC captioned dataset into loractl's image + .txt
 # layout. `just dataset-fetch` with no arguments lists the registry; otherwise
@@ -635,6 +673,18 @@ vae-real-reference:
 vae-native-reference:
     uv run reference/qwen_vae_native_reference.py --out crates/loractl-core/tests/fixtures
 
+# Regenerate the checked-in tiny FLUX.2 VAE fixture, both key layouts (torch +
+# diffusers via uv; fetches BFL's pinned autoencoder source).
+[group('maintenance')]
+flux2-vae-reference:
+    uv run reference/flux2_vae_reference.py --out crates/loractl-core/tests/fixtures
+
+# Download both real FLUX.2 VAE files from Comfy-Org/MOSS-Image + generate their
+# (uncommitted) golden for the opt-in parity test.
+[group('maintenance')]
+flux2-vae-real-reference:
+    uv run reference/flux2_vae_reference.py --real --out crates/loractl-core/tests/fixtures
+
 # Regenerate the checked-in tiny Qwen3-VL parity fixture (weights + golden;
 # torch + transformers via uv, no network — the tiny model is constructed locally).
 [group('maintenance')]
@@ -646,6 +696,24 @@ qwen3vl-reference:
 [group('maintenance')]
 qwen3vl-real-reference:
     uv run reference/qwen3vl_reference.py --real --out crates/loractl-core/tests/fixtures
+
+# Regenerate the checked-in tiny Qwen3.5 fixture for MOSS-Image's conditioner
+# (weights, tokenizer, goldens; fetches one pinned chat template, torch via uv).
+[group('maintenance')]
+qwen35-reference:
+    uv run reference/qwen35_reference.py --out crates/loractl-core/tests/fixtures
+
+# Fetch MOSS-Image's real tokenizer (20 MB, pinned, uncommitted) and regenerate
+# the checked-in token ids.
+[group('maintenance')]
+moss-tokenizer-reference:
+    uv run reference/qwen35_reference.py --real-tokenizer --out crates/loractl-core/tests/fixtures
+
+# Generate the (uncommitted) goldens of the real Qwen3.5-9B text encoder for the
+# opt-in parity test. Downloads 18 GB, or pass `--model-dir <MOSS-Image-Base>`.
+[group('maintenance')]
+qwen35-real-reference *args:
+    uv run reference/qwen35_reference.py --real --out crates/loractl-core/tests/fixtures {{args}}
 
 # Regenerate the checked-in tiny MMDiT parity fixture (weights + golden;
 # downloads krea-ai/krea-2's mmdit.py at a pinned commit; torch via uv).
@@ -691,6 +759,12 @@ lora-metadata-keys-reference:
 [group('maintenance')]
 moss-dit-reference:
     uv run reference/moss_dit_reference.py --out crates/loractl-core/tests/fixtures
+
+# Regenerate the tiny MOSS-Image bundle and its training golden: a LoRA trained by
+# PyTorch on the official model class (requires uv and network).
+[group('maintenance')]
+moss-image-train-reference:
+    uv run reference/moss_image_train_reference.py --out crates/loractl-core/tests/fixtures
 
 # Generate the (uncommitted) real-weight MOSS-Image golden from a downloaded
 # single-file denoiser, truncated to its first blocks (requires uv and network).

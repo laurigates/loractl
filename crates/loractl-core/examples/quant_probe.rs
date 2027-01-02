@@ -3,8 +3,8 @@
 //! actually fits a 24 GB GPU, and that the quantization is faithful on the REAL
 //! weights (not just the tiny fixtures the offline tests bound).
 //!
-//! It loads a real Krea-2 denoiser (bf16 or scaled-fp8, auto-detected) at the
-//! full `MmditConfig::krea2()` depth on cuda, quantized through the EXACT
+//! It loads a real denoiser (bf16 or scaled-fp8, auto-detected) of Krea 2 or,
+//! with `--variant moss-image`, MOSS-Image, at full depth on cuda, quantized through the EXACT
 //! trainer path ([`load_quant_module`]), then reports:
 //!
 //! 1. **Coverage** — how many base-linear sites quantized vs stayed full
@@ -19,10 +19,14 @@
 //!    `dequantize(qN(W))` vs the checkpoint's own f32 `W`. int8 sits well under
 //!    1% (bitsandbytes-int8 / Q8_0 regime); int4's 15 levels are coarser.
 //!
+//! The sizes above are Krea 2's. MOSS-Image's 4.8B block weights come to about
+//! 5.4 GB in int8 and 3.0 GB in int4 by the same arithmetic, plus 1.3 GB of f32
+//! layers that are never quantized; this probe has not been run on it.
+//!
 //! Usage (on a Linux + NVIDIA host, after `cargo build --features cuda`);
 //! `--quant` defaults to int8:
 //!   cargo run --release -p loractl-core --features cuda --example quant_probe -- \
-//!     /path/to/krea2_raw_fp8_scaled.safetensors [--quant int4]
+//!     /path/to/krea2_raw_fp8_scaled.safetensors [--quant int4] [--variant moss-image]
 //!
 //! Not a numerics-golden target and never run in CI — it needs real multi-GB
 //! weights and a 24 GB GPU. It is the manual gate before the #25 acceptance run.
@@ -40,11 +44,13 @@ mod run {
     use burn::tensor::Device;
     use loractl_core::TrainEvent;
     use loractl_core::bench::resident_vram_mib;
-    use loractl_core::config::Quant;
-    use loractl_core::diffusion_trainer::load_quant_module;
+    use loractl_core::config::{ModelVariant, Quant};
+    use loractl_core::diffusion_trainer::{denoiser_tensors, load_quant_module};
+    use loractl_core::family::{Denoiser, FamilyInfo};
     use loractl_core::mmdit::{BaseLinear, Mmdit, MmditConfig};
+    use loractl_core::moss_dit::{MossDit, MossDitConfig};
     use loractl_core::quant::quant_value;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::str::FromStr;
     use std::time::Instant;
 
@@ -65,10 +71,11 @@ mod run {
 
     pub fn main() -> Result<()> {
         // Args: the denoiser path (first positional) and an optional
-        // `--quant <int8|int4>` (default int8). `--quant none` is rejected —
+        // `--quant <int8|int4>` (default int8) and `--variant` (default krea2). `--quant none` is rejected —
         // the probe exists to measure a quantized load.
         let mut denoiser: Option<PathBuf> = None;
         let mut quant = Quant::Int8;
+        let mut variant = ModelVariant::Krea2;
         let mut args = std::env::args().skip(1);
         while let Some(arg) = args.next() {
             match arg.as_str() {
@@ -76,46 +83,77 @@ mod run {
                     let val = args.next().context("--quant needs a value (int8|int4)")?;
                     quant = Quant::from_str(&val).map_err(|e| anyhow::anyhow!(e))?;
                 }
+                "--variant" => {
+                    let val = args.next().context("--variant needs a value")?;
+                    variant = ModelVariant::from_str(&val).map_err(|e| anyhow::anyhow!(e))?;
+                }
                 _ => denoiser = Some(PathBuf::from(arg)),
             }
         }
-        let denoiser = denoiser.context("arg 1: path to a real Krea-2 denoiser (.safetensors)")?;
+        let denoiser = denoiser.context("arg 1: path to a real denoiser (.safetensors)")?;
+        let device = Device::cuda(0);
+        let label = FamilyInfo::of(variant).denoiser_label;
+        match variant {
+            ModelVariant::Krea2 | ModelVariant::Krea2Turbo => probe(
+                |device| Mmdit::init(MmditConfig::krea2(), device),
+                &denoiser,
+                label,
+                quant,
+                &device,
+            ),
+            ModelVariant::MossImage => probe(
+                |device| MossDit::init(MossDitConfig::moss_image(), device),
+                &denoiser,
+                label,
+                quant,
+                &device,
+            ),
+            ModelVariant::TinyKrea2 | ModelVariant::TinyMossImage => {
+                bail!("the probe measures a real model; {variant:?} is a test fixture")
+            }
+        }
+    }
+
+    fn probe<D: Denoiser>(
+        init: impl FnOnce(&Device) -> D,
+        denoiser: &Path,
+        label: &str,
+        quant: Quant,
+        device: &Device,
+    ) -> Result<()> {
         let value = match quant_value(quant) {
             Some(v) => v,
             None => bail!("--quant none is not a probe target; pass int8 or int4"),
         };
         let scheme_label = format!("int{}", value.size_bits());
-        let device = Device::cuda(0);
-
         let base_vram = resident_vram_mib();
         println!(
-            "loading {} as {scheme_label} at full krea2() depth...",
+            "loading {label} {} as {scheme_label} at full depth...",
             denoiser.display()
         );
 
         // The exact trainer path: init on cuda, flip every aligned base linear
         // to a quantized placeholder, then stream the real weights in (one
-        // transient f32 per site — never the full ~49 GB f32 model).
-        let module = Mmdit::init(MmditConfig::krea2(), &device);
-        let module = module.into_quantized(value, &device);
+        // transient f32 per site — never the full f32 model).
+        // The default row-chunk threshold for the skeleton and the streamed load,
+        // so they agree on the chunk layout (#128).
+        let chunk_bytes = u64::from(loractl_core::config::DEFAULT_DEQUANT_CHUNK_MIB) << 20;
+        let module = init(device).into_quantized_chunked(value, chunk_bytes, device);
         let mut sink = |event: TrainEvent| {
             if let TrainEvent::Warning { message } = event {
                 println!("  {message}");
             }
         };
-        // Same default row-chunk threshold as `into_quantized` above, so the
-        // skeleton and the streamed load agree on the chunk layout (#128).
-        let chunk_bytes = u64::from(loractl_core::config::DEFAULT_DEQUANT_CHUNK_MIB) << 20;
         let started = Instant::now();
         let mut module = load_quant_module(
             module,
-            &denoiser,
-            &Mmdit::key_remap(),
-            "MMDiT",
+            denoiser,
+            &D::key_remap(),
+            label,
             value,
             chunk_bytes,
             None,
-            &device,
+            device,
             &mut sink,
         )?;
         // Uploads and quantize kernels are queued, so drain them before reading
@@ -165,20 +203,8 @@ mod run {
         // sampled f32 weight from the checkpoint and compare to the quantized twin.
         // (Re-forcing a handful of tensors is cheap; the point is real-weight
         // error, which the tiny fixtures cannot show.)
-        let mut snaps = if loractl_core::fp8::is_fp8_checkpoint(&denoiser)? {
-            loractl_core::fp8::load_fp8_snapshots(&denoiser)?
-        } else {
-            // plain-safetensors snapshots aren't part of the public surface;
-            // the real denoisers on the GPU host are all scaled-fp8 repacks, so
-            // this arm is only reached by a bf16 snapshot — fall back to the
-            // module's own store load for that case is out of scope here.
-            anyhow::bail!(
-                "dequant-error sampling supports scaled-fp8 checkpoints; got a plain checkpoint"
-            )
-        };
-        let remapper = burn_store::KeyRemapper::from_patterns(Mmdit::key_remap().to_vec())
-            .expect("valid remap");
-        snaps = remapper.remap(snaps).0;
+        let remapper = burn_store::KeyRemapper::from_patterns(D::key_remap()).expect("valid remap");
+        let snaps = remapper.remap(denoiser_tensors::<D>(denoiser, label)?).0;
         let by_key: std::collections::HashMap<String, _> =
             snaps.into_iter().map(|s| (s.name.clone(), s)).collect();
 

@@ -249,4 +249,7 @@ an open-weights ~12B rectified-flow image model — its
 VAE, text encoder, MMDiT denoiser, dataset pipeline, and end-to-end
 `DiffusionTrainer` are all in place. See
 [ADR-0004](adrs/0004-krea2-image-diffusion-target.md) and the
-[roadmap](roadmap.md).
+[roadmap](roadmap.md). The second image model is **MOSS-Image**
+(`model.variant: moss-image`), which has only been run on tiny test weights so
+far: see [its settings](configuration.md#moss-image) and
+[ADR-0016](adrs/0016-moss-image-target.md).

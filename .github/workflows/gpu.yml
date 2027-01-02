@@ -23,6 +23,7 @@ name: GPU
 #   gh workflow run gpu.yml -f suite=all             # cuda + wgpu smokes
 #   gh workflow run gpu.yml -f int8_probe=true       # + the #96 int8 proof
 #   gh workflow run gpu.yml -f bench=true            # + the #110 throughput bench
+#   gh workflow run gpu.yml -f moss_image=true       # + the MOSS-Image fit probe and parity tests
 
 on:
   workflow_dispatch:
@@ -79,6 +80,24 @@ on:
         # on a path the workflow still advertised. Requiring it also matches
         # `bench_step`'s own contract: a measurement is described by its
         # invocation, so a bench result names the dataset it measured.
+
+      moss_image:
+        description: "Also run the MOSS-Image step probe and real-weight parity tests (#236)"
+        required: false
+        type: boolean
+        default: false
+      # The step probe reads config/examples/moss-image-comfyui.yaml over
+      # bench_model_base and bench_dataset.
+      moss_denoiser:
+        description: "MOSS-Image bf16 denoiser for the parity test (staged on the runner)"
+        required: false
+        type: string
+        default: /mnt/sabrent/comfyui-workspace/ComfyUI/models/diffusion_models/moss_image_base_bf16.safetensors
+      moss_model_dir:
+        description: "MOSS-Image-Base folder (text_encoder/, tokenizer/) for the conditioner test; empty skips it"
+        required: false
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -314,3 +333,133 @@ jobs:
           name: bench-log
           path: bench.log
           if-no-files-found: error
+
+  # The first run of MOSS-Image on real weights: does a training step fit the
+  # card (`just step-probe`), and do the real models match PyTorch. Opt-in: it
+  # holds the GPU, reads ~30 GB of checkpoints, and encodes the dataset's captions
+  # with a 9B text encoder on the CPU when the cache is cold.
+  #
+  # Inputs reach the scripts through `env:`, and `pipefail` keeps a failure in
+  # front of `tee` visible, as in the bench job.
+  moss-image:
+    name: MOSS-Image step probe and parity (#236, self-hosted GPU)
+    if: inputs.moss_image
+    runs-on: [self-hosted, gpu, cuda]
+    timeout-minutes: 240
+    env:
+      CONFIG: config/examples/moss-image-comfyui.yaml
+      MODEL_BASE: ${{ inputs.bench_model_base }}
+      DATASET: ${{ inputs.bench_dataset }}
+      DENOISER: ${{ inputs.moss_denoiser }}
+      MODEL_DIR: ${{ inputs.moss_model_dir }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      # The rust-toolchain.toml pin, with superseded pins pruned (#254).
+      - name: Install Rust
+        uses: ./.github/actions/rust-pinned
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2.9.3
+        with:
+          # Persistent self-hosted runner — see the cuda job's cache-bin note.
+          cache-bin: "false"
+
+      # Everything that would otherwise fail after minutes of loading, or not
+      # fail cleanly at all (see the bench job's preflight).
+      - name: Preflight — files present, GPU uncontended, host memory free
+        shell: bash -euo pipefail {0}
+        run: |
+          missing=0
+          need() {
+            if [ ! -e "$1" ]; then
+              echo "::error::not found: $1"
+              missing=1
+            fi
+          }
+          need "$DENOISER"
+          # The files the config names, relative to its model.base.
+          for key in denoiser text_encoder vae; do
+            file=$(sed -n "s/^  $key: *\([^ ]*\).*/\1/p" "$CONFIG")
+            if [ -z "$file" ]; then
+              echo "::error::$CONFIG names no $key"
+              missing=1
+            else
+              need "$MODEL_BASE/$file"
+            fi
+          done
+          if [ -n "$MODEL_DIR" ]; then
+            need "$MODEL_DIR/text_encoder/config.json"
+            need "$MODEL_DIR/tokenizer/tokenizer.json"
+          fi
+          if ! command -v uv >/dev/null; then
+            echo "::error::uv is not installed; the PyTorch goldens need it"
+            missing=1
+          fi
+          [ "$missing" -eq 0 ]
+
+          if [ ! -d "$DATASET" ]; then
+            echo "::error::dataset not found: $DATASET"
+            exit 1
+          fi
+          # One level, like the loader.
+          images=$(find "$DATASET" -maxdepth 1 -type f \( -iname '*.png' -o -iname '*.jpg' -o -iname '*.jpeg' \) | wc -l | tr -d ' ')
+          if [ "$images" -eq 0 ]; then
+            echo "::error::dataset has no .png/.jpg/.jpeg at its top level: $DATASET"
+            exit 1
+          fi
+          echo "dataset ok: $images image(s) in $DATASET"
+
+          free_mib=$(nvidia-smi --query-gpu=memory.free --format=csv,noheader,nounits | head -1)
+          echo "GPU free: ${free_mib} MiB"
+          nvidia-smi --query-compute-apps=pid,process_name,used_gpu_memory --format=csv || true
+          # The probe's verdict is about a whole card, so it needs one that is
+          # nearly empty.
+          if [ "$free_mib" -lt 20480 ]; then
+            echo "::error::only ${free_mib} MiB GPU memory free — another process is holding the card."
+            echo "If it is an idle ComfyUI cache, release it and re-dispatch:"
+            echo "  curl -X POST http://127.0.0.1:8188/free -H 'Content-Type: application/json' -d '{\"unload_models\":true,\"free_memory\":true}'"
+            exit 1
+          fi
+
+          # A cold caption encode can need 8 GB: 64 captions of 4096 tokens, and
+          # the attention scores of one of them (ADR-0016).
+          ram_kib=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)
+          echo "host memory available: $((ram_kib / 1024)) MiB"
+          if [ "$ram_kib" -lt $((8 * 1024 * 1024)) ]; then
+            echo "::error::less than 8 GiB of host memory available"
+            exit 1
+          fi
+
+      # First, because it is what the real run depends on.
+      - name: step probe
+        shell: bash -euo pipefail {0}
+        run: |
+          just step-probe "$CONFIG" --steps 3 --model-base "$MODEL_BASE" --dataset "$DATASET" 2>&1 | tee moss-step-probe.log
+
+      - name: Upload probe log
+        if: always()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: moss-step-probe-log
+          path: moss-step-probe.log
+          if-no-files-found: warn
+
+      # `!cancelled()`: a step that does not fit says nothing about parity.
+      - name: denoiser parity
+        if: ${{ !cancelled() }}
+        run: |
+          just moss-dit-real-reference "$DENOISER"
+          just test-moss-dit-real
+
+      - name: VAE parity
+        if: ${{ !cancelled() }}
+        run: |
+          just flux2-vae-real-reference
+          just test-flux2-vae-real
+
+      - name: conditioner parity
+        if: ${{ !cancelled() && inputs.moss_model_dir != '' }}
+        run: |
+          just qwen35-real-reference --model-dir "$MODEL_DIR"
+          just test-qwen35-real

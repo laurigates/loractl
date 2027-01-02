@@ -70,7 +70,8 @@ from source, including GPU backends, use the Quickstart below.
 # Build
 cargo build
 
-# Scaffold a starter config from a template (presets: synthetic, wgpu, flow, krea2)
+# Scaffold a starter config from a template (presets: synthetic, wgpu, flow, krea2,
+# krea2-comfyui, moss-image-comfyui)
 cargo run -p loractl-cli -- init --preset krea2 -o config/my-lora.yaml
 
 # Train the default synthetic LoRA-MLP demo from the example config
@@ -164,6 +165,9 @@ Milestones are tracked as GitHub issues; the detailed history lives in
 - [x] **M15 — Train on Krea-2-Turbo** ([#82](https://github.com/laurigates/loractl/issues/82)). `variant: krea2-turbo` +
       scaled-fp8 checkpoint loading; resolution-based timestep shift
       ([#84](https://github.com/laurigates/loractl/issues/84)).
+- [ ] **MOSS-Image** ([#236](https://github.com/laurigates/loractl/issues/236)). `variant: moss-image` trains end to end on
+      tiny test weights and matches PyTorch there. Open: a run on the real model
+      ([ADR-0016](docs/adrs/0016-moss-image-target.md)).
 
 ## Contributing
 

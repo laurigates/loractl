@@ -1,4 +1,5 @@
-//! On-demand fetch of the model-invariant Qwen3-VL tokenizer.
+//! On-demand fetch of the tokenizers of the supported text encoders: Qwen3-VL's,
+//! for Krea 2, and [MOSS-Image's](fetch_moss_tokenizer).
 //!
 //! A ComfyUI install keeps its model components scattered and ships **no**
 //! `tokenizer.json` beside the text encoder. When a run points at such a
@@ -87,6 +88,37 @@ fn sha256_hex(bytes: &[u8]) -> String {
         .map(|b| format!("{b:02x}"))
         .collect()
 }
+
+/// MOSS-Image's tokenizer, in an open repo.
+const MOSS_TOKENIZER_URL: &str =
+    "https://huggingface.co/OpenMOSS-Team/MOSS-Image-Base/resolve/main/tokenizer/tokenizer.json";
+
+/// The size and digest of MOSS-Image's `tokenizer.json`.
+const MOSS_PINNED: Pin<'static> = Pin {
+    len: 19_989_325,
+    sha256: "06b9509352d2af50381ab2247e083b80d32d5c0aba91c272ca9ff729b6a0e523",
+};
+
+/// A file this module can fetch.
+struct Asset {
+    /// What messages call it.
+    what: &'static str,
+    cache_name: &'static str,
+    /// Whether its repo is the gated one that [`gate_error`] explains.
+    gated: bool,
+}
+
+const QWEN3VL: Asset = Asset {
+    what: "Qwen3-VL tokenizer",
+    cache_name: CACHE_NAME,
+    gated: true,
+};
+
+const MOSS: Asset = Asset {
+    what: "MOSS-Image tokenizer",
+    cache_name: "moss-image-tokenizer.json",
+    gated: false,
+};
 
 /// The size + digest a download must match. A struct (rather than the two
 /// constants inline) so tests can serve a tiny body from a local stub and still
@@ -194,7 +226,45 @@ pub fn fetch_qwen3vl_tokenizer() -> Result<PathBuf> {
 
 /// [`fetch_qwen3vl_tokenizer`] with the cache dir, URL, token and pin injected.
 fn fetch_with(dir: &Path, url: &str, token: Option<&str>, pin: &Pin<'_>) -> Result<PathBuf> {
-    let cached = dir.join(CACHE_NAME);
+    fetch_asset(&QWEN3VL, dir, url, token, pin)
+}
+
+/// The cached MOSS-Image tokenizer, fetched and verified on the first call.
+///
+/// Its repo is open, so no HuggingFace token is sent: an expired one would turn
+/// a download that needs none into an error.
+pub fn fetch_moss_tokenizer() -> Result<PathBuf> {
+    fetch_asset(&MOSS, &cache_dir()?, MOSS_TOKENIZER_URL, None, &MOSS_PINNED)
+}
+
+/// Fail unless the file at `path` is MOSS-Image's own tokenizer.
+pub fn check_moss_tokenizer(path: &Path) -> Result<()> {
+    let bytes =
+        std::fs::read(path).with_context(|| format!("reading tokenizer {}", path.display()))?;
+    let got = sha256_hex(&bytes);
+    if got != MOSS_PINNED.sha256 {
+        bail!(
+            "{} is not MOSS-Image's tokenizer: its SHA-256 is {got}, not {}. Use \
+             tokenizer/tokenizer.json of OpenMOSS-Team/MOSS-Image-Base, or remove this file and \
+             model.tokenizer to have it fetched",
+            path.display(),
+            MOSS_PINNED.sha256
+        );
+    }
+    Ok(())
+}
+
+/// The cached `asset`, downloaded from `url` if it is not there or does not
+/// match `pin`.
+fn fetch_asset(
+    asset: &Asset,
+    dir: &Path,
+    url: &str,
+    token: Option<&str>,
+    pin: &Pin<'_>,
+) -> Result<PathBuf> {
+    let (what, cache_name) = (asset.what, asset.cache_name);
+    let cached = dir.join(cache_name);
 
     // Cache hit: reuse only if it still matches the pin (guards a truncated or
     // tampered cache).
@@ -205,10 +275,10 @@ fn fetch_with(dir: &Path, url: &str, token: Option<&str>, pin: &Pin<'_>) -> Resu
         return Ok(cached);
     }
 
-    let bytes = download(url, token)?;
+    let bytes = download(asset, url, token)?;
     if bytes.len() != pin.len {
         bail!(
-            "fetched Qwen3-VL tokenizer is {} bytes, expected {} — \
+            "fetched {what} is {} bytes, expected {} — \
              refusing a corrupt or changed download",
             bytes.len(),
             pin.len
@@ -217,7 +287,7 @@ fn fetch_with(dir: &Path, url: &str, token: Option<&str>, pin: &Pin<'_>) -> Resu
     let got = sha256_hex(&bytes);
     if got != pin.sha256 {
         bail!(
-            "fetched Qwen3-VL tokenizer SHA-256 {got} != pinned {} — \
+            "fetched {what} SHA-256 {got} != pinned {} — \
              refusing a corrupt or tampered download",
             pin.sha256
         );
@@ -227,7 +297,7 @@ fn fetch_with(dir: &Path, url: &str, token: Option<&str>, pin: &Pin<'_>) -> Resu
     // mid-write) never leaves a half-written tokenizer at the cache path.
     std::fs::create_dir_all(dir)
         .with_context(|| format!("creating tokenizer cache dir {}", dir.display()))?;
-    let tmp = dir.join(format!("{CACHE_NAME}.{}.tmp", std::process::id()));
+    let tmp = dir.join(format!("{cache_name}.{}.tmp", std::process::id()));
     std::fs::write(&tmp, &bytes).with_context(|| format!("writing {}", tmp.display()))?;
     std::fs::rename(&tmp, &cached).with_context(|| format!("finalizing {}", cached.display()))?;
     Ok(cached)
@@ -262,12 +332,13 @@ fn gate_error(status: u16, had_token: bool) -> String {
 }
 
 /// Blocking GET of `url` into bytes, with an overall timeout and a body-size
-/// limit sized for the ~11 MB tokenizer. `token`, when present, is sent as
+/// limit sized for the tokenizers (11 and 20 MB). `token`, when present, is sent as
 /// `Authorization: Bearer`. It follows a same-host redirect (e.g. a renamed
 /// repo) but is not forwarded across a redirect to another host
 /// (`RedirectAuthHeaders::SameHost`, set explicitly below), which matters
 /// because HF redirects the file to a pre-signed CDN URL.
-fn download(url: &str, token: Option<&str>) -> Result<Vec<u8>> {
+fn download(asset: &Asset, url: &str, token: Option<&str>) -> Result<Vec<u8>> {
+    let what = asset.what;
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(120)))
         .redirect_auth_headers(ureq::config::RedirectAuthHeaders::SameHost)
@@ -279,14 +350,14 @@ fn download(url: &str, token: Option<&str>) -> Result<Vec<u8>> {
     }
     let mut resp = match req.call() {
         Ok(resp) => resp,
-        Err(ureq::Error::StatusCode(status @ (401 | 403))) => {
+        Err(ureq::Error::StatusCode(status @ (401 | 403))) if asset.gated => {
             bail!(
-                "fetching the Qwen3-VL tokenizer from {url}: {}",
+                "fetching the {what} from {url}: {}",
                 gate_error(status, token.is_some())
             )
         }
         Err(e) => {
-            return Err(e).with_context(|| format!("fetching the Qwen3-VL tokenizer from {url}"));
+            return Err(e).with_context(|| format!("fetching the {what} from {url}"));
         }
     };
     resp.body_mut()
@@ -784,6 +855,45 @@ mod tests {
             second.contains("authorization: bearer hf_secret123"),
             "the token was dropped on a same-host redirect:\n{second}"
         );
+    }
+
+    /// The file name a pinned asset is cached under keeps the two apart, and a
+    /// refusal of the open repo does not send anyone to Krea's gate.
+    #[test]
+    fn the_moss_tokenizer_has_its_own_cache_file_and_no_gate() {
+        let s = Scratch::new();
+        let sha = body_pin_sha();
+        let pin = Pin {
+            len: BODY.len(),
+            sha256: &sha,
+        };
+        let (url, request) = stub("200 OK", BODY.to_vec());
+        let path = fetch_asset(&MOSS, &s.0, &url, None, &pin).unwrap();
+        assert_eq!(path, s.0.join("moss-image-tokenizer.json"));
+        assert!(!s.0.join(CACHE_NAME).exists());
+        let request = request.join().unwrap().to_ascii_lowercase();
+        assert!(!request.contains("authorization"), "{request}");
+        // Cached: the stub serves one request only.
+        fetch_asset(&MOSS, &s.0, &url, None, &pin).unwrap();
+
+        std::fs::write(&path, b"changed").unwrap();
+        for status in ["401 Unauthorized", "403 Forbidden", "404 Not Found"] {
+            let (url, _request) = stub(status, Vec::new());
+            let err = fetch_asset(&MOSS, &s.0, &url, None, &pin).unwrap_err();
+            let text = format!("{err:#}");
+            assert!(text.contains("MOSS-Image tokenizer"), "{text}");
+            assert!(text.contains(&status[..3]), "{text}");
+            assert!(!text.contains("krea") && !text.contains("gated"), "{text}");
+        }
+    }
+
+    #[test]
+    fn the_moss_pin_is_the_published_file() {
+        assert_eq!(
+            MOSS_PINNED.sha256,
+            "06b9509352d2af50381ab2247e083b80d32d5c0aba91c272ca9ff729b6a0e523"
+        );
+        assert!(MOSS_TOKENIZER_URL.contains("OpenMOSS-Team/MOSS-Image-Base/"));
     }
 
     /// A token file written by a Windows editor can start with a UTF-8 BOM,

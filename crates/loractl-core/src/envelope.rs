@@ -262,6 +262,15 @@ mod tests {
         assert!(preflight_advisory(&config).is_none());
     }
 
+    /// The measured fit is Krea 2's, so no figure of it may be told to a
+    /// MOSS-Image run.
+    #[test]
+    fn no_advisory_for_moss_image() {
+        let mut config = krea2_config(1024, Quant::Int4);
+        config.model.variant = ModelVariant::MossImage;
+        assert!(preflight_advisory(&config).is_none());
+    }
+
     #[test]
     fn no_advisory_for_any_shipped_example_config() {
         // Reads the real files rather than a copy, so raising a shipped

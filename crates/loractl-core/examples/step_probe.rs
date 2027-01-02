@@ -32,7 +32,9 @@
 //! The config is read from the YAML file ONLY (no `LORACTL_` env layering —
 //! a probe run should be fully described by the file plus the flags below).
 //! `--target` (repeatable) REPLACES `lora.targets` wholesale; `--steps N`
-//! overrides `steps`. Encode-cache note: the dataset cache key ignores
+//! overrides `steps`. `--model-base PATH` and `--dataset PATH` override
+//! `model.base` and `dataset.path`, which the shipped example configs leave as
+//! placeholders. Encode-cache note: the dataset cache key ignores
 //! `lora.targets` and `steps` (see `dataset.rs`), so a target sweep re-uses a
 //! warm cache and never re-encodes; only a cold cache pays the (slow, CPU)
 //! encode phase first.
@@ -41,7 +43,10 @@
 //! the backend comes from the config's `compute.backend`, so the same binary
 //! drives the offline ndarray fixture too):
 //!   cargo run --release -p loractl-core --features cuda --example step_probe -- \
-//!     config/examples/krea2-comfyui.yaml [--target <regex>]... [--steps N]
+//!     config/examples/krea2-comfyui.yaml [--target <regex>]... [--steps N] \
+//!     [--model-base <path>] [--dataset <path>]
+//!
+//! Any model family works: the config's `model.variant` decides.
 //!
 //! Not a numerics-golden target and never run in CI — the real measurement
 //! needs multi-GB weights and a 24 GB GPU. It produced the ADR-0005 sweep
@@ -88,10 +93,13 @@ fn main() -> Result<()> {
 
     // Args: the config path (first positional), repeatable `--target <regex>`
     // (collected in order; if any are given they REPLACE config.lora.targets
-    // wholesale), and `--steps N` (overrides config.steps).
+    // wholesale), `--steps N`, `--model-base PATH` and `--dataset PATH` (override
+    // config.steps, config.model.base and config.dataset.path).
     let mut config_path: Option<PathBuf> = None;
     let mut targets: Vec<String> = Vec::new();
     let mut steps_override: Option<u64> = None;
+    let mut model_base: Option<String> = None;
+    let mut dataset: Option<PathBuf> = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -105,8 +113,18 @@ fn main() -> Result<()> {
                         format!("--steps expects a positive integer, got {val:?}")
                     })?);
             }
+            "--model-base" => {
+                model_base = Some(args.next().context("--model-base needs a path")?);
+            }
+            "--dataset" => {
+                let path = args.next().context("--dataset needs a path")?;
+                dataset = Some(PathBuf::from(path));
+            }
             other if other.starts_with("--") => {
-                anyhow::bail!("unknown flag {other} (expected --target <regex>, --steps <n>)");
+                anyhow::bail!(
+                    "unknown flag {other} (expected --target <regex>, --steps <n>, \
+                     --model-base <path>, --dataset <path>)"
+                );
             }
             _ => {
                 if config_path.is_some() {
@@ -138,6 +156,12 @@ fn main() -> Result<()> {
     }
     if let Some(steps) = steps_override {
         config.steps = steps;
+    }
+    if let Some(base) = model_base {
+        config.model.base = base;
+    }
+    if let Some(path) = dataset {
+        config.dataset.path = path;
     }
 
     // Site accounting from the config alone — never builds the model. Same

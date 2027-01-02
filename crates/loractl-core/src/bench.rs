@@ -66,9 +66,11 @@
 //! load-bearing invariant, and it is what lets the same measurement feed a
 //! terminal, a CI log, or an HTTP surface unchanged.
 
-use crate::config::{BucketMode, TrainConfig};
+use crate::config::{BucketMode, ModelVariant, TrainConfig};
 use crate::event::TrainEvent;
 use crate::mmdit::MmditConfig;
+use crate::moss_dit::MossDitConfig;
+use crate::moss_image::dit_config;
 use burn::backend::ExecutionError;
 use burn::tensor::Device;
 use loractl_bench::{BenchResult, ModelLine, Sanity, plausible, time_wall_sync};
@@ -191,6 +193,22 @@ pub struct StepWork {
     terms: Vec<(String, String)>,
 }
 
+/// What [`StepWork::transformer_step`] counts.
+struct TrunkShape {
+    layers: usize,
+    width: usize,
+    /// Σ `d_in·d_out` over one block's dense projections.
+    proj_macs_per_token: usize,
+    /// What the count leaves out, for the `MODEL` line.
+    excludes: &'static str,
+}
+
+/// The denoiser a config trains.
+enum StepModel {
+    Mmdit(MmditConfig),
+    Moss(MossDitConfig),
+}
+
 impl StepWork {
     /// A model that claims nothing: `RESULT` lines carry time and VRAM only.
     ///
@@ -287,9 +305,62 @@ impl StepWork {
 
         // Per token, per block: 2·d_in·d_out over the dense projections.
         let proj_macs_per_token = (f * f) * 3 + (f * kv_out) * 2 + (f * inner) * 3;
-        let proj = 2.0 * proj_macs_per_token as f64 * (seq_len * batch * cfg.layers) as f64;
+        Self::transformer_step(
+            TrunkShape {
+                layers: cfg.layers,
+                width: f,
+                proj_macs_per_token,
+                excludes: "text_fusion,modulation,norms,rope,softmax,patch_embed,lora_delta",
+            },
+            batch,
+            seq_len,
+            grad_checkpointing,
+        )
+    }
+
+    /// The per-step work model for a MOSS-Image LoRA training step, counted as
+    /// in [`mmdit_step`](Self::mmdit_step): per block and token the projections
+    /// `proj.{q,k,v,o}` (`dim²` each), `proj.ffn_up_gate` (`2·dim·ffn_dim`) and
+    /// `proj.ffn_down` (`dim·ffn_dim`), and the two attention matmuls.
+    ///
+    /// **Excluded** as well: the text refiner, two blocks over the text tokens
+    /// only.
+    pub fn moss_step(
+        cfg: &MossDitConfig,
+        batch: usize,
+        seq_len: usize,
+        grad_checkpointing: bool,
+    ) -> Self {
+        Self::transformer_step(
+            TrunkShape {
+                layers: cfg.layers,
+                width: cfg.dim,
+                proj_macs_per_token: 4 * cfg.dim * cfg.dim + 3 * cfg.dim * cfg.ffn_dim,
+                excludes: "text_refiner,modulation,norms,rope,softmax,patch_embed,lora_delta",
+            },
+            batch,
+            seq_len,
+            grad_checkpointing,
+        )
+    }
+
+    /// The count [`mmdit_step`](Self::mmdit_step) describes, for any trunk of
+    /// equal blocks.
+    fn transformer_step(
+        trunk: TrunkShape,
+        batch: usize,
+        seq_len: usize,
+        grad_checkpointing: bool,
+    ) -> Self {
+        let TrunkShape {
+            layers,
+            width: f,
+            proj_macs_per_token,
+            excludes,
+        } = trunk;
+        let proj = 2.0 * proj_macs_per_token as f64 * (seq_len * batch * layers) as f64;
         // Per sequence, per block: QKᵀ then P·V, both [seq, seq] × width f.
-        let attn = 4.0 * (seq_len * seq_len) as f64 * f as f64 * (batch * cfg.layers) as f64;
+        let attn = 4.0 * (seq_len * seq_len) as f64 * f as f64 * (batch * layers) as f64;
 
         // Forward, plus a backward that costs one forward for the frozen
         // projections and two for the activation×activation attention.
@@ -301,17 +372,14 @@ impl StepWork {
             .with_flops(proj * proj_passes + attn * attn_passes)
             .with_term("batch", batch)
             .with_term("seq_len", seq_len)
-            .with_term("layers", cfg.layers)
+            .with_term("layers", layers)
             .with_term("features", f)
             .with_term("fwd_proj_flops", proj)
             .with_term("fwd_attn_flops", attn)
             .with_term("proj_passes", proj_passes)
             .with_term("attn_passes", attn_passes)
             .with_term("grad_ckpt", grad_checkpointing)
-            .with_term(
-                "excludes",
-                "text_fusion,modulation,norms,rope,softmax,patch_embed,lora_delta",
-            )
+            .with_term("excludes", excludes)
     }
 
     /// The work model a [`TrainConfig`] implies, plus a human-readable note
@@ -333,10 +401,11 @@ impl StepWork {
     /// MMDiT work for a non-MMDiT trainer.
     ///
     /// `seq_len_flag` overrides the derived token count. The image half is
-    /// exact — `(resolution / 8 / patch)²`, the VAE's f8 downsample then the
-    /// patch grid — but caption length is data and the trunk pads the combined
-    /// sequence to a multiple of 256, so the derived figure is image-only and
-    /// says so via `seq_len_source=`.
+    /// exact — `(resolution / 8 / patch)²` for Krea 2, the VAE's f8 downsample
+    /// then the patch grid, and `(resolution / 16)²` for MOSS-Image — but
+    /// caption length is data and Krea 2's trunk pads the combined sequence to a
+    /// multiple of 256, so the derived figure is image-only and says so via
+    /// `seq_len_source=`.
     pub fn for_config(config: &TrainConfig, seq_len_flag: Option<usize>) -> (Self, String) {
         if crate::is_builtin_demo_base(&config.model.base) {
             return (
@@ -347,7 +416,19 @@ impl StepWork {
             );
         }
 
-        let cfg = MmditConfig::for_variant(config.model.variant);
+        // Width and height of a latent pixel in image pixels, latent pixels per
+        // token side, and the model itself.
+        let (downsample, patch, denoiser) = match config.model.variant {
+            variant
+            @ (ModelVariant::Krea2 | ModelVariant::Krea2Turbo | ModelVariant::TinyKrea2) => {
+                let cfg = MmditConfig::for_variant(variant).expect("a Krea 2 variant");
+                (8, cfg.patch, StepModel::Mmdit(cfg))
+            }
+            variant @ (ModelVariant::MossImage | ModelVariant::TinyMossImage) => {
+                let (cfg, vae) = dit_config(variant).expect("a MOSS-Image variant");
+                (vae.spatial_compression(), 1, StepModel::Moss(cfg))
+            }
+        };
         let batch = config.dataset.batch_size as usize;
         // The shared derivation (`mmdit::token_geometry`), with
         // `caption_tokens: 0` on purpose: this model's contract is
@@ -357,7 +438,8 @@ impl StepWork {
         // is likewise passed literally rather than read off the variant's
         // VAE — `TinyKrea2`'s is f4, and modelling it would change the
         // fixture-only numbers this module's tests pin.
-        let geometry = crate::mmdit::token_geometry(config.dataset.resolution, 8, cfg.patch, 0);
+        let geometry =
+            crate::mmdit::token_geometry(config.dataset.resolution, downsample, patch, 0);
         let latent = geometry.latent;
         let image_tokens = geometry.image_tokens;
         let (seq_len, source) = match seq_len_flag {
@@ -381,9 +463,9 @@ impl StepWork {
             } else {
                 (
                     format!(
-                        "resolution {} over an f8 VAE and patch {} derives {image_tokens} \
-                         image tokens",
-                        config.dataset.resolution, cfg.patch,
+                        "resolution {} over an f{downsample} VAE and patch {patch} derives \
+                         {image_tokens} image tokens",
+                        config.dataset.resolution,
                     ),
                     " Declare a sequence length to model it.",
                 )
@@ -421,17 +503,23 @@ impl StepWork {
         let note = format!(
             "work model: {batch} × {seq_len} tokens/step ({source}); \
              {image_tokens} image tokens derived from resolution {} \
-             (latent {latent}, patch {}), assuming the square bucket and a full batch{caveat}",
-            config.dataset.resolution, cfg.patch,
+             (latent {latent}, patch {patch}), assuming the square bucket and a full \
+             batch{caveat}",
+            config.dataset.resolution,
         );
-        let work = Self::mmdit_step(&cfg, batch, seq_len, config.compute.grad_checkpointing)
+        let replay = config.compute.grad_checkpointing;
+        let work = match &denoiser {
+            StepModel::Mmdit(cfg) => Self::mmdit_step(cfg, batch, seq_len, replay),
+            StepModel::Moss(cfg) => Self::moss_step(cfg, batch, seq_len, replay),
+        };
+        let work = work
             .with_term("seq_len_source", source)
             .with_term("image_tokens", image_tokens)
-            // Recorded, not assumed away: the image-token derivation takes
-            // Krea 2's f8 VAE, the square bucket, and a full batch.
+            // Recorded, not assumed away: the image-token derivation takes the
+            // VAE's downsample, the square bucket, and a full batch.
             // `dataset.rs` buckets by aspect ratio (area-preserving but 16-px
             // aligned) and a bucket's last batch can be short.
-            .with_term("vae_downsample", 8)
+            .with_term("vae_downsample", downsample)
             .with_term("assumes", assumes);
         (work, note)
     }
@@ -1368,6 +1456,40 @@ mod tests {
             "{model}"
         );
         assert!(note.contains("4 image tokens"), "{note}");
+    }
+
+    /// MOSS-Image is counted as itself: at 512px its f16 latent has 1024 tokens,
+    /// and a block's work is that of its own projections.
+    #[test]
+    fn for_config_models_moss_image_as_itself() {
+        let mut config = diffusion_config(512);
+        config.model.variant = ModelVariant::MossImage;
+        config.compute.grad_checkpointing = true;
+        let (work, note) = StepWork::for_config(&config, None);
+        assert_eq!(work.tokens, Some(2 * 1024));
+        assert!(note.contains("1024 image tokens"), "{note}");
+
+        let blocks = crate::family::injectable_sites(ModelVariant::MossImage);
+        let per_token: usize = blocks
+            .iter()
+            .filter(|site| site.path.starts_with("layers."))
+            .map(|site| site.d_in * site.d_out)
+            .sum();
+        let proj = 2.0 * per_token as f64 * 2048.0;
+        let attn = 4.0 * 1024.0 * 1024.0 * 3072.0 * 42.0 * 2.0;
+        assert_eq!(work.flops, Some(3.0 * proj + 4.0 * attn));
+
+        let model = bench_with_work(work).model_line().unwrap().to_string();
+        for (term, want) in [
+            ("layers", "42"),
+            ("features", "3072"),
+            ("image_tokens", "1024"),
+            ("vae_downsample", "16"),
+            ("seq_len_source", "derived_image_only"),
+        ] {
+            assert_eq!(line_term(&model, term), Some(want), "{model}");
+        }
+        assert!(model.contains("excludes=text_refiner"), "{model}");
     }
 
     #[test]

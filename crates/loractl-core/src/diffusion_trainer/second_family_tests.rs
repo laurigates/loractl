@@ -238,12 +238,14 @@ impl ModelFamily for ToyFamily {
             caption_bytes: None,
             base_model_version: "toy",
             export_format: ExportFormat::KohyaSs,
+            block_targets: "mix",
             flow: FlowConfig {
                 shift: 5.0,
                 ..Default::default()
             },
             preview_images: false,
             training_adapter: false,
+            f16_overflow: None,
         }
     }
 
@@ -297,6 +299,8 @@ impl Bundle {
             .unwrap();
             std::fs::write(dataset.join(format!("{i}.txt")), caption).unwrap();
         }
+        // The toy encoder opens no file, but the trainer looks for it.
+        std::fs::write(root.join("vae.safetensors"), []).unwrap();
         let shards = root.join("text_encoder");
         std::fs::create_dir_all(&shards).unwrap();
         std::fs::write(shards.join("a.safetensors"), [0; 1024]).unwrap();
@@ -333,6 +337,7 @@ impl Bundle {
             model: ModelConfig {
                 base: self.0.to_string_lossy().into_owned(),
                 variant: ModelVariant::TinyKrea2,
+                vae: Some("vae.safetensors".into()),
                 ..Default::default()
             },
             lora: LoraConfig {
@@ -804,23 +809,4 @@ fn what_a_family_lacks_is_refused_by_name() {
         "{err}"
     );
     krea.check_supported(&config).unwrap();
-}
-
-#[test]
-fn a_family_sets_the_timesteps_only_while_the_config_does_not() {
-    let toy = ToyFamily(Rc::default()).info();
-    let untouched = FlowConfig::default();
-    assert_eq!(toy.flow_in_place_of(untouched), Some(toy.flow));
-    let chosen = FlowConfig {
-        logit_mean: 0.5,
-        ..untouched
-    };
-    assert_eq!(toy.flow_in_place_of(chosen), None);
-    for variant in [
-        ModelVariant::Krea2,
-        ModelVariant::Krea2Turbo,
-        ModelVariant::TinyKrea2,
-    ] {
-        assert_eq!(FamilyInfo::of(variant).flow_in_place_of(untouched), None);
-    }
 }

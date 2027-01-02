@@ -15,8 +15,8 @@
 //! ## Model families
 //!
 //! The run itself names no model. [`crate::family`] holds what differs between
-//! families, and `crate::krea2` is the one there is; the details below are
-//! Krea 2's, as are [`encoder_fingerprint`] and [`load_fp8_encoder`].
+//! families: `crate::krea2` and `crate::moss_image`. The details below are
+//! Krea 2's, as is [`load_fp8_encoder`].
 //!
 //! ## Checkpoint directory layout ([`ModelConfig::base`])
 //!
@@ -42,8 +42,8 @@
 //! absolute override is used verbatim, a relative one joins onto `base`; see
 //! [`resolve_component`]).
 //!
-//! [`ModelVariant`] names the architecture explicitly (`krea2` |
-//! `krea2-turbo` | `tiny-krea2`) — a config mistake is a clear error, never
+//! [`ModelVariant`] names the architecture explicitly (`krea2`, `moss-image`,
+//! …) — a config mistake is a clear error, never
 //! a creative shape inference.
 //!
 //! ## Memory sequencing & encode precision
@@ -78,14 +78,14 @@
 //! two-armed factory on `model.base`).
 
 use crate::adamw::lora_adamw;
-use crate::adapters::{LoraAdapters, build_adapters, validate_targets};
+use crate::adapters::{LoraAdapters, build_adapters, missed_blocks_warning, validate_targets};
 use crate::compute::cpu_device;
 use crate::config::{
     BackendKind, ComputeConfig, ModelConfig, ModelVariant, Precision, Quant, TaskKind, TrainConfig,
 };
 use crate::dataset::{
-    MissingCaptions, SampleConditioning, TagDropoutCost, plan_for_step, plan_with, prepare_with,
-    reachable_tag_variants, tag_dropout_cost,
+    MissingCaptions, SampleConditioning, TagDropoutCost, any_latent_missing, plan_for_step,
+    plan_with, prepare_with, reachable_tag_variants, tag_dropout_cost,
 };
 use crate::device_watch::{DeviceFailure, DeviceWatch, explain};
 use crate::event::{PhaseCounters, PhaseName, TrainEvent};
@@ -126,7 +126,7 @@ use std::path::{Path, PathBuf};
 /// The denoiser filename inside [`ModelConfig::base`]: an explicit
 /// `model.checkpoint` always wins; otherwise the variant default
 /// (`raw.safetensors` for Krea2/TinyKrea2, `turbo.safetensors` for
-/// Krea2Turbo).
+/// Krea2Turbo, the folder `transformer` for MOSS-Image).
 pub fn denoiser_filename(model: &ModelConfig) -> &str {
     match &model.checkpoint {
         Some(name) => name.as_str(),
@@ -201,7 +201,10 @@ pub(crate) fn tokenizer_path(model: &ModelConfig, base: &Path) -> PathBuf {
     )
 }
 
-/// The cache fingerprint for a Krea 2 variant's encoder outputs. The `enc32`
+/// The cache fingerprint for a variant's encoder outputs. MOSS-Image's has no
+/// `max_length`, since its captions are not padded; the rest is about Krea 2's.
+///
+/// The `enc32`
 /// marker records that the encode phase ran in f32 — caches produced by the
 /// earlier (numerically broken) reduced-precision encode path carry the old
 /// unmarked fingerprint and are invalidated by this rename. Turbo maps onto
@@ -236,6 +239,9 @@ pub fn encoder_fingerprint(variant: ModelVariant, max_length: usize) -> String {
     let arch = match variant {
         ModelVariant::Krea2 | ModelVariant::Krea2Turbo => "krea2",
         ModelVariant::TinyKrea2 => "tinykrea2",
+        ModelVariant::MossImage | ModelVariant::TinyMossImage => {
+            return FamilyInfo::of(variant).fingerprint;
+        }
     };
     format!("{arch}-ml{max_length}-enc32-t2")
 }
@@ -253,7 +259,8 @@ impl Trainer for DiffusionTrainer {
                 config.task
             );
         }
-        FamilyInfo::of(config.model.variant).check_supported(config)?;
+        let family = FamilyInfo::of(config.model.variant);
+        family.check_supported(config)?;
         if config.output.sample_every > 0 && config.sample.prompts.is_empty() {
             bail!(
                 "output.sample_every is {} but sample.prompts is empty; add a prompt to preview, \
@@ -264,8 +271,10 @@ impl Trainer for DiffusionTrainer {
         if config.lora.targets.is_empty() {
             bail!(
                 "lora.targets is empty — nothing would train. Add at least one \
-                 pattern, e.g. `targets: [{{ pattern: \"blocks\\\\.\" }}]` to adapt \
-                 every MMDiT trunk projection"
+                 pattern, e.g. `targets: [{{ pattern: \"{}\" }}]` to adapt \
+                 every {} trunk projection",
+                family.block_targets.replace('\\', "\\\\"),
+                family.denoiser_label
             );
         }
         validate_targets(&injectable_sites(config.model.variant), &config.lora)?;
@@ -387,26 +396,6 @@ impl DiffusionTrainer {
         // Validate before any backend work, identically on every backend.
         self.validate(config)?;
 
-        // Settled once, so that the exported metadata records what was used.
-        let family = FamilyInfo::of(config.model.variant);
-        let with_flow;
-        let mut flow_note = None;
-        let config = match family.flow_in_place_of(config.flow) {
-            Some(flow) => {
-                flow_note = Some(format!(
-                    "the flow section is at its defaults, so timesteps are drawn with {}'s own \
-                     settings: {flow:?}",
-                    family.name
-                ));
-                with_flow = TrainConfig {
-                    flow,
-                    ..config.clone()
-                };
-                &with_flow
-            }
-            None => config,
-        };
-
         // Resolve the resume plan HERE purely to fail fast (#180). The real
         // one is built in `run_training`, after the adapters exist; this call
         // is discarded. Without it a typo'd `resume.from`, or an unfinished
@@ -417,22 +406,37 @@ impl DiffusionTrainer {
         let resume_note = match &plan {
             Some(plan) => {
                 let denoiser = denoiser_path(&config.model, Path::new(&config.model.base));
-                let file = denoiser.file_name().map(|n| n.to_string_lossy());
-                crate::resume::check_same_run(plan, config, file.as_deref())?
+                let name = base_model_name(&denoiser);
+                crate::resume::check_same_run(plan, config, name.as_deref())?
             }
             None => None,
         };
         let newer_note = crate::resume::refuse_newer_checkpoint(config, plan.as_ref())?;
 
+        let variant = config.model.variant;
+        let targets_note = missed_blocks_warning(
+            &FamilyInfo::of(variant),
+            &injectable_sites(variant),
+            &config.lora,
+        )?;
+
         // The same check runs again where each file is loaded, which is after
-        // the dataset encode. A missing file is left to that load to report.
+        // the dataset encode. A denoiser or training adapter that is not there
+        // at all is left to that load to report; a denoiser with a shard missing
+        // is refused here.
         let base = PathBuf::from(&config.model.base);
-        let denoiser = (denoiser_path(&config.model, &base), WeightFile::Denoiser);
+        let denoiser = denoiser_path(&config.model, &base);
+        let denoiser = match denoiser.exists() {
+            true => crate::fp8::checkpoint_files(&denoiser, DENOISER_STEM)?,
+            false => Vec::new(),
+        };
         let adapter = training_adapter_path(&config.model, &base)
-            .map(|path| (path, WeightFile::TrainingAdapter));
-        for (path, kind) in std::iter::once(denoiser)
+            .map(|path| (path, WeightFile::TrainingAdapter))
+            .filter(|(path, _)| path.is_file());
+        for (path, kind) in denoiser
+            .into_iter()
+            .map(|path| (path, WeightFile::Denoiser))
             .chain(adapter)
-            .filter(|(path, _)| path.is_file())
         {
             crate::fp8::refuse_integer_weights(&path, kind)?;
         }
@@ -446,7 +450,8 @@ impl DiffusionTrainer {
         sink(TrainEvent::Started {
             total_steps: config.steps.max(1),
         });
-        for message in [resume_note, newer_note, flow_note].into_iter().flatten() {
+        let notes = [resume_note, newer_note, targets_note];
+        for message in notes.into_iter().flatten() {
             sink(TrainEvent::Warning { message });
         }
         std::fs::create_dir_all(&config.output.dir)
@@ -566,6 +571,15 @@ fn encode_with<F: ModelFamily>(
         let missing = MissingCaptions::find(&config.dataset, fingerprint)?;
         together = missing.len();
         if together > 0 {
+            // The images come after the captions, which can take hours.
+            let vae = vae_path(&config.model, Path::new(&config.model.base));
+            if !vae.is_file() && any_latent_missing(&config.dataset, fingerprint)? {
+                bail!(
+                    "the dataset has images to encode, which needs the VAE, and there is no file \
+                     at {}; set model.vae",
+                    vae.display()
+                );
+            }
             run.phase(
                 PhaseName::Encode,
                 format!("encoding {together} captions together"),
@@ -979,18 +993,46 @@ pub(crate) fn load_denoiser<D: Denoiser>(
     apply_tensors(init, tensors, &D::key_remap(), what, path, device)
 }
 
-/// The tensors of a denoiser checkpoint in `D`'s layout, not yet renamed. Each
-/// is read when it is used.
-fn denoiser_tensors<D: Denoiser>(path: &Path, what: &str) -> Result<Vec<PackTensor>> {
-    let (tensors, kind) = if crate::fp8::is_fp8_checkpoint(path)? {
-        (crate::fp8::load_fp8_snapshots(path), " (scaled fp8)")
-    } else {
-        let plain = crate::fp8::load_plain_snapshots(path, WeightFile::Denoiser);
-        (plain, "")
+/// The file name diffusers gives the weights in a `transformer/` folder.
+const DENOISER_STEM: &str = "diffusion_pytorch_model";
+
+/// The tensors of a denoiser checkpoint, a file or a folder of shards, in `D`'s
+/// layout and not yet renamed by [`Denoiser::key_remap`]. Each is read when it is
+/// used.
+pub fn denoiser_tensors<D: Denoiser>(path: &Path, what: &str) -> Result<Vec<PackTensor>> {
+    let mut tensors = Vec::new();
+    let mut names = HashSet::new();
+    for file in crate::fp8::checkpoint_files(path, DENOISER_STEM)? {
+        let (shard, kind) = if crate::fp8::is_fp8_checkpoint(&file)? {
+            (crate::fp8::load_fp8_snapshots(&file), " (scaled fp8)")
+        } else {
+            let plain = crate::fp8::load_plain_snapshots(&file, WeightFile::Denoiser);
+            (plain, "")
+        };
+        let shard =
+            shard.with_context(|| format!("loading {what}{kind} from {}", file.display()))?;
+        for tensor in &shard {
+            ensure!(
+                names.insert(tensor.name.clone()),
+                "{what} at {} holds '{}' in two of its files",
+                path.display(),
+                tensor.name
+            );
+        }
+        tensors.extend(shard);
+    }
+    D::adapt_checkpoint(tensors).with_context(|| format!("loading {what} from {}", path.display()))
+}
+
+/// What the adapter file calls the base model: the checkpoint's file name, or
+/// for a folder (`<model>/transformer`) the name of the model folder.
+fn base_model_name(denoiser: &Path) -> Option<String> {
+    let named = match denoiser.is_dir() {
+        true => denoiser.parent().filter(|p| p.file_name().is_some()),
+        false => None,
     };
-    tensors
-        .and_then(D::adapt_checkpoint)
-        .with_context(|| format!("loading {what}{kind} from {}", path.display()))
+    let name = named.unwrap_or(denoiser).file_name()?;
+    Some(name.to_string_lossy().into_owned())
 }
 
 /// Rename `tensors` by `remap` and load them into `module`, which has to
@@ -1825,9 +1867,7 @@ fn run_diffusion<F: ModelFamily>(
         buckets: &prepared.buckets,
         batches_per_epoch: plans.len(),
     };
-    let base_model_file = denoiser
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned());
+    let base_model_file = base_model_name(&denoiser);
     // `finished` is false for mid-run checkpoints: a step-5 file of a
     // 300-step run must not claim a training-finished time, or a consumer
     // computing duration from the pair gets a wrong answer for every

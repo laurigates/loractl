@@ -29,6 +29,8 @@
 //!   trunk projections (milestone 11).
 //! - [`MossDit`] — the MOSS-Image denoiser, with parity vs the official model
 //!   and LoRA sites on its blocks and its text refiner (#236).
+//! - [`qwen35`]/[`moss_cond`] — MOSS-Image's caption conditioner: the Qwen3.5
+//!   hybrid text trunk, encoded one decoder layer at a time (#236).
 //! - [`dataset`] — the image dataset pipeline: kohya-style folder scanning,
 //!   aspect-ratio bucketing, and one-time latent/conditioning caching
 //!   (milestone 12).
@@ -88,6 +90,7 @@ pub mod event;
 pub mod export;
 pub mod family;
 pub mod flow;
+pub mod flux2_vae;
 pub mod fp8;
 pub mod gpt2;
 pub mod hf;
@@ -99,9 +102,12 @@ mod loss_scale;
 pub mod metadata;
 pub mod mmdit;
 pub mod model;
+pub mod moss_cond;
 pub mod moss_dit;
+mod moss_image;
 pub mod probe;
 pub mod quant;
+pub mod qwen35;
 pub mod qwen3vl;
 pub mod qwen_vae;
 pub mod resume;
@@ -122,6 +128,7 @@ pub use config::{
 pub use diffusion_trainer::DiffusionTrainer;
 pub use event::{PhaseCounters, PhaseName, TrainEvent};
 pub use export::{ExportFormat, export_adapters, import_adapters};
+pub use flux2_vae::{Flux2Vae, Flux2VaeConfig};
 pub use gpt2::{Gpt2, Gpt2Config, Gpt2Trace};
 pub use history::{RunRecord, read_history};
 pub use lora::{LoraDelta, LoraLinear};
