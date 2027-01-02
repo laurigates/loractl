@@ -29,10 +29,9 @@ use crate::atomic_file::write_atomically;
 use crate::compute::cpu_device;
 use crate::config::{FlowConfig, ModelVariant, TrainConfig};
 use crate::dataset::{BUCKET_ALIGN, SampleConditioning};
-use crate::family::{Denoiser, DenoiserInputs};
+use crate::family::{Denoiser, DenoiserInputs, PreviewDecoder};
 use crate::flow::resolution_shift;
 use crate::mmdit::{patchify, unpatchify};
-use crate::qwen_vae::QwenVae;
 use crate::training_adapter::TrainingAdapter;
 use anyhow::{Context, Result, bail, ensure};
 use burn::tensor::{Device, Int, Tensor};
@@ -178,7 +177,7 @@ pub(crate) struct Sampler {
     /// Set when guidance needs it.
     pub negative: Option<SampleConditioning>,
     /// On the CPU, in f32.
-    pub vae: QwenVae,
+    pub vae: Box<dyn PreviewDecoder>,
     /// The adapter merged into the denoiser, which a preview cancels.
     pub training_adapter: Option<PathBuf>,
     pub output_dir: PathBuf,
@@ -250,13 +249,12 @@ impl Sampler {
             seed,
             shift,
         } = self.settings;
-        let cell = self.vae.config.spatial_compression();
+        let shape = self.vae.latent_shape(height, width);
         let schedule = timesteps(steps, shift);
         let negative = self.negative.as_ref().map(|n| n.load(device)).transpose()?;
         let negative = negative.as_ref().map(|n| (n, guidance));
         let mut latents = Vec::with_capacity(self.prompts.len());
         for (i, prompt) in self.prompts.iter().enumerate() {
-            let shape = [self.vae.config.z_dim, height / cell, width / cell];
             let noise = crate::draws::sample_noise(seed.wrapping_add(i as u64), shape, device);
             let prompt = prompt.load(device)?;
             let latent = denoise(

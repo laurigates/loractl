@@ -33,6 +33,8 @@
 //! - [`DiffusionTrainer`] — the end-to-end Krea 2 LoRA trainer composing all
 //!   of the above, exporting ComfyUI-loadable kohya-ss adapters
 //!   (milestone 14).
+//! - [`family`] — what [`DiffusionTrainer`] needs from a model family: the
+//!   denoiser's part of a step, its encoders and its file and cache names.
 //! - [`image_sample`] — preview images from the adapter while it trains (#221).
 //! - [`bench`] — throughput measurement for a real run: the burn-side adapter
 //!   over the `loractl-bench` harness, timing a [`Trainer`]'s steps off its
@@ -89,6 +91,7 @@ pub mod gpt2;
 pub mod hf;
 pub mod history;
 pub mod image_sample;
+mod krea2;
 pub mod lora;
 mod loss_scale;
 pub mod metadata;

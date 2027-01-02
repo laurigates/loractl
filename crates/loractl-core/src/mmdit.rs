@@ -1288,7 +1288,7 @@ impl Mmdit {
 /// then [`quantize_linear_weight_chunked`] under the row-chunk threshold);
 /// a `Quant` arm, or a `Plain` whose `d_in` is not a multiple of
 /// [`QUANT_BLOCK`], is left untouched.
-fn quantize_field(base: &mut BaseLinear, value: QuantValue, chunk_bytes: u64) {
+pub(crate) fn quantize_field(base: &mut BaseLinear, value: QuantValue, chunk_bytes: u64) {
     let BaseLinear::Plain(lin) = base else {
         return;
     };
