@@ -248,6 +248,15 @@
         "relates_to": [],
         "github_issues": []
       },
+      "ADR-0015": {
+        "path": "docs/adrs/0015-minimax-h3-feasibility-spike.md",
+        "title": "0015 — MiniMax H3 feasibility spike: the int4 base fits once AdaLN leaves the quantized set, the weights on the GPU host are pruned int8 repacks, and sequence length is the new bound",
+        "status": "Proposed",
+        "domain": null,
+        "relates_to": ["ADR-0013"],
+        "github_issues": [204],
+        "created": "2027-01-01"
+      },
       "ADR-0009": {
         "path": "docs/adrs/0009-bench-step-timing-mechanism.md",
         "title": "0009 — Step throughput is timed from the `TrainEvent` stream, fenced by the loss readback",
