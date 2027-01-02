@@ -679,3 +679,21 @@ fp8-reference:
 [group('maintenance')]
 lora-metadata-keys-reference:
     uv run reference/lora_metadata_keys_reference.py --out crates/loractl-core/tests/golden
+
+# Regenerate the MOSS-Image denoiser fixture from the official model at a pinned
+# commit, checked against ComfyUI's port (requires uv and network).
+[group('maintenance')]
+moss-dit-reference:
+    uv run reference/moss_dit_reference.py --out crates/loractl-core/tests/fixtures
+
+# Regenerate the key map ComfyUI builds for a MOSS-Image LoRA, from its source at
+# a pinned commit (requires uv and network).
+[group('maintenance')]
+moss-lora-keys-reference:
+    uv run reference/moss_lora_keys_reference.py --out crates/loractl-core/tests/golden
+
+# Regenerate the MOSS-Image flow conventions golden from ComfyUI, DiffSynth-Studio
+# and KohakuMossTrainer at pinned commits (requires uv and network).
+[group('maintenance')]
+moss-flow-reference:
+    uv run reference/moss_flow_reference.py --out crates/loractl-core/tests/golden

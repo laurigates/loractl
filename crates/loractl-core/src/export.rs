@@ -135,6 +135,28 @@ impl AdapterNameMapper for Krea2DiffusersMapper {
     }
 }
 
+/// MOSS-Image naming: `diffusion_model.` and the module path, with kohya
+/// suffixes (`diffusion_model.layers.0.proj.q.lora_down.weight`).
+///
+/// ComfyUI maps this name on every base: the native model with separate q/k/v,
+/// the native model with a fused `proj.qkv` (each of q, k and v patches its
+/// third of the rows), and the official custom node. The path without the
+/// prefix, which community files use, is unknown to the custom node. Pinned by
+/// `tests/moss_lora_keys.rs`.
+pub struct MossImageMapper;
+
+impl AdapterNameMapper for MossImageMapper {
+    fn down_key(&self, path: &str) -> String {
+        format!("diffusion_model.{path}.lora_down.weight")
+    }
+    fn up_key(&self, path: &str) -> String {
+        format!("diffusion_model.{path}.lora_up.weight")
+    }
+    fn alpha_key(&self, path: &str) -> String {
+        format!("diffusion_model.{path}.alpha")
+    }
+}
+
 /// The interop export format for [`export_adapters`].
 ///
 /// `KohyaSs` is the only variant implemented now; `PeftDiffusers` is reserved so
@@ -147,6 +169,9 @@ pub enum ExportFormat {
     /// Krea 2 diffusers-style naming — what ComfyUI's Krea 2 LoRA loader
     /// accepts (see [`Krea2DiffusersMapper`]).
     Krea2Diffusers,
+    /// MOSS-Image naming, which ComfyUI accepts on fused and separate q/k/v
+    /// bases (see [`MossImageMapper`]).
+    MossImage,
 }
 
 impl ExportFormat {
@@ -155,6 +180,7 @@ impl ExportFormat {
         match self {
             ExportFormat::KohyaSs => Box::new(KohyaMapper),
             ExportFormat::Krea2Diffusers => Box::new(Krea2DiffusersMapper),
+            ExportFormat::MossImage => Box::new(MossImageMapper),
         }
     }
 }
