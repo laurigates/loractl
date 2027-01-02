@@ -15,17 +15,18 @@ anchors:
     verified_at: 2027-01-02T07:24:45Z
     verified_commit: 26af2aae9b8047d800497a0a6a4d452e02740ada
   - claim: >
-      Every Mmdit checkpoint load must set `skip_enum_variants(true)` on the SafetensorsStore
-      builder, because the `BaseLinear` Plain/Quant module enum injects its active variant name
-      as a path segment; without it the checkpoint's `blocks.0.attn.wq.weight` never matches
-      `...wq.Plain.weight`, the tensors report as unused, and the base silently stays at random
-      init. `load_module` is the canonical site.
+      Every denoiser checkpoint load must skip enum variant names (the last argument of
+      `ModuleSnapshot::apply`, or `skip_enum_variants(true)` on a store), because the
+      `BaseLinear` Plain/Quant module enum injects its active variant name as a path
+      segment; without it the checkpoint's `blocks.0.attn.wq.weight` never matches
+      `...wq.Plain.weight`, the parameters report as missing and the tensors as unused.
+      `apply_tensors` is the canonical site.
     at:
-      - crates/loractl-core/src/diffusion_trainer.rs > load_module
-    hash: 2:0de908be2655
+      - crates/loractl-core/src/diffusion_trainer.rs > apply_tensors
+    hash: 2:48b194cde700
     id: c_18c63b4af45c1f080005
-    verified_at: 2027-01-02T07:34:25Z
-    verified_commit: ba6a6b1d2971db6f6b4f22124bd829b1e08751c7
+    verified_at: 2027-01-02T07:59:02Z
+    verified_commit: 493d9cc796eb289f2c239ba09608c60489e3f0e9
 refs: []
 ---
 

@@ -856,12 +856,12 @@ fn dispatch_checkpointing(
 /// (`Expected float dtype`), which aborted the process while unwinding. Only
 /// for modules whose parameters are all float, as every model here is.
 #[derive(Clone)]
-struct FloatParams {
+pub(crate) struct FloatParams {
     target: DType,
 }
 
 impl FloatParams {
-    fn on(device: &Device) -> Self {
+    pub(crate) fn on(device: &Device) -> Self {
         Self {
             target: device.settings().float_dtype.into(),
         }
@@ -892,10 +892,9 @@ impl ModuleAdapter for FloatParams {
     }
 }
 
-/// Load a component checkpoint into a freshly-initialized module.
-///
-/// `reject_unused` makes a file tensor that no parameter consumed an error, as
-/// [`load_fp8_module`] and [`load_quant_module`] do.
+/// Load an encoder checkpoint into a freshly-initialized module. Tensors that
+/// the module does not have are ignored: an encoder file also holds the parts
+/// training does not run.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn load_module<M: ModuleSnapshot>(
     mut module: M,
@@ -903,7 +902,6 @@ pub(crate) fn load_module<M: ModuleSnapshot>(
     remap: &[(&str, &str)],
     transpose_linears: bool,
     filter: Option<&str>,
-    reject_unused: bool,
     kind: WeightFile,
     device: &Device,
 ) -> Result<M> {
@@ -912,15 +910,7 @@ pub(crate) fn load_module<M: ModuleSnapshot>(
         .with_context(|| format!("loading {what} from {}", path.display()))?;
     let remapper = KeyRemapper::from_patterns(remap.to_vec())
         .unwrap_or_else(|e| panic!("invalid {what} remap patterns: {e}"));
-    // Skip enum-variant path segments: `Mmdit`'s `BaseLinear` sites are an
-    // enum in the module tree, and burn-store would otherwise inject the
-    // active variant name (`Plain`/`Quant`) into every key path
-    // (`blocks.0.attn.wq.Plain.weight`), so the checkpoint's
-    // `blocks.0.attn.wq.weight` would not match. Inert for enum-free modules
-    // (the VAE/text encoder) — they contain no `Enum:` container.
-    let mut store = SafetensorsStore::from_file(path)
-        .remap(remapper)
-        .skip_enum_variants(true);
+    let mut store = SafetensorsStore::from_file(path).remap(remapper);
     if let Some(pattern) = filter {
         store = store.with_regex(pattern).allow_partial(true);
     }
@@ -950,51 +940,76 @@ pub(crate) fn load_module<M: ModuleSnapshot>(
             result.missing
         );
     }
-    if reject_unused && !result.unused.is_empty() {
-        bail!(
-            "{what} at {} contains tensors the model does not consume: {:?}",
-            path.display(),
-            result.unused
-        );
-    }
     Ok(module)
 }
 
-/// Load a scaled-fp8 checkpoint into a freshly-initialized module — the fp8
-/// twin of [`load_module`] (M15, #82). [`crate::fp8::load_fp8_snapshots`]
-/// supplies the lazily-dequantizing f32 snapshots; the remap, the
-/// `PyTorchToBurnAdapter` linear transpose, [`FloatParams`], and
-/// `module.apply` are the exact machinery `SafetensorsStore::apply_to`
-/// drives on the bf16/f32 path, so both loads land byte-equivalent params.
+/// Load a scaled-fp8 checkpoint into a freshly-initialized module (M15, #82).
+/// [`crate::fp8::load_fp8_snapshots`] supplies the lazily-dequantizing f32
+/// snapshots; from there on it is the plain denoiser load.
 ///
-/// Unlike [`load_module`], `unused` is a hard error: after fp8 weights and
-/// their consumed `*_scale` sidecars are accounted for, leftover tensors
-/// (e.g. an fp8mixed repack's baked-in LoRA) mean the file is not a clean
-/// repack of the model this config names. The guard is sound only while
-/// [`Mmdit`] contains no burn normalization modules: the Applier's
-/// alternative-param-name lookup (serving burn LayerNorm/RmsNorm's
-/// `weight`→`gamma` rename) deliberately does not mark the file-side key
-/// visited, so adopting those modules would land their keys in `unused` and
-/// false-positive this error. Mmdit's norms are custom `ZRmsNorm` with
-/// param `scale`, which loads by name.
+/// Unused tensors are an error: after fp8 weights and their consumed `*_scale`
+/// sidecars are accounted for, leftovers (e.g. an fp8mixed repack's baked-in
+/// LoRA) mean the file is not a clean repack of the model this config names.
+/// The guard is sound only while the module contains no burn normalization
+/// modules: the Applier's alternative-param-name lookup (serving burn
+/// LayerNorm/RmsNorm's `weight`→`gamma` rename) deliberately does not mark the
+/// file-side key visited, so their keys would land in `unused` and
+/// false-positive this error. The denoisers here have norms of their own.
 pub fn load_fp8_module<M: ModuleSnapshot>(
-    mut module: M,
+    module: M,
     path: &Path,
     remap: &[(&str, &str)],
     what: &str,
     device: &Device,
 ) -> Result<M> {
-    let snapshots = crate::fp8::load_fp8_snapshots(path)
+    let tensors = crate::fp8::load_fp8_snapshots(path)
         .with_context(|| format!("loading {what} (scaled fp8) from {}", path.display()))?;
+    apply_tensors(module, tensors, remap, what, path, device)
+}
+
+/// Load a plain or scaled-fp8 denoiser checkpoint into `init`. Which of the two
+/// it is comes from the file header, never from the variant or the filename.
+pub(crate) fn load_denoiser<D: Denoiser>(
+    init: D,
+    path: &Path,
+    what: &str,
+    device: &Device,
+) -> Result<D> {
+    let tensors = denoiser_tensors::<D>(path, what)?;
+    apply_tensors(init, tensors, &D::key_remap(), what, path, device)
+}
+
+/// The tensors of a denoiser checkpoint in `D`'s layout, not yet renamed. Each
+/// is read when it is used.
+fn denoiser_tensors<D: Denoiser>(path: &Path, what: &str) -> Result<Vec<PackTensor>> {
+    let (tensors, kind) = if crate::fp8::is_fp8_checkpoint(path)? {
+        (crate::fp8::load_fp8_snapshots(path), " (scaled fp8)")
+    } else {
+        let plain = crate::fp8::load_plain_snapshots(path, WeightFile::Denoiser);
+        (plain, "")
+    };
+    tensors
+        .and_then(D::adapt_checkpoint)
+        .with_context(|| format!("loading {what}{kind} from {}", path.display()))
+}
+
+/// Rename `tensors` by `remap` and load them into `module`, which has to
+/// consume them all and get every parameter from them.
+fn apply_tensors<M: ModuleSnapshot>(
+    mut module: M,
+    tensors: Vec<PackTensor>,
+    remap: &[(&str, &str)],
+    what: &str,
+    path: &Path,
+    device: &Device,
+) -> Result<M> {
     let remapper = KeyRemapper::from_patterns(remap.to_vec())
         .unwrap_or_else(|e| panic!("invalid {what} remap patterns: {e}"));
-    let (snapshots, _) = remapper.remap(snapshots);
-    // Same adapter chain as [`load_module`]'s transpose_linears=true arm.
-    let cast = FloatParams::on(device);
-    let adapter: Box<dyn ModuleAdapter> = Box::new(PyTorchToBurnAdapter.chain(cast));
-    // `skip_enum_variants = true`: `Mmdit`'s `BaseLinear` enum sites must not
-    // inject a variant name into key paths — see [`load_module`].
-    let result = module.apply(snapshots, None, Some(adapter), true);
+    let (tensors, _) = remapper.remap(tensors);
+    let adapter = PyTorchToBurnAdapter.chain(FloatParams::on(device));
+    // The last argument skips enum variant names: a `BaseLinear` site would
+    // otherwise be looked up as `blocks.0.attn.wq.Plain.weight`.
+    let result = module.apply(tensors, None, Some(Box::new(adapter)), true);
     if !result.errors.is_empty() {
         bail!(
             "{what} load errors from {}: {:?}",
@@ -1011,8 +1026,7 @@ pub fn load_fp8_module<M: ModuleSnapshot>(
     }
     if !result.unused.is_empty() {
         bail!(
-            "{what} at {} contains tensors the model does not consume \
-             (not a clean scaled-fp8 repack of this architecture): {:?}",
+            "{what} at {} contains tensors the model does not consume: {:?}",
             path.display(),
             result.unused
         );
@@ -1102,7 +1116,7 @@ pub fn load_fp8_encoder(
 
 /// Load a checkpoint into an **already-[`into_quantized`](Mmdit::into_quantized)**
 /// MMDiT, quantizing each frozen base weight from the file **one tensor at a
-/// time** — the quantized twin of [`load_module`] / [`load_fp8_module`]
+/// time** — the quantized twin of `load_denoiser`
 /// (PR-B3, #96). `value` is the scheme the placeholders were built with
 /// ([`quant_value`](crate::quant::quant_value): `Q8S` for int8, `Q4S` for int4).
 ///
@@ -1181,13 +1195,7 @@ pub fn load_quant_module<D: Denoiser>(
 ) -> Result<D> {
     // 1. Lazy per-tensor snapshots (fp8 auto-detected from the header), remapped
     //    to module paths. Each materializes its tensor only when forced.
-    let snapshots = if crate::fp8::is_fp8_checkpoint(path)? {
-        crate::fp8::load_fp8_snapshots(path)
-            .with_context(|| format!("loading {what} (scaled fp8) from {}", path.display()))?
-    } else {
-        crate::fp8::load_plain_snapshots(path, WeightFile::Denoiser)
-            .with_context(|| format!("loading {what} from {}", path.display()))?
-    };
+    let snapshots = denoiser_tensors::<D>(path, what)?;
     let remapper = KeyRemapper::from_patterns(remap.to_vec())
         .unwrap_or_else(|e| panic!("invalid {what} remap patterns: {e}"));
     let (snapshots, _) = remapper.remap(snapshots);
@@ -1297,8 +1305,8 @@ pub fn load_quant_module<D: Denoiser>(
     }
 
     // 4. Applier over the REST — norms, modulations, first/last/projector, base
-    //    biases, and any Plain base weight. Same adapter chain as load_module's
-    //    transpose_linears=true / load_fp8_module path; `skip_enum_variants` so
+    //    biases, and any Plain base weight. Same adapter chain as
+    //    `apply_tensors`; `skip_enum_variants` so
     //    the BaseLinear enum sites don't inject `Plain`/`Quant` into key paths.
     let cast = FloatParams::on(device);
     let layout: Box<dyn ModuleAdapter> = Box::new(PyTorchToBurnAdapter.chain(cast));
@@ -1730,30 +1738,7 @@ fn run_diffusion<F: ModelFamily>(
         loaded.no_grad()
     } else {
         let init = family.init_denoiser(&base_device);
-        // Scaled-fp8 repacks are auto-detected from the file header, never from
-        // the variant or the filename — a bf16 official checkpoint and a local
-        // fp8 repack both route to the right loader under any name.
-        let mut plain = if crate::fp8::is_fp8_checkpoint(&denoiser)? {
-            load_fp8_module(
-                init,
-                &denoiser,
-                &F::Denoiser::key_remap(),
-                label,
-                &base_device,
-            )?
-        } else {
-            load_module(
-                init,
-                &denoiser,
-                &F::Denoiser::key_remap(),
-                true,
-                None,
-                true,
-                WeightFile::Denoiser,
-                &base_device,
-            )?
-        }
-        .no_grad();
+        let mut plain = load_denoiser(init, &denoiser, label, &base_device)?.no_grad();
         if let Some(path) = &training_adapter {
             emit_phase(
                 sink,

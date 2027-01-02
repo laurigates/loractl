@@ -84,7 +84,7 @@ use burn::tensor::{DType, Tensor, TensorData};
 /// intended semantics hold in every float dtype: masked contributions
 /// underflow to exactly 0 after the max shift, and fully-masked rows softmax
 /// to uniform garbage that valid positions never read.
-const MASK_NEG: f32 = -3.0e4;
+pub(crate) const MASK_NEG: f32 = -3.0e4;
 
 /// The trunk zero-pads the combined text+image sequence up to a multiple of
 /// this before the attention stack ([`Mmdit::forward`] step 4), exactly like
@@ -343,6 +343,7 @@ pub struct QkNorm {
 /// Per-token RoPE tables: `(cos, sin)`, each `[b, l, head_dim / 2]`, built
 /// from 3-axis integer positions with per-axis frequency bands (computed in
 /// f64, like the reference).
+#[derive(Debug, Clone)]
 pub struct RopeTables {
     /// Cosine table.
     pub cos: Tensor<3>,
@@ -567,7 +568,7 @@ impl BaseLinear {
 /// `path` (the M6 attach seam; `None` is the plain loaded forward). `base`
 /// carries whichever precision the frozen weight has — the seam is identical
 /// for [`BaseLinear::Plain`] and [`BaseLinear::Quant`].
-fn site<const D: usize>(
+pub(crate) fn site<const D: usize>(
     adapters: Option<&LoraAdapters>,
     path: &str,
     base: &BaseLinear,

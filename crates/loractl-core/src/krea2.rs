@@ -168,7 +168,6 @@ impl Krea2Encoders {
                 &Qwen3VlEncoder::key_remap(),
                 true,
                 Some(Qwen3VlEncoder::load_filter()),
-                false,
                 WeightFile::TextEncoder,
                 device,
             )?
@@ -296,7 +295,6 @@ fn load_vae(path: &Path, config: QwenVaeConfig, device: &Device) -> Result<QwenV
         &remap,
         false,
         None,
-        false,
         WeightFile::Vae,
         device,
     )?

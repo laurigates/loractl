@@ -311,6 +311,12 @@ test-qwen3vl-real:
 test-mmdit-real:
     cargo test --release -p loractl-core --features mmdit-real -- --ignored real_mmdit_truncated_forward_matches_krea2_golden
 
+# Run the opt-in real MOSS-Image denoiser parity test (needs
+# `just moss-dit-real-reference <denoiser>` first).
+[group('test')]
+test-moss-dit-real:
+    cargo test --release -p loractl-core --test moss_dit_parity -- --ignored the_real_weights_match_upstream
+
 # Run the opt-in real scaled-fp8 turbo proof (M15; depth-truncated like
 # test-mmdit-real). Pass the path to a ComfyUI-style scaled-fp8 checkpoint,
 # e.g. the local krea2_turbo_fp8_scaled.safetensors (13.1 GB).
@@ -679,3 +685,27 @@ fp8-reference:
 [group('maintenance')]
 lora-metadata-keys-reference:
     uv run reference/lora_metadata_keys_reference.py --out crates/loractl-core/tests/golden
+
+# Regenerate the MOSS-Image denoiser fixture from the official model at a pinned
+# commit, checked against ComfyUI's port (requires uv and network).
+[group('maintenance')]
+moss-dit-reference:
+    uv run reference/moss_dit_reference.py --out crates/loractl-core/tests/fixtures
+
+# Generate the (uncommitted) real-weight MOSS-Image golden from a downloaded
+# single-file denoiser, truncated to its first blocks (requires uv and network).
+[group('maintenance')]
+moss-dit-real-reference denoiser:
+    uv run reference/moss_dit_real_reference.py {{ quote(denoiser) }} --out crates/loractl-core/tests/fixtures
+
+# Regenerate the key map ComfyUI builds for a MOSS-Image LoRA, from its source at
+# a pinned commit (requires uv and network).
+[group('maintenance')]
+moss-lora-keys-reference:
+    uv run reference/moss_lora_keys_reference.py --out crates/loractl-core/tests/golden
+
+# Regenerate the MOSS-Image flow conventions golden from ComfyUI, DiffSynth-Studio
+# and KohakuMossTrainer at pinned commits (requires uv and network).
+[group('maintenance')]
+moss-flow-reference:
+    uv run reference/moss_flow_reference.py --out crates/loractl-core/tests/golden

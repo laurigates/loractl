@@ -24,6 +24,7 @@ use anyhow::{Result, bail};
 use burn::module::Module;
 use burn::tensor::quantization::QuantValue;
 use burn::tensor::{Device, Int, Tensor};
+use burn_store::burn_pack::Tensor as PackTensor;
 use std::cell::RefCell;
 use std::path::Path;
 
@@ -278,12 +279,20 @@ pub trait Denoiser: Module {
     /// Regex and replacement pairs that turn checkpoint keys into module paths.
     fn key_remap() -> Vec<(&'static str, &'static str)>;
 
+    /// Bring a checkpoint's tensors to this model's layout before their keys are
+    /// remapped. They are lazy and have to stay lazy: the file is larger than
+    /// the memory a quantized load may use.
+    fn adapt_checkpoint(tensors: Vec<PackTensor>) -> Result<Vec<PackTensor>> {
+        Ok(tensors)
+    }
+
     /// Replace the base linears with quantized placeholders of the same shape,
     /// split into row chunks above `chunk_bytes`.
     fn into_quantized_chunked(self, value: QuantValue, chunk_bytes: u64, device: &Device) -> Self;
 
     /// Every base linear [`into_quantized_chunked`](Self::into_quantized_chunked)
-    /// may quantize, with its module path.
+    /// may quantize, with its module path. A checkpoint weight is looked up as
+    /// `{path}.weight`.
     fn all_base_linears_mut(&mut self) -> Vec<(String, &mut BaseLinear)>;
 
     /// The token sequence `[b, l, width]` the first block reads, and the
