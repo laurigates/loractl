@@ -404,6 +404,21 @@ bench *args:
 h3-load-probe *args:
     cargo run --release -p loractl-core --features cuda --example h3_load_probe -- "$@"
 
+# #204 step probe: which sequence lengths a MiniMax H3 training step fits on the
+# card. Quantizes the same checkpoint on load at int4, then climbs a ladder of
+# clip shapes by sequence length, running a few block-checkpointed steps with
+# AdamW updates on synthetic items at each, and stops at the first that fails.
+# Prints one H3_STEP_PROBE_SHAPE line per shape (rows, losses, ms per step, the
+# predicted and the measured memory, device warnings) and an
+# H3_STEP_PROBE_SUMMARY with the largest length that fits. A shape that logged a
+# device warning is INVALID: it does not fit, and its numbers are not
+# measurements. No encoders and no dataset. Linux+NVIDIA; it reads the whole
+# card, so check what else holds memory first.
+# e.g. `just h3-step-probe <models>/diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors --shape 512x512x1 --shape 320x320x39`
+[group('probe')]
+h3-step-probe *args:
+    cargo run --release -p loractl-core --features cuda --example h3_step_probe -- "$@"
+
 # #217 decode-fraction probe: time the dataset scan's pixel work (read, Lanczos3
 # resize, center-crop, CHW pack) in ISOLATION: the pre-#197 loader, the current
 # one serial, and its bounded-window rayon form. Prints the arms plus the
