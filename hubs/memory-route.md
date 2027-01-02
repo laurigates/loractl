@@ -4,16 +4,17 @@ anchors:
   - claim: >
       `checkpointed_step` is a two-phase step, not a custom autodiff op: a capture
       forward runs the trunk graph-free on the plain device storing only each block's
-      input, then the backward replays each block on its own standalone graph. No
-      backward runs inside another: that deadlocked on burn 0.21, and burn 0.22 allows
-      it. It also requires `lora.dropout == 0`, since the capture forward runs without
-      autodiff.
+      input, then `reverse_sweep` replays each block on its own standalone graph,
+      dropped before the next is built. No backward runs inside another: that
+      deadlocked on burn 0.21, and burn 0.22 allows it. It also requires
+      `lora.dropout == 0`, since the capture forward runs without autodiff.
     at:
       - crates/loractl-core/src/block_ckpt.rs > checkpointed_step
-    hash: 2:140d0f9b979b
+      - crates/loractl-core/src/block_ckpt.rs > reverse_sweep
+    hash: 2:2969e6c12034
     id: c_18c63b4af2b909e00003
-    verified_at: 2026-12-25T18:19:53Z
-    verified_commit: 4043bb9cc287ee9cb61568264d4e0b5a689e77d5
+    verified_at: 2027-01-01T19:16:53Z
+    verified_commit: 2e506b3d395c9886ee340c96af9b594e3a9d6ef3
   - claim: >
       Every Mmdit checkpoint load must set `skip_enum_variants(true)` on the SafetensorsStore
       builder, because the `BaseLinear` Plain/Quant module enum injects its active variant name
@@ -42,7 +43,7 @@ Each one compiles, runs, and produces plausible output when broken.
 
 | If this regresses | You observe |
 |---|---|
-| The step goes back to one graph | Correct losses, and the peak grows from one block interior to 28 |
+| The step, or the sweep, goes back to one graph | Correct losses, and the peak grows from one block interior to 28 |
 | A load path drops `skip_enum_variants` | Base silently at random init; "Unused Tensors" |
 
 A green compile catches neither, which is why they are anchored here and not left to

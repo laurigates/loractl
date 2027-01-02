@@ -51,6 +51,11 @@
 //! - LoRA dropout must be 0: the capture forward runs on the plain
 //!   device where `Dropout` is identity, and a replay would redraw masks.
 //!   The trainer refuses `grad_checkpointing` + `lora.dropout > 0`.
+//!
+//! ## The sweep does not depend on the denoiser
+//!
+//! The per-block adapter subsets (`adapters_by_block`) and the reverse sweep
+//! (`reverse_sweep`) take the block replay as a function.
 
 use burn::module::Module;
 use burn::optim::GradientsParams;
@@ -93,26 +98,11 @@ pub fn checkpointed_step(
     let set_inner = set.valid();
     let cap = mmdit_inner.forward_capture(img, context, t, pos, mask, Some(&set_inner));
 
-    // Per-block adapter subsets, filtered by dot-terminated prefix so
-    // `blocks.1.` cannot match `blocks.10.attn.wq`. Parallel vecs keep the
-    // site paths adapter-lookup-compatible inside the replayed block.
-    let per_block: Vec<LoraAdapters> = (0..mmdit_inner.blocks.len())
-        .map(|i| {
-            let prefix = format!("blocks.{i}.");
-            let (deltas, targets) = set_inner
-                .targets
-                .iter()
-                .zip(&set_inner.deltas)
-                .filter(|(path, _)| path.starts_with(&prefix))
-                .map(|(path, delta)| (delta.clone(), path.clone()))
-                .unzip();
-            LoraAdapters { deltas, targets }
-        })
-        .collect();
+    let per_block = adapters_by_block(&set_inner, mmdit_inner.blocks.len());
 
     // Phase 2a — head graph: trunk output re-tracked, head lifted frozen,
     // the trainer's exact loss replicated, loss scale folded into the seed.
-    let (loss_value, mut grad_x) = {
+    let (loss_value, grad_x) = {
         let x2: Tensor<3> = Tensor::from_inner(cap.x_final).require_grad();
         let last2 = mmdit_inner.last.clone().no_grad();
         let t2 = Tensor::from_inner(cap.t_embed.clone());
@@ -129,28 +119,69 @@ pub fn checkpointed_step(
         (loss_value, grad_x)
     };
 
-    // Phase 2b — reverse sweep. Each iteration builds ONE standalone graph,
-    // extracts its gradients, and drops it before the next lift.
-    let mut out = GradientsParams::new();
-    for i in (0..mmdit_inner.blocks.len()).rev() {
+    // Phase 2b — reverse sweep, one standalone graph per block.
+    let out = reverse_sweep(&cap.block_inputs, &per_block, grad_x, |i, x2, adapters2| {
         let block2 = mmdit_inner.blocks[i].clone().no_grad();
-        let adapters2: LoraAdapters = per_block[i].clone().train();
-        let x2: Tensor<3> = Tensor::from_inner(cap.block_inputs[i].clone()).require_grad();
         let tvec2 = Tensor::from_inner(cap.tvec.clone());
         let rope2 = RopeTables {
             cos: Tensor::from_inner(cap.rope.cos.clone()),
             sin: Tensor::from_inner(cap.rope.sin.clone()),
         };
         let mask2 = Tensor::from_inner(cap.mask4.clone());
-
-        let out2 = block2.forward(
-            x2.clone(),
+        block2.forward(
+            x2,
             tvec2,
             &rope2,
             mask2,
-            Some(&adapters2),
+            Some(adapters2),
             &format!("blocks.{i}"),
-        );
+        )
+    });
+
+    Ok((loss_value, out))
+}
+
+/// The adapters of each of `blocks` trunk blocks: entry `i` holds the deltas
+/// of `set` whose path starts with `blocks.{i}.`, under their full paths, so a
+/// replayed block looks them up as the whole set would. The prefix ends in a
+/// dot, so `blocks.1.` does not match `blocks.10.attn.wq`.
+pub(crate) fn adapters_by_block(set: &LoraAdapters, blocks: usize) -> Vec<LoraAdapters> {
+    (0..blocks)
+        .map(|i| {
+            let prefix = format!("blocks.{i}.");
+            let (deltas, targets) = set
+                .targets
+                .iter()
+                .zip(&set.deltas)
+                .filter(|(path, _)| path.starts_with(&prefix))
+                .map(|(path, delta)| (delta.clone(), path.clone()))
+                .unzip();
+            LoraAdapters { deltas, targets }
+        })
+        .collect()
+}
+
+/// The reverse sweep of a block-checkpointed step: the adapter gradients of
+/// every block, from the gradient of the loss at the trunk's output.
+///
+/// `block_inputs[i]` is the input the capture forward gave block `i`,
+/// `per_block[i]` its adapters ([`adapters_by_block`]) and `grad_x` the
+/// gradient at the last block's output, all on the plain device.
+/// `replay(i, x, adapters)` runs block `i` on `x` with those adapters. It is
+/// called last block first, each time on a fresh autodiff graph that is
+/// dropped before the next block's is built, so one block interior is alive
+/// at a time.
+pub(crate) fn reverse_sweep(
+    block_inputs: &[Tensor<3>],
+    per_block: &[LoraAdapters],
+    mut grad_x: Tensor<3>,
+    replay: impl Fn(usize, Tensor<3>, &LoraAdapters) -> Tensor<3>,
+) -> GradientsParams {
+    let mut out = GradientsParams::new();
+    for i in (0..block_inputs.len()).rev() {
+        let adapters2: LoraAdapters = per_block[i].clone().train();
+        let x2: Tensor<3> = Tensor::from_inner(block_inputs[i].clone()).require_grad();
+        let out2 = replay(i, x2.clone(), &adapters2);
 
         // VJP seed: d/d(out2) Σ out2⊙g = g, bit-exact.
         let seed = Tensor::from_inner(grad_x);
@@ -169,6 +200,5 @@ pub fn checkpointed_step(
             .grad_remove(&mut grads)
             .expect("the block input feeds the block output — its gradient must exist");
     }
-
-    Ok((loss_value, out))
+    out
 }
