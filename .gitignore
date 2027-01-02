@@ -21,6 +21,11 @@
 /crates/loractl-core/tests/fixtures/qwen-vae-real/
 /crates/loractl-core/tests/fixtures/qwen_vae_real_golden.json
 
+# Real FLUX.2 VAE files and their golden, generated locally by
+# `just flux2-vae-real-reference` for the opt-in `flux2-vae-real` test (#238).
+# The tiny fixture IS committed (see tests/fixtures/tiny-flux2-vae/).
+/crates/loractl-core/tests/fixtures/flux2-vae-real/
+
 # Real Krea-2-Raw text-encoder parity fixtures (~18 GB f32 re-save + goldens),
 # generated locally by `just qwen3vl-real-reference` for the opt-in
 # `qwen3vl-real` test (M10) — never committed. The tiny Qwen3-VL fixture IS

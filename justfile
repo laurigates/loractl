@@ -143,6 +143,11 @@ lint-gpt2-real:
 lint-vae-real:
     cargo clippy -p loractl-core --all-targets --features qwen-vae-real -- -D warnings
 
+# Lint the opt-in flux2-vae-real feature path (compiles the ignored real-VAE test).
+[group('quality')]
+lint-flux2-vae-real:
+    cargo clippy -p loractl-core --all-targets --features flux2-vae-real -- -D warnings
+
 # Lint the opt-in qwen3vl-real feature path (compiles the ignored real-encoder test).
 [group('quality')]
 lint-qwen3vl-real:
@@ -298,6 +303,12 @@ test-gpt2-real:
 [group('test')]
 test-vae-real:
     cargo test --release -p loractl-core --features qwen-vae-real -- --ignored real_qwen_vae_encode_decode_matches_diffusers_golden
+
+# Run the opt-in real FLUX.2 VAE encode parity test (needs
+# `just flux2-vae-real-reference` first).
+[group('test')]
+test-flux2-vae-real:
+    cargo test --release -p loractl-core --features flux2-vae-real --test flux2_vae_real -- --ignored
 
 # Run the opt-in real Krea-2-Raw text-encoder parity test (needs
 # `just qwen3vl-real-reference` first). --release: a 4B-parameter forward.
@@ -628,6 +639,18 @@ vae-real-reference:
 [group('maintenance')]
 vae-native-reference:
     uv run reference/qwen_vae_native_reference.py --out crates/loractl-core/tests/fixtures
+
+# Regenerate the checked-in tiny FLUX.2 VAE fixture, both key layouts (torch +
+# diffusers via uv; fetches BFL's pinned autoencoder source).
+[group('maintenance')]
+flux2-vae-reference:
+    uv run reference/flux2_vae_reference.py --out crates/loractl-core/tests/fixtures
+
+# Download both real FLUX.2 VAE files from Comfy-Org/MOSS-Image + generate their
+# (uncommitted) golden for the opt-in parity test.
+[group('maintenance')]
+flux2-vae-real-reference:
+    uv run reference/flux2_vae_reference.py --real --out crates/loractl-core/tests/fixtures
 
 # Regenerate the checked-in tiny Qwen3-VL parity fixture (weights + golden;
 # torch + transformers via uv, no network — the tiny model is constructed locally).
