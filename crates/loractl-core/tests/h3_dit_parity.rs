@@ -499,13 +499,74 @@ fn a_row_no_index_set_names_is_zero_in_the_packed_sequence() {
     longer.position_ids.push([0.0; 3]);
 
     let packed = |layout: &H3Layout| {
-        let pre = model.prepare(video.clone(), audio.clone(), text.clone(), layout, None);
+        let pre = model.prepare(
+            video.clone(),
+            Some(audio.clone()),
+            text.clone(),
+            layout,
+            None,
+        );
         flatten(pre.x)
     };
     let (named, all) = (packed(&layout), packed(&longer));
     let (rows, extra) = all.split_at(named.len());
     assert_eq!(rows, named, "the named rows");
     assert_eq!(extra, vec![0.0; golden.config.hidden_size], "the extra row");
+}
+
+/// A sequence without audio rows runs. The text and video rows enter the block
+/// stack as they do beside audio rows, and the audio output has no rows.
+#[test]
+fn a_sequence_without_audio_rows_runs() {
+    let golden = golden();
+    let device = cpu_device();
+    let model = H3Dit::load(H3DitConfig::tiny(), Path::new(FULL), &device).expect("loads");
+    let (video, audio, text, layout) = inputs(&golden, &device);
+
+    // The fixture's sequence with its audio rows taken out.
+    let kept: Vec<usize> = (0..layout.seq_len())
+        .filter(|row| !layout.audio_indices.contains(row))
+        .collect();
+    let moved = |rows: &[usize]| -> Vec<usize> {
+        let at = |row: &usize| kept.iter().position(|k| k == row).expect("a kept row");
+        rows.iter().map(at).collect()
+    };
+    let silent = H3Layout {
+        timesteps: layout.timesteps.clone(),
+        timestep_indices: kept.iter().map(|&r| layout.timestep_indices[r]).collect(),
+        token_tags: kept.iter().map(|&r| layout.token_tags[r]).collect(),
+        position_ids: kept.iter().map(|&r| layout.position_ids[r]).collect(),
+        video_indices: moved(&layout.video_indices),
+        audio_indices: vec![],
+        text_indices: moved(&layout.text_indices),
+    };
+    assert_eq!(
+        silent.seq_len() + layout.audio_indices.len(),
+        layout.seq_len()
+    );
+    let [batch, _, audio_width] = audio.dims();
+    let no_audio = Tensor::<3>::zeros([batch, 0, audio_width], &device);
+
+    let with = model.forward_trace(video.clone(), audio, text.clone(), &layout);
+    let without = model.forward_trace(video, no_audio, text, &silent);
+
+    let hidden = golden.config.hidden_size;
+    let packed = flatten(with.after_scatter);
+    let expected: Vec<f32> = kept
+        .iter()
+        .flat_map(|&row| packed[row * hidden..(row + 1) * hidden].to_vec())
+        .collect();
+    assert_eq!(flatten(without.after_scatter), expected, "the packed rows");
+
+    assert_eq!(without.audio_out.dims(), [batch, 0, audio_width]);
+    assert_eq!(without.video_out.dims(), golden.video_out_shape);
+    let (quiet, loud) = (flatten(without.video_out), flatten(with.video_out));
+    assert!(quiet.iter().all(|v| v.is_finite()), "{quiet:?}");
+    // Attention no longer reads the audio rows, so the video output moves.
+    assert!(
+        max_abs_diff(&quiet, &loud) > 1e-3,
+        "the audio rows were read"
+    );
 }
 
 #[test]
