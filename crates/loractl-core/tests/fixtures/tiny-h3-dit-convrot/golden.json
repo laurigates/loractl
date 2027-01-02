@@ -1,0 +1,1 @@
+{"comfy_kitchen": "0.2.44", "group_size": 16, "layers": 8, "tensors": 60, "dtypes": {"bfloat16": 20, "float16": 6, "float32": 18, "int8": 8, "uint8": 8}}
