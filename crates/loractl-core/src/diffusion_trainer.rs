@@ -84,12 +84,13 @@ use crate::dataset::{
 use crate::device_watch::{DeviceFailure, DeviceWatch, explain};
 use crate::event::{PhaseCounters, PhaseName, TrainEvent};
 use crate::export::{ExportFormat, export_adapters_checked, import_adapters};
+use crate::family::{Denoiser, DenoiserInputs};
 use crate::flow::{interpolate, resolve_shift, velocity_target};
 use crate::fp8::WeightFile;
 use crate::image_sample::{SampleSettings, Sampler};
 use crate::loss_scale::LossScale;
 use crate::metadata::LoraMetadata;
-use crate::mmdit::{BaseLinear, Mmdit, MmditConfig, krea2_positions, patchify};
+use crate::mmdit::{BaseLinear, Mmdit, MmditConfig, patchify};
 use crate::quant::{quant_value, quantize_linear_weight_chunked};
 use crate::qwen_vae::{QwenVae, QwenVaeConfig};
 use crate::qwen3vl::{Qwen3VlConditioner, Qwen3VlConfig, Qwen3VlEncoder};
@@ -1276,8 +1277,8 @@ pub fn load_fp8_encoder(
 // The signature is a two-caller internal seam (trainer + on-box probe), and a
 // one-off params struct would only move the same names one level down.
 #[allow(clippy::too_many_arguments)]
-pub fn load_quant_module(
-    mut module: Mmdit,
+pub fn load_quant_module<D: Denoiser>(
+    mut module: D,
     path: &Path,
     remap: &[(&str, &str)],
     what: &str,
@@ -1286,7 +1287,7 @@ pub fn load_quant_module(
     mut adapter: Option<AdapterMerge>,
     device: &Device,
     sink: &mut dyn FnMut(TrainEvent),
-) -> Result<Mmdit> {
+) -> Result<D> {
     // 1. Lazy per-tensor snapshots (fp8 auto-detected from the header), remapped
     //    to module paths. Each materializes its tensor only when forced.
     let snapshots = if crate::fp8::is_fp8_checkpoint(path)? {
@@ -2110,17 +2111,14 @@ fn run_diffusion(
             patch,
         );
 
-        // Token layout: text first, image tokens on the patch grid.
-        let img_tokens = patchify(xt, patch);
-        let txt_len = batch.conditioning.dims()[1];
-        let pos = krea2_positions(txt_len, gh, gw, b);
-        let mask = crate::compute::cat(
-            vec![
-                batch.mask.clone().float(),
-                Tensor::ones([b, gh * gw], &device),
-            ],
-            1,
-        );
+        let inputs = DenoiserInputs {
+            image: patchify(xt, patch),
+            grid: [gh, gw],
+            t,
+            text_lengths: vec![batch.conditioning.dims()[1]; b],
+            text: batch.conditioning,
+            text_mask: batch.mask,
+        };
 
         let grads = if let Some(mmdit_inner) = mmdit_inner
             .as_ref()
@@ -2137,11 +2135,7 @@ fn run_diffusion(
             let stepped = crate::block_ckpt::checkpointed_step(
                 mmdit_inner,
                 &set,
-                img_tokens.inner(),
-                batch.conditioning.clone().inner(),
-                t.inner(),
-                pos,
-                mask.inner(),
+                inputs.inner(),
                 target.inner(),
                 loss_scale.scale(),
             );
@@ -2157,14 +2151,7 @@ fn run_diffusion(
             grads
         } else {
             crate::probe::phase("FORWARD_START", step);
-            let pred = mmdit.forward_with_adapters(
-                img_tokens,
-                batch.conditioning.clone(),
-                t,
-                pos,
-                mask,
-                &set,
-            );
+            let pred = mmdit.velocity(inputs, &set);
 
             let diff = pred - target;
             let loss = diff.clone().mul(diff).mean();

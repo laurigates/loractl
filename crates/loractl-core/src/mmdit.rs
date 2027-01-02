@@ -68,6 +68,7 @@
 use crate::adapters::{LoraAdapters, LoraSite};
 use crate::compute::cat;
 use crate::config::{DEFAULT_DEQUANT_CHUNK_MIB, ModelVariant};
+use crate::family::{Denoiser, DenoiserInputs};
 use crate::quant::{QUANT_BLOCK, quantize_linear_weight_chunked};
 use burn::module::{Module, Param};
 use burn::nn::{Gelu, Linear, LinearConfig};
@@ -892,7 +893,7 @@ impl SingleStreamBlock {
 }
 
 impl SingleStreamBlock {
-    pub(crate) fn forward(
+    fn forward(
         &self,
         x: Tensor<3>,
         tvec: Tensor<3>,
@@ -929,7 +930,7 @@ pub struct LastLayer {
 }
 
 impl LastLayer {
-    pub(crate) fn forward(&self, x: Tensor<3>, t: Tensor<3>) -> Tensor<3> {
+    fn forward(&self, x: Tensor<3>, t: Tensor<3>) -> Tensor<3> {
         let (scale, shift) = self.modulation.forward(t);
         let x = (scale + 1.0) * self.norm.forward(x) + shift;
         self.linear.forward(x)
@@ -964,46 +965,27 @@ pub struct TextMlp {
     pub fc2: BaseLinear,
 }
 
-/// The pre-trunk state `prepare_trunk` hands the trunk loop and head — one
-/// computation shared byte-identically by `forward_inner` and
-/// [`Mmdit::forward_capture`].
+/// The pre-trunk state `prepare_trunk` hands the trunk loop and head.
 struct PreTrunk {
     /// Text + image tokens, concatenated and padded to a multiple of 256.
     combined: Tensor<3>,
-    /// The 6-way modulation vector, `[b, 1, 6·features]`.
-    tvec: Tensor<3>,
-    /// The timestep embedding after `tmlp`, `[b, 1, features]` — the head's
-    /// modulation input.
-    t_embed: Tensor<3>,
-    /// RoPE cos/sin tables over the padded sequence.
-    rope: RopeTables,
-    /// The additive attention mask, `[b, 1, l, l]`.
-    mask4: Tensor<4>,
-    txt_len: usize,
-    img_len: usize,
+    context: TrunkContext,
     // Trace intermediates (forward_inner's MmditTrace).
     after_first: Tensor<3>,
     after_txtfusion: Tensor<3>,
     after_txtmlp: Tensor<3>,
 }
 
-/// Everything [`Mmdit::forward_capture`] records for the #134
-/// block-checkpointed backward: each trunk block's input plus the shared
-/// per-step constants a block replay needs. All tensors live on the plain
-/// inner backend — the memory cost is `blocks.len()` residual-stream tensors
-/// (`[b, l, features]`), nothing block-internal.
-pub struct TrunkCapture {
-    /// The input to trunk block `i` (`block_inputs[i]`), in forward order.
-    pub block_inputs: Vec<Tensor<3>>,
-    /// The trunk output — the head's input.
-    pub x_final: Tensor<3>,
-    /// The 6-way modulation vector, shared by every block.
+/// What the trunk blocks and the head share within a step.
+pub struct TrunkContext {
+    /// The 6-way modulation vector, `[b, 1, 6·features]`.
     pub tvec: Tensor<3>,
-    /// The timestep embedding after `tmlp` — the head's modulation input.
+    /// The timestep embedding after `tmlp`, `[b, 1, features]`: the head's
+    /// modulation input.
     pub t_embed: Tensor<3>,
-    /// RoPE tables over the padded sequence, shared by every block.
+    /// RoPE tables over the padded sequence.
     pub rope: RopeTables,
-    /// The additive attention mask, shared by every block.
+    /// The additive attention mask, `[b, 1, l, l]`.
     pub mask4: Tensor<4>,
     /// Text-token count (the head slices image tokens back out with these).
     pub txt_len: usize,
@@ -1386,8 +1368,7 @@ impl Mmdit {
     }
 
     /// Everything the trunk and head consume, computed once before the block
-    /// loop (a pure extraction of `forward_inner`'s pre-trunk stages so the
-    /// #134 capture path can share them byte-identically).
+    /// loop.
     fn prepare_trunk(
         &self,
         img: Tensor<3>,
@@ -1442,12 +1423,14 @@ impl Mmdit {
 
         PreTrunk {
             combined,
-            tvec,
-            t_embed: t,
-            rope,
-            mask4,
-            txt_len: txtlen,
-            img_len: imglen,
+            context: TrunkContext {
+                tvec,
+                t_embed: t,
+                rope,
+                mask4,
+                txt_len: txtlen,
+                img_len: imglen,
+            },
             after_first,
             after_txtfusion,
             after_txtmlp,
@@ -1468,27 +1451,19 @@ impl Mmdit {
 
         // 5. The trunk.
         let mut after_block0 = combined.clone();
-        for (i, block) in self.blocks.iter().enumerate() {
-            combined = block.forward(
-                combined,
-                pre.tvec.clone(),
-                &pre.rope,
-                pre.mask4.clone(),
-                adapters,
-                &format!("blocks.{i}"),
-            );
+        for i in 0..self.blocks.len() {
+            combined = self.run_block(i, combined, &pre.context, adapters);
             if i == 0 {
                 after_block0 = combined.clone();
             }
         }
 
         // 6. Head, then slice the image tokens back out.
-        let final_ = self.last.forward(combined, pre.t_embed);
-        let output = final_.narrow(1, pre.txt_len, pre.img_len);
+        let output = self.head(combined, &pre.context);
 
         MmditTrace {
             after_first: pre.after_first,
-            tvec: pre.tvec,
+            tvec: pre.context.tvec,
             after_txtfusion: pre.after_txtfusion,
             after_txtmlp: pre.after_txtmlp,
             after_block0,
@@ -1496,45 +1471,99 @@ impl Mmdit {
         }
     }
 
-    /// The #134 capture forward: run the pre-trunk stages and the trunk
-    /// exactly as [`forward_with_adapters`] would, but **record each block's
-    /// input** and stop before the head. The block-checkpointed trainer path
-    /// (`block_ckpt::checkpointed_step`) runs this on the plain inner backend
-    /// — no autodiff graph exists during the trunk, so nothing is pinned —
-    /// then replays single blocks on small standalone graphs in backward.
-    pub fn forward_capture(
+    fn run_block(
         &self,
-        img: Tensor<3>,
-        context: Tensor<4>,
-        t: Tensor<1>,
-        pos: Positions,
-        mask: Tensor<2>,
+        index: usize,
+        x: Tensor<3>,
+        context: &TrunkContext,
         adapters: Option<&LoraAdapters>,
-    ) -> TrunkCapture {
-        let pre = self.prepare_trunk(img, context, t, pos, mask, adapters);
-        let mut x = pre.combined;
-        let mut block_inputs = Vec::with_capacity(self.blocks.len());
-        for (i, block) in self.blocks.iter().enumerate() {
-            block_inputs.push(x.clone());
-            x = block.forward(
-                x,
-                pre.tvec.clone(),
-                &pre.rope,
-                pre.mask4.clone(),
-                adapters,
-                &format!("blocks.{i}"),
-            );
+    ) -> Tensor<3> {
+        self.blocks[index].forward(
+            x,
+            context.tvec.clone(),
+            &context.rope,
+            context.mask4.clone(),
+            adapters,
+            &Self::block_path(index),
+        )
+    }
+}
+
+impl Denoiser for Mmdit {
+    type Context = TrunkContext;
+
+    fn patch(&self) -> usize {
+        self.config.patch
+    }
+
+    fn key_remap() -> Vec<(&'static str, &'static str)> {
+        Mmdit::key_remap().to_vec()
+    }
+
+    fn into_quantized_chunked(self, value: QuantValue, chunk_bytes: u64, device: &Device) -> Self {
+        Mmdit::into_quantized_chunked(self, value, chunk_bytes, device)
+    }
+
+    fn all_base_linears_mut(&mut self) -> Vec<(String, &mut BaseLinear)> {
+        Mmdit::all_base_linears_mut(self)
+    }
+
+    /// Text first, then the image tokens on the patch grid.
+    fn prepare(
+        &self,
+        inputs: DenoiserInputs,
+        adapters: &LoraAdapters,
+    ) -> (Tensor<3>, TrunkContext) {
+        let [rows, columns] = inputs.grid;
+        let [b, txt_len, ..] = inputs.text.dims();
+        let image_mask = Tensor::ones([b, rows * columns], &inputs.image.device());
+        let pre = self.prepare_trunk(
+            inputs.image,
+            inputs.text,
+            inputs.t,
+            krea2_positions(txt_len, rows, columns, b),
+            cat(vec![inputs.text_mask.float(), image_mask], 1),
+            Some(adapters),
+        );
+        (pre.combined, pre.context)
+    }
+
+    fn track(context: &TrunkContext) -> TrunkContext {
+        TrunkContext {
+            tvec: Tensor::from_inner(context.tvec.clone()),
+            t_embed: Tensor::from_inner(context.t_embed.clone()),
+            rope: RopeTables {
+                cos: Tensor::from_inner(context.rope.cos.clone()),
+                sin: Tensor::from_inner(context.rope.sin.clone()),
+            },
+            mask4: Tensor::from_inner(context.mask4.clone()),
+            txt_len: context.txt_len,
+            img_len: context.img_len,
         }
-        TrunkCapture {
-            block_inputs,
-            x_final: x,
-            tvec: pre.tvec,
-            t_embed: pre.t_embed,
-            rope: pre.rope,
-            mask4: pre.mask4,
-            txt_len: pre.txt_len,
-            img_len: pre.img_len,
-        }
+    }
+
+    fn block_count(&self) -> usize {
+        self.blocks.len()
+    }
+
+    fn block_path(index: usize) -> String {
+        format!("blocks.{index}")
+    }
+
+    fn block(
+        &self,
+        index: usize,
+        x: Tensor<3>,
+        context: &TrunkContext,
+        adapters: &LoraAdapters,
+    ) -> Tensor<3> {
+        self.run_block(index, x, context, Some(adapters))
+    }
+
+    fn head(&self, x: Tensor<3>, context: &TrunkContext) -> Tensor<3> {
+        self.last
+            .forward(x, context.t_embed.clone())
+            .narrow(1, context.txt_len, context.img_len)
     }
 }
 

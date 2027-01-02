@@ -46,6 +46,7 @@
 
 use crate::adapters::LoraAdapters;
 use crate::event::TrainEvent;
+use crate::family::Denoiser;
 use crate::fp8::WeightFile;
 use crate::lora::LoraDelta;
 use crate::mmdit::{BaseLinear, Mmdit};
@@ -410,11 +411,11 @@ impl AdapterMerge {
     }
 }
 
-/// Merge an external training adapter at `path` into `mmdit`'s frozen base,
+/// Merge an external training adapter at `path` into `denoiser`'s frozen base,
 /// folding `(alpha/rank)·B·A` into each targeted full-precision site.
 ///
 /// Matches over **every** base linear in the trunk, the text-fusion blocks, and
-/// the time/text projections ([`Mmdit::all_base_linears_mut`]) — not only the
+/// the time/text projections ([`Denoiser::all_base_linears_mut`]) — not only the
 /// LoRA-injectable subset — so a broad assistant adapter (which may target
 /// `attn.gate`, the fusion blocks, or the `t*`/`txt*` projections) folds in
 /// fully rather than blocking the run. Every site the adapter names must still
@@ -422,14 +423,16 @@ impl AdapterMerge {
 /// misshaped key is a hard error. So is a site that is already quantized
 /// (`BaseLinear::Quant`): that base takes its adapter while it loads. Returns
 /// the number of sites merged and emits a summary [`TrainEvent::Warning`].
-pub fn merge_training_adapter(
-    mmdit: &mut Mmdit,
+///
+/// The file's keys are read as Krea 2's ([`TrainingAdapter::from_file`]).
+pub fn merge_training_adapter<D: Denoiser>(
+    denoiser: &mut D,
     path: &Path,
     device: &Device,
     sink: &mut dyn FnMut(TrainEvent),
 ) -> Result<usize> {
     let mut merge = AdapterMerge::open(path, device, sink)?;
-    let bases = mmdit.all_base_linears_mut();
+    let bases = denoiser.all_base_linears_mut();
     merge.check_sites(bases.iter().map(|(site, _)| site.as_str()))?;
     for (site, base) in bases {
         match base {

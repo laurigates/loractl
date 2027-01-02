@@ -82,6 +82,7 @@ mod draws;
 pub mod envelope;
 pub mod event;
 pub mod export;
+pub mod family;
 pub mod flow;
 pub mod fp8;
 pub mod gpt2;
