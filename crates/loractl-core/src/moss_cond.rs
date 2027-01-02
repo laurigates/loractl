@@ -50,7 +50,9 @@
 //! state, and frees it. What is resident is the embedding table in the file's
 //! dtype before the first layer (2 GB in bf16), then one layer (0.9 GB, and up
 //! to half as much again while it loads), and throughout the hidden states of
-//! all captions (16 KB a token).
+//! all captions (16 KB a token). Every fourth layer attends over all pairs of
+//! tokens, one caption at a time. That takes two copies of its scores and a
+//! mask, 2.2 GB for a caption of 4096 tokens and 5 MB for one of 200.
 //!
 //! Like the rest of `loractl-core`, this module emits no output and imports
 //! no CLI. Parity: `tests/moss_cond_parity.rs`; memory:

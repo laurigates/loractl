@@ -255,16 +255,14 @@ impl ZeroCentredRmsNorm {
     }
 }
 
-/// The RoPE tables and causal mask of one sequence length. They depend on
-/// nothing else, so sequences of equal length share them.
+/// The RoPE tables of one sequence length. They depend on nothing else, so
+/// sequences of equal length share them.
 #[derive(Debug, Clone)]
 pub struct SequenceTables {
     /// `cos` per position, `[len, rotary_dim]`.
     pub cos: Tensor<2>,
     /// `sin` per position, `[len, rotary_dim]`.
     pub sin: Tensor<2>,
-    /// Additive causal mask, `[1, 1, len, len]`.
-    mask: Tensor<4>,
 }
 
 impl SequenceTables {
@@ -287,14 +285,9 @@ impl SequenceTables {
             let values: Vec<f32> = angles.iter().map(|&a| f(a)).collect();
             Tensor::<2>::from_data(TensorData::new(values, [len, dim]), device)
         };
-        let mut mask = vec![0.0f32; len * len];
-        for (row, values) in mask.chunks_mut(len.max(1)).enumerate() {
-            values[row + 1..].fill(MASK_NEG);
-        }
         Self {
             cos: table(f32::cos),
             sin: table(f32::sin),
-            mask: Tensor::<4>::from_data(TensorData::new(mask, [1, 1, len, len]), device),
         }
     }
 
@@ -575,6 +568,16 @@ fn linear(d_in: usize, d_out: usize, device: &Device) -> Linear {
     LinearConfig::new(d_in, d_out).with_bias(false).init(device)
 }
 
+/// The additive causal mask `[1, 1, len, len]`. It takes 67 MB at 4096 tokens,
+/// so it lives only as long as the attention that reads it.
+fn causal_mask(len: usize, device: &Device) -> Tensor<4> {
+    let mut mask = vec![0.0f32; len * len];
+    for (row, values) in mask.chunks_mut(len.max(1)).enumerate() {
+        values[row + 1..].fill(MASK_NEG);
+    }
+    Tensor::from_data(TensorData::new(mask, [1, 1, len, len]), device)
+}
+
 /// The softmax token mixer with an output gate (`Qwen3_5Attention`) — see
 /// the [module docs](self).
 #[derive(Module, Debug)]
@@ -644,6 +647,7 @@ impl GatedAttention {
     /// Mix `[1, len, hidden]`.
     pub fn forward(&self, x: Tensor<3>, tables: &SequenceTables) -> Tensor<3> {
         let [_, len, _] = x.dims();
+        let device = x.device();
         let (heads, kv) = (
             self.config.num_attention_heads,
             self.config.num_key_value_heads,
@@ -669,7 +673,7 @@ impl GatedAttention {
         let scores = q
             .matmul(per_query(k).swap_dims(2, 3))
             .mul_scalar((width as f64).powf(-0.5))
-            + tables.mask.clone();
+            + causal_mask(len, &device);
         let mixed = softmax(scores, 3).matmul(per_query(v)).swap_dims(1, 2);
         let gated = mixed * sigmoid(gate);
         self.o_proj.forward(gated.reshape([1, len, heads * width]))
