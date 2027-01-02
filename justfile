@@ -389,6 +389,21 @@ step-probe *args:
 bench *args:
     cargo run --release -p loractl-core --features cuda --example bench_step -- "$@"
 
+# #204 real-checkpoint load probe: quantize the MiniMax H3 denoiser on load
+# (int4 by default) from the pruned int8 ConvRot checkpoint ComfyUI uses, one
+# tensor at a time, then run one forward on a seeded 256-row text-to-video
+# sequence. Prints one H3_LOAD_PROBE_SUMMARY line: what the header holds, the
+# quantized sites, the card before, at its peak, after the load and after the
+# reclaim, the allocator's own count, wall time, and whether the output is
+# finite. It fails on a missing or unused tensor, a device warning or a
+# non-finite value. There is no backward pass, and a finite output is not
+# parity. Linux+NVIDIA; the int4 base took 15.7 GiB of the card with random
+# tensors in the real shapes (#204), so check what else holds memory first.
+# e.g. `just h3-load-probe <models>/diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors`
+[group('probe')]
+h3-load-probe *args:
+    cargo run --release -p loractl-core --features cuda --example h3_load_probe -- "$@"
+
 # #217 decode-fraction probe: time the dataset scan's pixel work (read, Lanczos3
 # resize, center-crop, CHW pack) in ISOLATION: the pre-#197 loader, the current
 # one serial, and its bounded-window rayon form. Prints the arms plus the
