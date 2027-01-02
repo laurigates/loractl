@@ -7,7 +7,8 @@ anchors:
       input, then `reverse_sweep` replays each block on its own standalone graph,
       dropped before the next is built. No backward runs inside another: that
       deadlocked on burn 0.21, and burn 0.22 allows it. It also requires
-      `lora.dropout == 0`, since the capture forward runs without autodiff.
+      `lora.dropout == 0`, since the capture forward runs without autodiff. The
+      MiniMax H3 step (`h3_step::checkpointed_step`) runs the same sweep.
     at:
       - crates/loractl-core/src/block_ckpt.rs > checkpointed_step
       - crates/loractl-core/src/block_ckpt.rs > reverse_sweep

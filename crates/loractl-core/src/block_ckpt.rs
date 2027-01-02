@@ -52,10 +52,12 @@
 //!   device where `Dropout` is identity, and a replay would redraw masks.
 //!   The trainer refuses `grad_checkpointing` + `lora.dropout > 0`.
 //!
-//! ## The sweep does not depend on the denoiser
+//! ## Shared with the MiniMax H3 step
 //!
 //! The per-block adapter subsets (`adapters_by_block`) and the reverse sweep
-//! (`reverse_sweep`) take the block replay as a function.
+//! (`reverse_sweep`) do not depend on the denoiser: the sweep takes the block
+//! replay as a function. [`crate::h3_step::checkpointed_step`] runs the same
+//! two over H3's blocks, with its own capture forward and head.
 
 use burn::module::Module;
 use burn::optim::GradientsParams;
