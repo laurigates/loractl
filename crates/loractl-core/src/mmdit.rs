@@ -566,7 +566,7 @@ impl BaseLinear {
 /// `path` (the M6 attach seam; `None` is the plain loaded forward). `base`
 /// carries whichever precision the frozen weight has — the seam is identical
 /// for [`BaseLinear::Plain`] and [`BaseLinear::Quant`].
-fn site<const D: usize>(
+pub(crate) fn site<const D: usize>(
     adapters: Option<&LoraAdapters>,
     path: &str,
     base: &BaseLinear,
@@ -1306,7 +1306,7 @@ impl Mmdit {
 /// then [`quantize_linear_weight_chunked`] under the row-chunk threshold);
 /// a `Quant` arm, or a `Plain` whose `d_in` is not a multiple of
 /// [`QUANT_BLOCK`], is left untouched.
-fn quantize_field(base: &mut BaseLinear, value: QuantValue, chunk_bytes: u64) {
+pub(crate) fn quantize_field(base: &mut BaseLinear, value: QuantValue, chunk_bytes: u64) {
     let BaseLinear::Plain(lin) = base else {
         return;
     };

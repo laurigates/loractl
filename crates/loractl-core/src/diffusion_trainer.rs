@@ -26,8 +26,8 @@
 //! The denoiser filename is the variant default — `raw.safetensors` for
 //! `krea2`/`tiny-krea2`, `turbo.safetensors` for `krea2-turbo` — unless
 //! `model.checkpoint` names another file within `base` (M15, #82); see
-//! [`denoiser_filename`]. Scaled-fp8 repacks are auto-detected from the
-//! file header and load through [`load_fp8_module`].
+//! [`denoiser_filename`]. Scaled-fp8 and int8 ConvRot repacks are auto-detected
+//! from the file header and load through [`load_fp8_module`].
 //!
 //! Each component can also live **outside** `base` via the
 //! `model.{denoiser,text_encoder,vae,tokenizer}` path overrides — so a
@@ -624,9 +624,9 @@ fn encode_phase(
         if conditioner.is_none() {
             // Before the encoder load below — see `ensure_tokenizer`.
             let tokenizer_path = ensure_tokenizer()?;
-            // A ComfyUI fp8 text encoder (F8_E4M3 text weights) is
-            // auto-detected from the file header and goes through the fp8
-            // snapshot loader; a bf16/f32 file takes the burn-store path.
+            // A ComfyUI fp8 or int8 ConvRot text encoder is auto-detected
+            // from the file header and goes through the fp8 snapshot
+            // loader; a bf16/f32 file takes the burn-store path.
             // Both rename the keys and drop the vision tower.
             let enc_path = text_encoder_path(&config.model, &base);
             emit(
@@ -634,7 +634,7 @@ fn encode_phase(
                 describe_checkpoint("text encoder", &enc_path),
                 None,
             );
-            let encoder = if crate::fp8::is_fp8_checkpoint(&enc_path)? {
+            let encoder = if crate::fp8::needs_snapshot_loader(&enc_path)? {
                 load_fp8_encoder(
                     Qwen3VlEncoder::init(enc_cfg.clone(), &device),
                     &enc_path,
@@ -1092,8 +1092,12 @@ pub fn load_fp8_module<M: ModuleSnapshot>(
     what: &str,
     device: &Device,
 ) -> Result<M> {
-    let snapshots = crate::fp8::load_fp8_snapshots(path)
-        .with_context(|| format!("loading {what} (scaled fp8) from {}", path.display()))?;
+    let snapshots = crate::fp8::load_fp8_snapshots(path).with_context(|| {
+        format!(
+            "loading {what} (scaled fp8 or int8 ConvRot) from {}",
+            path.display()
+        )
+    })?;
     let remapper = KeyRemapper::from_patterns(remap.to_vec())
         .unwrap_or_else(|e| panic!("invalid {what} remap patterns: {e}"));
     let (snapshots, _) = remapper.remap(snapshots);
@@ -1120,7 +1124,7 @@ pub fn load_fp8_module<M: ModuleSnapshot>(
     if !result.unused.is_empty() {
         bail!(
             "{what} at {} contains tensors the model does not consume \
-             (not a clean scaled-fp8 repack of this architecture): {:?}",
+             (not a clean scaled-fp8 or int8 ConvRot repack of this architecture): {:?}",
             path.display(),
             result.unused
         );
@@ -1166,8 +1170,13 @@ pub fn load_fp8_encoder(
     what: &str,
     device: &Device,
 ) -> Result<Qwen3VlEncoder> {
-    let snapshots = crate::fp8::load_fp8_snapshots_of(path, WeightFile::TextEncoder)
-        .with_context(|| format!("loading {what} (scaled fp8) from {}", path.display()))?;
+    let snapshots =
+        crate::fp8::load_fp8_snapshots_of(path, WeightFile::TextEncoder).with_context(|| {
+            format!(
+                "loading {what} (scaled fp8 or int8 ConvRot) from {}",
+                path.display()
+            )
+        })?;
     let remapper = KeyRemapper::from_patterns(Qwen3VlEncoder::key_remap().to_vec())
         .unwrap_or_else(|e| panic!("invalid {what} remap patterns: {e}"));
     let (snapshots, _) = remapper.remap(snapshots);
@@ -1236,8 +1245,8 @@ pub fn load_fp8_encoder(
 ///   snapshots — one tensor materialized at a time, exactly as
 ///   [`load_fp8_module`].
 ///
-/// Snapshots are auto-detected scaled-fp8 (dequantized to f32 lazily) or plain
-/// safetensors, then remapped with [`Mmdit::key_remap`].
+/// Snapshots are auto-detected scaled-fp8 or int8 ConvRot (dequantized to f32
+/// lazily) or plain safetensors, then remapped with [`Mmdit::key_remap`].
 ///
 /// ## Training adapter
 ///
@@ -1277,21 +1286,26 @@ pub fn load_fp8_encoder(
 // one-off params struct would only move the same names one level down.
 #[allow(clippy::too_many_arguments)]
 pub fn load_quant_module(
-    mut module: Mmdit,
+    module: Mmdit,
     path: &Path,
     remap: &[(&str, &str)],
     what: &str,
     value: QuantValue,
     chunk_bytes: u64,
-    mut adapter: Option<AdapterMerge>,
+    adapter: Option<AdapterMerge>,
     device: &Device,
     sink: &mut dyn FnMut(TrainEvent),
 ) -> Result<Mmdit> {
-    // 1. Lazy per-tensor snapshots (fp8 auto-detected from the header), remapped
-    //    to module paths. Each materializes its tensor only when forced.
-    let snapshots = if crate::fp8::is_fp8_checkpoint(path)? {
-        crate::fp8::load_fp8_snapshots(path)
-            .with_context(|| format!("loading {what} (scaled fp8) from {}", path.display()))?
+    // 1. Lazy per-tensor snapshots (scaled fp8 and int8 ConvRot auto-detected
+    //    from the header), remapped to module paths. Each materializes its
+    //    tensor only when forced.
+    let snapshots = if crate::fp8::needs_snapshot_loader(path)? {
+        crate::fp8::load_fp8_snapshots(path).with_context(|| {
+            format!(
+                "loading {what} (scaled fp8 or int8 ConvRot) from {}",
+                path.display()
+            )
+        })?
     } else {
         crate::fp8::load_plain_snapshots(path, WeightFile::Denoiser)
             .with_context(|| format!("loading {what} from {}", path.display()))?
@@ -1299,6 +1313,79 @@ pub fn load_quant_module(
     let remapper = KeyRemapper::from_patterns(remap.to_vec())
         .unwrap_or_else(|e| panic!("invalid {what} remap patterns: {e}"));
     let (snapshots, _) = remapper.remap(snapshots);
+    let stream = QuantStream {
+        what,
+        value,
+        chunk_bytes,
+        // The trainer reclaims once, after the load.
+        reclaim_every: 0,
+        layout: Box::new(PyTorchToBurnAdapter.chain(FloatParams::on(device))),
+    };
+    stream_quantized(module, snapshots, path, stream, adapter, device, sink)
+}
+
+/// A denoiser whose frozen base linears [`stream_quantized`] fills.
+pub(crate) trait QuantBase: ModuleSnapshot {
+    /// Every [`BaseLinear`] with its checkpoint key stem, the list the
+    /// module's `into_quantized` quantizes.
+    fn all_base_linears_mut(&mut self) -> Vec<(String, &mut BaseLinear)>;
+}
+
+impl QuantBase for Mmdit {
+    fn all_base_linears_mut(&mut self) -> Vec<(String, &mut BaseLinear)> {
+        Mmdit::all_base_linears_mut(self)
+    }
+}
+
+/// How [`stream_quantized`] quantizes and loads one checkpoint.
+pub(crate) struct QuantStream<'a> {
+    /// The model's name in events and errors.
+    pub what: &'a str,
+    /// The scheme of the quantized sites.
+    pub value: QuantValue,
+    /// The row-chunk threshold in bytes (`0` disables chunking).
+    pub chunk_bytes: u64,
+    /// Return the device's freed buffers to the driver after every this many
+    /// sites. `0` never does inside the loop.
+    pub reclaim_every: usize,
+    /// The adapter of the tensors that stay float: the Linear transpose, then
+    /// the cast to the module's precision.
+    pub layout: Box<dyn ModuleAdapter>,
+}
+
+/// Wait for the device's queued work, then return its freed buffers to the
+/// driver. A failed operation is an error here.
+fn reclaim(device: &Device) -> Result<()> {
+    let sync = || {
+        device
+            .sync()
+            .map_err(|e| anyhow!("the device reported: {e:?}"))
+    };
+    sync()?;
+    device.memory_cleanup();
+    sync()
+}
+
+/// Fill a module whose [`BaseLinear::Quant`] sites are placeholders from lazy
+/// snapshots named by module path: the shared body of [`load_quant_module`]
+/// and [`H3Dit::load_quantized`](crate::h3_dit::H3Dit::load_quantized). See
+/// the former for the memory discipline and the accounting.
+pub(crate) fn stream_quantized<M: QuantBase>(
+    mut module: M,
+    snapshots: Vec<PackTensor>,
+    path: &Path,
+    stream: QuantStream<'_>,
+    mut adapter: Option<AdapterMerge>,
+    device: &Device,
+    sink: &mut dyn FnMut(TrainEvent),
+) -> Result<M> {
+    let QuantStream {
+        what,
+        value,
+        chunk_bytes,
+        reclaim_every,
+        layout,
+    } = stream;
     let mut by_key: HashMap<String, PackTensor> =
         snapshots.into_iter().map(|s| (s.name.clone(), s)).collect();
 
@@ -1366,6 +1453,11 @@ pub fn load_quant_module(
             // applier — leave its key in `by_key`.
             BaseLinear::Plain(_) => left_plain += 1,
         }
+        // The f32 weight just quantized is freed, but its buffer stays in the
+        // device's pool until it is reclaimed.
+        if reclaim_every > 0 && (site + 1).is_multiple_of(reclaim_every) {
+            reclaim(device).with_context(|| format!("{what}: quantizing {path_key}"))?;
+        }
     }
     // The loop reports `site` BEFORE quantizing it, so its last in-loop report
     // is `site_count - 1` — a countable phase that ends at 99% and then simply
@@ -1408,8 +1500,6 @@ pub fn load_quant_module(
     //    biases, and any Plain base weight. Same adapter chain as load_module's
     //    transpose_linears=true / load_fp8_module path; `skip_enum_variants` so
     //    the BaseLinear enum sites don't inject `Plain`/`Quant` into key paths.
-    let cast = FloatParams::on(device);
-    let layout: Box<dyn ModuleAdapter> = Box::new(PyTorchToBurnAdapter.chain(cast));
     let rest: Vec<PackTensor> = by_key.into_values().collect();
     let result = module.apply(rest, None, Some(layout), true);
 
@@ -1831,10 +1921,11 @@ fn run_diffusion(
         loaded.no_grad()
     } else {
         let init = Mmdit::init(mmdit_cfg, &base_device);
-        // Scaled-fp8 repacks are auto-detected from the file header, never from
-        // the variant or the filename — a bf16 official checkpoint and a local
-        // fp8 repack both route to the right loader under any name.
-        let mut plain = if crate::fp8::is_fp8_checkpoint(&denoiser)? {
+        // Scaled-fp8 and int8 ConvRot repacks are auto-detected from the file
+        // header, never from the variant or the filename — a bf16 official
+        // checkpoint and a local repack both route to the right loader under
+        // any name.
+        let mut plain = if crate::fp8::needs_snapshot_loader(&denoiser)? {
             load_fp8_module(init, &denoiser, &Mmdit::key_remap(), "MMDiT", &base_device)?
         } else {
             load_module(

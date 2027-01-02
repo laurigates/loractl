@@ -389,6 +389,36 @@ step-probe *args:
 bench *args:
     cargo run --release -p loractl-core --features cuda --example bench_step -- "$@"
 
+# #204 real-checkpoint load probe: quantize the MiniMax H3 denoiser on load
+# (int4 by default) from the pruned int8 ConvRot checkpoint ComfyUI uses, one
+# tensor at a time, then run one forward on a seeded 256-row text-to-video
+# sequence. Prints one H3_LOAD_PROBE_SUMMARY line: what the header holds, the
+# quantized sites, the card before, at its peak, after the load and after the
+# reclaim, the allocator's own count, wall time, and whether the output is
+# finite. It fails on a missing or unused tensor, a device warning or a
+# non-finite value. There is no backward pass, and a finite output is not
+# parity. Linux+NVIDIA; the int4 base took 15.7 GiB of the card with random
+# tensors in the real shapes (#204), so check what else holds memory first.
+# e.g. `just h3-load-probe <models>/diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors`
+[group('probe')]
+h3-load-probe *args:
+    cargo run --release -p loractl-core --features cuda --example h3_load_probe -- "$@"
+
+# #204 step probe: which sequence lengths a MiniMax H3 training step fits on the
+# card. Quantizes the same checkpoint on load at int4, then climbs a ladder of
+# clip shapes by sequence length, running a few block-checkpointed steps with
+# AdamW updates on synthetic items at each, and stops at the first that fails.
+# Prints one H3_STEP_PROBE_SHAPE line per shape (rows, losses, ms per step, the
+# predicted and the measured memory, device warnings) and an
+# H3_STEP_PROBE_SUMMARY with the largest length that fits. A shape that logged a
+# device warning is INVALID: it does not fit, and its numbers are not
+# measurements. No encoders and no dataset. Linux+NVIDIA; it reads the whole
+# card, so check what else holds memory first.
+# e.g. `just h3-step-probe <models>/diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors --shape 512x512x1 --shape 320x320x39`
+[group('probe')]
+h3-step-probe *args:
+    cargo run --release -p loractl-core --features cuda --example h3_step_probe -- "$@"
+
 # #217 decode-fraction probe: time the dataset scan's pixel work (read, Lanczos3
 # resize, center-crop, CHW pack) in ISOLATION: the pre-#197 loader, the current
 # one serial, and its bounded-window rayon form. Prints the arms plus the
@@ -600,6 +630,18 @@ training-adapter-merge-reference:
 flow-reference:
     uv run reference/flow_reference.py > crates/loractl-core/tests/golden/flow_toy.json
 
+# Regenerate the MiniMax H3 flow-convention golden (#204) from diffusers' own
+# scheduler. Needs network: uv installs diffusers from a pinned git commit.
+[group('maintenance')]
+h3-flow-reference:
+    uv run reference/h3_flow_reference.py > crates/loractl-core/tests/golden/h3_flow.json
+
+# Regenerate the MiniMax H3 packed-sequence layout golden (#204) from diffusers'
+# own pipeline code. Needs network: uv installs diffusers from a pinned git commit.
+[group('maintenance')]
+h3-layout-reference:
+    uv run reference/h3_layout_reference.py > crates/loractl-core/tests/golden/h3_layout.json
+
 # Regenerate the checked-in tiny-GPT-2 parity fixture (weights + golden; torch via uv).
 [group('maintenance')]
 gpt2-tiny-reference:
@@ -647,6 +689,16 @@ qwen3vl-real-reference:
 mmdit-reference:
     uv run reference/mmdit_reference.py --out crates/loractl-core/tests/fixtures
 
+# Regenerate the checked-in tiny MiniMax H3 denoiser fixtures (#204): the full
+# and the pruned AdaLN form, each with its golden, and the pruned form as the
+# ComfyUI int8 ConvRot checkpoint stores it (tiny-h3-dit-convrot, quantized by
+# comfy-kitchen at a pinned version). Installs diffusers at a pinned commit and
+# downloads its layout converter at the same commit; torch via uv. No model
+# weights are downloaded.
+[group('maintenance')]
+h3-dit-reference:
+    uv run reference/h3_dit_reference.py --out crates/loractl-core/tests/fixtures
+
 # Regenerate the checked-in Krea 2 sampler golden from the tiny MMDiT weights
 # (downloads krea-ai/krea-2's sampling.py at a pinned commit; torch via uv).
 [group('maintenance')]
@@ -671,6 +723,13 @@ krea2-reference:
 [group('maintenance')]
 fp8-reference:
     uv run reference/fp8_reference.py --out crates/loractl-core/tests/fixtures
+
+# Regenerate the checked-in int8 ConvRot fixtures (#204): the dequant golden and
+# the tiny-convrot cases, denoiser and text encoder, quantized by comfy-kitchen
+# at a pinned version from the committed tiny-krea2 files. torch via uv.
+[group('maintenance')]
+convrot-reference:
+    uv run reference/convrot_reference.py --out crates/loractl-core/tests/fixtures
 
 # Regenerate the LoRA `__metadata__` consumer-contract golden — the metadata
 # keys AUTOMATIC1111's Lora extension reads, extracted from PINNED upstream

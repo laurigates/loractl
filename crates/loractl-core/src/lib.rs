@@ -18,6 +18,13 @@
 //! - [`flow`] — the rectified-flow (flow-matching) objective's math: the
 //!   data↔noise interpolation, the v-prediction target, and the logit-normal
 //!   + shift timestep sampler (milestone 8).
+//! - [`h3_flow`] — MiniMax H3's variant of it: reversed model time and target,
+//!   and one shift per stream (#204).
+//! - [`h3_layout`] — MiniMax H3's packed `[text | audio | video]` sequence: row
+//!   order, modality tags, per-row times and rotary positions (#204).
+//! - [`h3_step`] — one MiniMax H3 training step: a loss and the adapter
+//!   gradients of one item, in a monolithic and a block-checkpointed form that
+//!   agree (#204).
 //! - [`QwenVae`] — the Qwen-Image latent VAE (Krea 2's autoencoder): images
 //!   ↔ normalized f8/16-channel latents, with encode/decode parity vs.
 //!   diffusers (milestone 9).
@@ -34,6 +41,11 @@
 //!   of the above, exporting ComfyUI-loadable kohya-ss adapters
 //!   (milestone 14).
 //! - [`image_sample`] — preview images from the adapter while it trains (#221).
+//! - [`H3Dit`] — the MiniMax H3 video + audio denoiser in its original weight
+//!   layout, in the full and the pruned AdaLN form, with forward parity vs
+//!   diffusers on a tiny model (#204). It loads float and int8 ConvRot
+//!   checkpoints one tensor at a time, in float or quantized to int8 or int4
+//!   on the way in. Not wired into a trainer yet.
 //! - [`bench`] — throughput measurement for a real run: the burn-side adapter
 //!   over the `loractl-bench` harness, timing a [`Trainer`]'s steps off its
 //!   own event stream and reporting `RESULT`/`SANITY`/`MODEL` lines (#110).
@@ -75,6 +87,7 @@ pub mod cache_guard;
 pub mod captions;
 pub mod compute;
 pub mod config;
+mod convrot;
 pub mod dataset;
 mod device_watch;
 pub mod diffusion_trainer;
@@ -85,6 +98,10 @@ pub mod export;
 pub mod flow;
 pub mod fp8;
 pub mod gpt2;
+pub mod h3_dit;
+pub mod h3_flow;
+pub mod h3_layout;
+pub mod h3_step;
 pub mod hf;
 pub mod history;
 pub mod image_sample;
@@ -116,6 +133,7 @@ pub use diffusion_trainer::DiffusionTrainer;
 pub use event::{PhaseCounters, PhaseName, TrainEvent};
 pub use export::{ExportFormat, export_adapters, import_adapters};
 pub use gpt2::{Gpt2, Gpt2Config, Gpt2Trace};
+pub use h3_dit::{H3Dit, H3DitConfig};
 pub use history::{RunRecord, read_history};
 pub use lora::{LoraDelta, LoraLinear};
 pub use metadata::{DatasetFacts, LoraMetadata, RunFacts, build_metadata, read_metadata};
