@@ -629,6 +629,12 @@ vae-real-reference:
 vae-native-reference:
     uv run reference/qwen_vae_native_reference.py --out crates/loractl-core/tests/fixtures
 
+# Regenerate the checked-in tiny FLUX.2 VAE fixture, both key layouts (torch +
+# diffusers via uv; fetches BFL's pinned autoencoder source).
+[group('maintenance')]
+flux2-vae-reference:
+    uv run reference/flux2_vae_reference.py --out crates/loractl-core/tests/fixtures
+
 # Regenerate the checked-in tiny Qwen3-VL parity fixture (weights + golden;
 # torch + transformers via uv, no network — the tiny model is constructed locally).
 [group('maintenance')]

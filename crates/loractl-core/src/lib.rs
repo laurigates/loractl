@@ -83,6 +83,7 @@ pub mod envelope;
 pub mod event;
 pub mod export;
 pub mod flow;
+pub mod flux2_vae;
 pub mod fp8;
 pub mod gpt2;
 pub mod hf;
@@ -115,6 +116,7 @@ pub use config::{
 pub use diffusion_trainer::DiffusionTrainer;
 pub use event::{PhaseCounters, PhaseName, TrainEvent};
 pub use export::{ExportFormat, export_adapters, import_adapters};
+pub use flux2_vae::{Flux2Vae, Flux2VaeConfig};
 pub use gpt2::{Gpt2, Gpt2Config, Gpt2Trace};
 pub use history::{RunRecord, read_history};
 pub use lora::{LoraDelta, LoraLinear};
