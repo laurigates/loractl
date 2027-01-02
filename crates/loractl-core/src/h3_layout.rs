@@ -23,17 +23,14 @@
 //! HuggingFace Teams) at commit `f53d552036a0d1bd5570782a39cd40cfabf112bc`, and
 //! pinned against it by `tests/h3_layout_reference.rs`. Keyframe and reference
 //! rows are not built. What the audio rows contain is the trainer's choice.
+//!
+//! [`H3SequenceLayout::denoiser_layout`] hands the sequence to the denoiser as
+//! the [`H3Layout`] it reads.
 
+use crate::h3_dit::{H3Layout, H3Modality};
 use anyhow::{Result, ensure};
 use burn::tensor::Tensor;
 use std::ops::Range;
-
-/// The tag of a video row. Tags index the checkpoint's AdaLN table.
-pub const VIDEO_TAG: usize = 0;
-/// The tag of a text row.
-pub const TEXT_TAG: usize = 1;
-/// The tag of an audio row.
-pub const AUDIO_TAG: usize = 2;
 
 /// Stereo: each channel is its own block of audio rows.
 const AUDIO_CHANNELS: usize = 2;
@@ -70,8 +67,8 @@ pub struct H3SequenceLayout {
     pub audio_rows: Range<usize>,
     /// Where the video rows sit, in [`patchify_video`] order.
     pub video_rows: Range<usize>,
-    /// The modality tag of every row.
-    pub tags: Vec<usize>,
+    /// The modality of every row.
+    pub tags: Vec<H3Modality>,
     /// The `(t, h, w)` rotary position of every row.
     pub positions: Vec<[f32; 3]>,
 }
@@ -126,9 +123,9 @@ impl H3SequenceLayout {
         let audio_rows = text_rows.end..text_rows.end + AUDIO_CHANNELS * audio_latents;
         let video_rows = audio_rows.end..positions.len();
         let tags = [
-            (TEXT_TAG, text_rows.len()),
-            (AUDIO_TAG, audio_rows.len()),
-            (VIDEO_TAG, video_rows.len()),
+            (H3Modality::Text, text_rows.len()),
+            (H3Modality::Audio, audio_rows.len()),
+            (H3Modality::Video, video_rows.len()),
         ]
         .into_iter()
         .flat_map(|(tag, len)| std::iter::repeat_n(tag, len))
@@ -182,6 +179,25 @@ impl H3SequenceLayout {
             })
             .collect();
         Ok(RowTimesteps { values, indices })
+    }
+
+    /// This sequence as the denoiser reads it, with the step's two model times
+    /// assigned by [`row_timesteps`](Self::row_timesteps).
+    ///
+    /// # Errors
+    ///
+    /// As [`row_timesteps`](Self::row_timesteps).
+    pub fn denoiser_layout(&self, video: f32, audio: f32) -> Result<H3Layout> {
+        let RowTimesteps { values, indices } = self.row_timesteps(video, audio)?;
+        Ok(H3Layout {
+            timesteps: values,
+            timestep_indices: indices,
+            token_tags: self.tags.clone(),
+            position_ids: self.positions.clone(),
+            video_indices: self.video_rows.clone().collect(),
+            audio_indices: self.audio_rows.clone().collect(),
+            text_indices: self.text_rows.clone().collect(),
+        })
     }
 }
 
