@@ -140,6 +140,9 @@ gpt2-real = []
 # shape as `gpt2-real`: no extra crates; the real weights + golden come from
 # `just vae-real-reference` (downloads Qwen/Qwen-Image's vae via diffusers).
 qwen-vae-real = []
+# Opt-in real FLUX.2 VAE encode parity test (`tests/flux2_vae_real.rs`, #238).
+# Same shape: fixtures come from `just flux2-vae-real-reference`.
+flux2-vae-real = []
 # Opt-in real Krea-2-Raw text-encoder parity test (`tests/qwen3vl_real.rs`,
 # M10). Same shape: fixtures come from `just qwen3vl-real-reference`.
 qwen3vl-real = []
