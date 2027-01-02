@@ -87,6 +87,7 @@ pub fn is_fp8_checkpoint(path: &Path) -> Result<bool> {
 #[derive(Clone, Copy)]
 pub(crate) enum WeightFile {
     Denoiser,
+    H3Denoiser,
     TextEncoder,
     Vae,
     TrainingAdapter,
@@ -96,20 +97,25 @@ impl WeightFile {
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Denoiser => "MMDiT",
+            Self::H3Denoiser => "H3 denoiser",
             Self::TextEncoder => "text encoder",
             Self::Vae => "VAE",
             Self::TrainingAdapter => "training adapter",
         }
     }
 
-    /// The files this one's loader reads. Only the denoiser can be quantized,
-    /// and the VAE has no fp8 loader.
+    /// The files this one's loader reads. Only the Krea 2 denoiser can be
+    /// quantized from a config, and the H3 denoiser and the VAE have no fp8
+    /// loader.
     fn accepted(self) -> &'static str {
         match self {
             Self::Denoiser => {
                 "Use a bf16, f16 or f32 file, or a ComfyUI scaled-fp8 (F8_E4M3) repack; to train \
                  on a quantized base, set compute.quant: int8|int4 and loractl quantizes it on \
                  the device"
+            }
+            Self::H3Denoiser => {
+                "The MiniMax H3 loader reads only bf16, f16 and f32 files in the original layout"
             }
             Self::TextEncoder | Self::TrainingAdapter => {
                 "Use a bf16, f16 or f32 file, or a scaled-fp8 (F8_E4M3) one"

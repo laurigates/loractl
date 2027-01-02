@@ -88,7 +88,7 @@ fn the_pattern_sees_each_spelling_and_leaves_configs_alone() {
 /// explains why), so the training forward and the batch it reads must not use it.
 #[test]
 fn the_model_joins_tensors_without_hiding_a_failure() {
-    for path in ["src/mmdit.rs", "src/dataset.rs"] {
+    for path in ["src/mmdit.rs", "src/h3_dit.rs", "src/dataset.rs"] {
         let src = std::fs::read_to_string(path).expect("a training source");
         assert!(
             src.contains("cat("),
