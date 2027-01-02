@@ -33,6 +33,7 @@ use loractl_core::adapters::{LoraAdapters, build_adapters};
 use loractl_core::block_ckpt::checkpointed_step;
 use loractl_core::config::{LoraConfig, TargetSpec};
 use loractl_core::cpu_device;
+use loractl_core::family::DenoiserInputs;
 use loractl_core::mmdit::{Mmdit, MmditConfig, Positions, krea2_positions, patchify};
 
 const BUNDLE: &str = "tests/fixtures/tiny-krea2";
@@ -161,20 +162,17 @@ fn monolithic_step(mmdit: &Mmdit, set: &LoraAdapters, device: &Device) -> (f32, 
 
 /// The checkpointed step on the same inputs (`.inner()` of the same batch).
 fn ckpt_step(mmdit: &Mmdit, set: &LoraAdapters, device: &Device) -> (f32, GradientsParams) {
-    let (img, cond, t, pos, mask, target) = batch(device);
-    let inner = mmdit.valid();
-    checkpointed_step(
-        &inner,
-        set,
-        img.inner(),
-        cond.inner(),
-        t.inner(),
-        pos,
-        mask.inner(),
-        target.inner(),
-        S,
-    )
-    .expect("the loss reads back")
+    let (img, cond, t, _, _, target) = batch(device);
+    let inputs = DenoiserInputs {
+        image: img,
+        grid: [4, 4],
+        t,
+        text: cond,
+        text_mask: Tensor::ones([1, 16], device),
+        text_lengths: vec![16],
+    };
+    checkpointed_step(&mmdit.valid(), set, inputs.inner(), target.inner(), S)
+        .expect("the loss reads back")
 }
 
 /// Assert the two GradientsParams agree exactly on every adapter param, and

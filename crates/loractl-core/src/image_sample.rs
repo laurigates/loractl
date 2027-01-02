@@ -26,12 +26,12 @@
 
 use crate::adapters::LoraAdapters;
 use crate::atomic_file::write_atomically;
-use crate::compute::{cat, cpu_device};
+use crate::compute::cpu_device;
 use crate::config::{FlowConfig, ModelVariant, TrainConfig};
 use crate::dataset::{BUCKET_ALIGN, SampleConditioning};
+use crate::family::{Denoiser, DenoiserInputs, PreviewDecoder};
 use crate::flow::resolution_shift;
-use crate::mmdit::{Mmdit, krea2_positions, patchify, unpatchify};
-use crate::qwen_vae::QwenVae;
+use crate::mmdit::{patchify, unpatchify};
 use crate::training_adapter::TrainingAdapter;
 use anyhow::{Context, Result, bail, ensure};
 use burn::tensor::{Device, Int, Tensor};
@@ -102,8 +102,8 @@ pub type Conditioning = (Tensor<4>, Tensor<2, Int>);
 /// `negative` pairs the unconditional prompt with the guidance strength; `None`
 /// runs the denoiser once per step. `after_step` can end the loop early, which
 /// is how a device failure stops a preview.
-pub fn denoise(
-    mmdit: &Mmdit,
+pub fn denoise<D: Denoiser>(
+    denoiser: &D,
     adapters: &LoraAdapters,
     noise: Tensor<4>,
     prompt: &Conditioning,
@@ -113,19 +113,18 @@ pub fn denoise(
 ) -> Result<Tensor<4>> {
     let device = noise.device();
     let [b, _, h, w] = noise.dims();
-    let patch = mmdit.config.patch;
+    let patch = denoiser.patch();
     let grid = [h / patch, w / patch];
     let velocity = |img: &Tensor<3>, t: f64, (stack, text_mask): &Conditioning| {
-        let pos = krea2_positions(stack.dims()[1], grid[0], grid[1], b);
-        let image_mask = Tensor::ones([b, grid[0] * grid[1]], &device);
-        mmdit.forward_with_adapters(
-            img.clone(),
-            stack.clone(),
-            Tensor::full([b], t, &device),
-            pos,
-            cat(vec![text_mask.clone().float(), image_mask], 1),
-            adapters,
-        )
+        let inputs = DenoiserInputs {
+            image: img.clone(),
+            grid,
+            t: Tensor::full([b], t, &device),
+            text: stack.clone(),
+            text_mask: text_mask.clone(),
+            text_lengths: vec![stack.dims()[1]; b],
+        };
+        denoiser.velocity(inputs, adapters)
     };
 
     let mut img = patchify(noise, patch);
@@ -178,7 +177,7 @@ pub(crate) struct Sampler {
     /// Set when guidance needs it.
     pub negative: Option<SampleConditioning>,
     /// On the CPU, in f32.
-    pub vae: QwenVae,
+    pub vae: Box<dyn PreviewDecoder>,
     /// The adapter merged into the denoiser, which a preview cancels.
     pub training_adapter: Option<PathBuf>,
     pub output_dir: PathBuf,
@@ -188,12 +187,12 @@ impl Sampler {
     /// Render every prompt with `adapters` as they are after `step`, and pass
     /// each file to `written` once it is complete.
     ///
-    /// `mmdit` and `adapters` must be off the autodiff device. `check` syncs the
+    /// `denoiser` and `adapters` must be off the autodiff device. `check` syncs the
     /// device and fails if any of its work did, or to abandon the preview.
-    pub fn sample(
+    pub fn sample<D: Denoiser>(
         &self,
         step: u64,
-        mmdit: &Mmdit,
+        denoiser: &D,
         mut adapters: LoraAdapters,
         device: &Device,
         check: impl Fn(&str) -> Result<()>,
@@ -213,7 +212,7 @@ impl Sampler {
                 adapters.deltas.extend(undo.deltas);
                 adapters.targets.extend(undo.targets);
             }
-            self.denoise_all(mmdit, &adapters, device, || check(&during))
+            self.denoise_all(denoiser, &adapters, device, || check(&during))
                 .context(during.clone())?
         };
         drop(adapters);
@@ -235,9 +234,9 @@ impl Sampler {
     }
 
     /// The latents of every prompt, on the CPU.
-    fn denoise_all(
+    fn denoise_all<D: Denoiser>(
         &self,
-        mmdit: &Mmdit,
+        denoiser: &D,
         adapters: &LoraAdapters,
         device: &Device,
         check: impl Fn() -> Result<()>,
@@ -250,16 +249,17 @@ impl Sampler {
             seed,
             shift,
         } = self.settings;
-        let cell = self.vae.config.spatial_compression();
+        let shape = self.vae.latent_shape(height, width);
         let schedule = timesteps(steps, shift);
         let negative = self.negative.as_ref().map(|n| n.load(device)).transpose()?;
         let negative = negative.as_ref().map(|n| (n, guidance));
         let mut latents = Vec::with_capacity(self.prompts.len());
         for (i, prompt) in self.prompts.iter().enumerate() {
-            let shape = [self.vae.config.z_dim, height / cell, width / cell];
             let noise = crate::draws::sample_noise(seed.wrapping_add(i as u64), shape, device);
             let prompt = prompt.load(device)?;
-            let latent = denoise(mmdit, adapters, noise, &prompt, negative, &schedule, &check)?;
+            let latent = denoise(
+                denoiser, adapters, noise, &prompt, negative, &schedule, &check,
+            )?;
             let read = latent.try_into_data();
             check()?;
             let data = read.context("reading the latent")?.convert::<f32>();
@@ -276,7 +276,7 @@ impl Sampler {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mmdit::MmditConfig;
+    use crate::mmdit::{Mmdit, MmditConfig};
     use crate::training_adapter::merge_training_adapter;
     use burn::tensor::{Distribution, Tolerance};
 

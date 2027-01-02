@@ -13,7 +13,7 @@
 //!
 //! 1. **Site accounting** — how many of the architecture's injectable sites
 //!    the (final) target list matches, of the total, computed from
-//!    [`MmditConfig::for_variant`] alone (no 12.8B model is built for the
+//!    [`injectable_sites`] alone (no 12.8B model is built for the
 //!    count). Matching semantics are identical to `build_adapters`:
 //!    unanchored `Regex::is_match` on each site path.
 //! 2. **Live VRAM telemetry** — a watcher thread polls `nvidia-smi` every
@@ -52,7 +52,7 @@ use figment::Figment;
 use figment::providers::{Format, Yaml};
 use loractl_core::bench::resident_vram_mib;
 use loractl_core::config::TargetSpec;
-use loractl_core::mmdit::MmditConfig;
+use loractl_core::family::injectable_sites;
 use loractl_core::{TrainConfig, TrainEvent, select_trainer};
 use regex::Regex;
 use std::path::PathBuf;
@@ -143,7 +143,7 @@ fn main() -> Result<()> {
     // Site accounting from the config alone — never builds the model. Same
     // matching semantics as adapters::build_adapters: a site trains iff any
     // pattern is_match-es its path (unanchored).
-    let sites = MmditConfig::for_variant(config.model.variant).injectable_sites();
+    let sites = injectable_sites(config.model.variant);
     let compiled: Vec<Regex> = config
         .lora
         .targets

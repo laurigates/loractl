@@ -12,6 +12,12 @@
 //! `compute.grad_checkpointing`) apply through the same dispatch as
 //! [`BurnTrainer`](crate::BurnTrainer).
 //!
+//! ## Model families
+//!
+//! The run itself names no model. [`crate::family`] holds what differs between
+//! families, and `crate::krea2` is the one there is; the details below are
+//! Krea 2's, as are [`encoder_fingerprint`] and [`load_fp8_encoder`].
+//!
 //! ## Checkpoint directory layout ([`ModelConfig::base`])
 //!
 //! The `krea/Krea-2-Raw` HF snapshot layout, consumed as-is:
@@ -78,21 +84,24 @@ use crate::config::{
     BackendKind, ComputeConfig, ModelConfig, ModelVariant, Precision, Quant, TaskKind, TrainConfig,
 };
 use crate::dataset::{
-    SampleConditioning, TagDropoutCost, plan_dataset, plan_for_step, prepare_dataset,
+    MissingCaptions, SampleConditioning, TagDropoutCost, plan_for_step, plan_with, prepare_with,
     reachable_tag_variants, tag_dropout_cost,
 };
 use crate::device_watch::{DeviceFailure, DeviceWatch, explain};
 use crate::event::{PhaseCounters, PhaseName, TrainEvent};
 use crate::export::{ExportFormat, export_adapters_checked, import_adapters};
+use crate::family::{
+    Denoiser, DenoiserInputs, EncodeRun, Encoders, FamilyInfo, ModelFamily, injectable_sites,
+    with_family,
+};
 use crate::flow::{interpolate, resolve_shift, velocity_target};
 use crate::fp8::WeightFile;
 use crate::image_sample::{SampleSettings, Sampler};
 use crate::loss_scale::LossScale;
 use crate::metadata::LoraMetadata;
-use crate::mmdit::{BaseLinear, Mmdit, MmditConfig, QuantizableBase, krea2_positions, patchify};
+use crate::mmdit::{BaseLinear, patchify};
 use crate::quant::{quant_value, quantize_linear_weight_chunked};
-use crate::qwen_vae::{QwenVae, QwenVaeConfig};
-use crate::qwen3vl::{Qwen3VlConditioner, Qwen3VlConfig, Qwen3VlEncoder};
+use crate::qwen3vl::Qwen3VlEncoder;
 use crate::stop::{RunOutcome, StopRequested, StopSignal};
 use crate::tag_dropout::CaptionPolicy;
 use crate::train::{Trainer, stopped};
@@ -114,27 +123,6 @@ use std::collections::{HashMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::{Path, PathBuf};
 
-/// The per-variant architecture bundle: (MMDiT, encoder, VAE, caption budget).
-///
-/// The MMDiT arm delegates to [`MmditConfig::for_variant`] — the one home of
-/// the variant → denoiser-architecture mapping (Turbo is architecturally
-/// identical to Krea2; the variants differ only in the default denoiser
-/// filename).
-pub(crate) fn variant_configs(
-    variant: ModelVariant,
-) -> (MmditConfig, Qwen3VlConfig, QwenVaeConfig, usize) {
-    let mmdit = MmditConfig::for_variant(variant);
-    match variant {
-        ModelVariant::Krea2 | ModelVariant::Krea2Turbo => (
-            mmdit,
-            Qwen3VlConfig::krea2_4b(),
-            QwenVaeConfig::qwen_image(),
-            512,
-        ),
-        ModelVariant::TinyKrea2 => (mmdit, Qwen3VlConfig::tiny(), QwenVaeConfig::tiny(), 16),
-    }
-}
-
 /// The denoiser filename inside [`ModelConfig::base`]: an explicit
 /// `model.checkpoint` always wins; otherwise the variant default
 /// (`raw.safetensors` for Krea2/TinyKrea2, `turbo.safetensors` for
@@ -142,10 +130,7 @@ pub(crate) fn variant_configs(
 pub fn denoiser_filename(model: &ModelConfig) -> &str {
     match &model.checkpoint {
         Some(name) => name.as_str(),
-        None => match model.variant {
-            ModelVariant::Krea2 | ModelVariant::TinyKrea2 => "raw.safetensors",
-            ModelVariant::Krea2Turbo => "turbo.safetensors",
-        },
+        None => FamilyInfo::of(model.variant).denoiser_file,
     }
 }
 
@@ -188,90 +173,35 @@ fn training_adapter_path(model: &ModelConfig, base: &Path) -> Option<PathBuf> {
     })
 }
 
-/// The text-encoder path — override or `base/text_encoder/model.safetensors`.
-fn text_encoder_path(model: &ModelConfig, base: &Path) -> PathBuf {
+/// The text-encoder path: the override, or the family's default under `base`.
+pub(crate) fn text_encoder_path(model: &ModelConfig, base: &Path) -> PathBuf {
     resolve_component(
         model.text_encoder.as_deref(),
         base,
-        "text_encoder/model.safetensors",
+        FamilyInfo::of(model.variant).text_encoder_file,
     )
 }
 
-/// The VAE path — override or `base/vae/diffusion_pytorch_model.safetensors`.
-fn vae_path(model: &ModelConfig, base: &Path) -> PathBuf {
+/// The VAE path: the override, or the family's default under `base`.
+pub(crate) fn vae_path(model: &ModelConfig, base: &Path) -> PathBuf {
     resolve_component(
         model.vae.as_deref(),
         base,
-        "vae/diffusion_pytorch_model.safetensors",
+        FamilyInfo::of(model.variant).vae_file,
     )
 }
 
-/// Header-only probe: is `path` a **ComfyUI-native (Qwen/WAN) keyed** VAE
-/// rather than a diffusers `AutoencoderKLQwenImage` one? The two name the same
-/// weights under different schemes (see [`QwenVae::native_key_remap`]); this
-/// picks the remap without a config flag, mirroring the fp8-vs-bf16 header
-/// auto-detect ([`crate::fp8::is_fp8_checkpoint`]).
-///
-/// The discriminators are tokens the diffusers scheme *never* emits: a mid
-/// block keyed `.middle.` (diffusers uses `.mid_block.`) or a bare top-level
-/// `conv1.weight` (diffusers uses `quant_conv.weight`). Only the header key
-/// names are read — no tensor data is materialized.
-fn vae_is_native_keyed(path: &Path) -> Result<bool> {
-    use memmap2::Mmap;
-    use safetensors::SafeTensors;
-    let file = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
-    // SAFETY: same contract as burn-store's own mmap-backed loader and
-    // `fp8::is_fp8_checkpoint` — the mapping is undefined only if the file is
-    // truncated/mutated while mapped, which checkpoint files are not.
-    let mmap =
-        unsafe { Mmap::map(&file) }.with_context(|| format!("mmapping {}", path.display()))?;
-    let st = SafeTensors::deserialize(&mmap)
-        .with_context(|| format!("parsing safetensors header of {}", path.display()))?;
-    Ok(st
-        .names()
-        .into_iter()
-        .any(|name| name.contains(".middle.") || name == "conv1.weight"))
-}
-
-/// The tokenizer's nominal path — override or `base/tokenizer/tokenizer.json`
-/// — resolved by the same rules as the other components (absolute verbatim,
-/// relative onto `base`), WITHOUT checking existence. [`resolve_tokenizer`]
-/// adds the existence/fetch policy on top.
-fn tokenizer_path(model: &ModelConfig, base: &Path) -> PathBuf {
-    resolve_component(model.tokenizer.as_deref(), base, "tokenizer/tokenizer.json")
-}
-
-/// Resolve the tokenizer to a concrete on-disk `tokenizer.json`, fetching the
-/// model-invariant Qwen3-VL tokenizer when a ComfyUI layout ships none.
-///
-/// - An explicit `model.tokenizer` override **must exist** — a user who named
-///   a path gets a clear error if it's wrong, never a surprise download.
-/// - The `base/tokenizer/tokenizer.json` snapshot-dir file is used when
-///   present (back-compat, no network).
-/// - Otherwise (the ComfyUI case: no override, no base-dir file) the pinned
-///   Qwen3-VL tokenizer is fetched once and cached (see [`crate::hf`]). That
-///   repo is **gated** (#200): the fetch needs `HF_TOKEN` (or a saved HF
-///   login) from an account that accepted its terms, so a cold-cache run on a
-///   fresh box can fail here — which is why `encode_phase` calls this on the
-///   first cache miss, *before* it loads any checkpoint.
-fn resolve_tokenizer(model: &ModelConfig, base: &Path) -> Result<PathBuf> {
-    let path = tokenizer_path(model, base);
-    if path.exists() {
-        return Ok(path);
-    }
-    if model.tokenizer.is_some() {
-        bail!(
-            "model.tokenizer points at {} but no file is there",
-            path.display()
-        );
-    }
-    crate::hf::fetch_qwen3vl_tokenizer().context(
-        "no tokenizer found (no model.tokenizer override, no tokenizer/tokenizer.json under \
-         base) and fetching the Qwen3-VL tokenizer failed",
+/// The tokenizer's nominal path: the override, or the family's default under
+/// `base`. Does not check that it exists.
+pub(crate) fn tokenizer_path(model: &ModelConfig, base: &Path) -> PathBuf {
+    resolve_component(
+        model.tokenizer.as_deref(),
+        base,
+        FamilyInfo::of(model.variant).tokenizer_file,
     )
 }
 
-/// The cache fingerprint for a variant's encoder outputs. The `enc32`
+/// The cache fingerprint for a Krea 2 variant's encoder outputs. The `enc32`
 /// marker records that the encode phase ran in f32 — caches produced by the
 /// earlier (numerically broken) reduced-precision encode path carry the old
 /// unmarked fingerprint and are invalidated by this rename. Turbo maps onto
@@ -310,7 +240,7 @@ pub fn encoder_fingerprint(variant: ModelVariant, max_length: usize) -> String {
     format!("{arch}-ml{max_length}-enc32-t2")
 }
 
-/// The Krea 2 LoRA trainer — see the [module docs](self).
+/// The diffusion LoRA trainer — see the [module docs](self).
 pub struct DiffusionTrainer;
 
 impl Trainer for DiffusionTrainer {
@@ -323,6 +253,7 @@ impl Trainer for DiffusionTrainer {
                 config.task
             );
         }
+        FamilyInfo::of(config.model.variant).check_supported(config)?;
         if config.output.sample_every > 0 && config.sample.prompts.is_empty() {
             bail!(
                 "output.sample_every is {} but sample.prompts is empty; add a prompt to preview, \
@@ -337,10 +268,7 @@ impl Trainer for DiffusionTrainer {
                  every MMDiT trunk projection"
             );
         }
-        validate_targets(
-            &MmditConfig::for_variant(config.model.variant).injectable_sites(),
-            &config.lora,
-        )?;
+        validate_targets(&injectable_sites(config.model.variant), &config.lora)?;
         // #134: block checkpointing replays block interiors in backward, and
         // its capture forward runs on a non-autodiff backend where Dropout is
         // identity — a replay would draw dropout masks the stored forward
@@ -459,6 +387,26 @@ impl DiffusionTrainer {
         // Validate before any backend work, identically on every backend.
         self.validate(config)?;
 
+        // Settled once, so that the exported metadata records what was used.
+        let family = FamilyInfo::of(config.model.variant);
+        let with_flow;
+        let mut flow_note = None;
+        let config = match family.flow_in_place_of(config.flow) {
+            Some(flow) => {
+                flow_note = Some(format!(
+                    "the flow section is at its defaults, so timesteps are drawn with {}'s own \
+                     settings: {flow:?}",
+                    family.name
+                ));
+                with_flow = TrainConfig {
+                    flow,
+                    ..config.clone()
+                };
+                &with_flow
+            }
+            None => config,
+        };
+
         // Resolve the resume plan HERE purely to fail fast (#180). The real
         // one is built in `run_training`, after the adapters exist; this call
         // is discarded. Without it a typo'd `resume.from`, or an unfinished
@@ -498,7 +446,7 @@ impl DiffusionTrainer {
         sink(TrainEvent::Started {
             total_steps: config.steps.max(1),
         });
-        for message in [resume_note, newer_note].into_iter().flatten() {
+        for message in [resume_note, newer_note, flow_note].into_iter().flatten() {
             sink(TrainEvent::Warning { message });
         }
         std::fs::create_dir_all(&config.output.dir)
@@ -555,132 +503,90 @@ fn encode_phase(
     stop: &StopSignal,
     sink: &mut dyn FnMut(TrainEvent),
 ) -> Result<()> {
-    let base = PathBuf::from(&config.model.base);
-    let (_, enc_cfg, vae_cfg, max_length) = variant_configs(config.model.variant);
-    let fingerprint = encoder_fingerprint(config.model.variant, max_length);
+    with_family!(config.model.variant, |family| encode_with(
+        family, config, device, stop, sink
+    ))
+}
 
-    // Three of the four closures below want the sink, and `prepare_dataset`
-    // holds them all at once — so they share it through a `RefCell` rather
-    // than four mutable borrows. `prepare_dataset` calls them strictly
-    // sequentially (progress, then the encoders), never re-entrantly, so no
-    // borrow overlaps.
-    let sink = RefCell::new(sink);
-    let emit = |name: PhaseName, detail: String, counters: Option<PhaseCounters>| {
-        (sink.borrow_mut())(TrainEvent::Phase {
-            name,
-            detail,
-            counters,
-        });
+/// [`encode_phase`] for one family.
+fn encode_with<F: ModelFamily>(
+    family: &F,
+    config: &TrainConfig,
+    device: Device,
+    stop: &StopSignal,
+    sink: &mut dyn FnMut(TrainEvent),
+) -> Result<()> {
+    let info = family.info();
+    let fingerprint = &info.fingerprint;
+    let run = EncodeRun {
+        stop,
+        sink: RefCell::new(sink),
     };
     // #179: the fit advisory goes out BEFORE the first Encode event, and so
     // before everything expensive behind it — the ~16 GB f32 text encoder, the
     // VAE, every image decode, the MMDiT load, step 1.
     if let Some(message) = crate::envelope::preflight_advisory(config) {
-        (sink.borrow_mut())(TrainEvent::Warning { message });
+        run.emit(TrainEvent::Warning { message });
     }
     if let Some(message) = crate::dataset::skipped_images_warning(&config.dataset.path)? {
-        (sink.borrow_mut())(TrainEvent::Warning { message });
+        run.emit(TrainEvent::Warning { message });
     }
 
-    emit(
+    run.phase(
         PhaseName::Encode,
         format!("scanning {}", config.dataset.path.display()),
         None,
     );
-    if let Some(cost) = tag_dropout_cost(&config.dataset, &fingerprint)? {
-        let entry_bytes = max_length * enc_cfg.select_layers.len() * enc_cfg.hidden_size * 4;
-        let (warn, detail) = tag_dropout_report(&config.dataset, &cost, entry_bytes);
+    if let Some(cost) = tag_dropout_cost(&config.dataset, fingerprint)? {
+        let (warn, detail) = tag_dropout_report(&config.dataset, &cost, info.caption_bytes);
         if warn {
-            (sink.borrow_mut())(TrainEvent::Warning { message: detail });
+            run.emit(TrainEvent::Warning { message: detail });
         } else {
-            emit(PhaseName::Encode, detail, None);
+            run.phase(PhaseName::Encode, detail, None);
         }
     }
 
     let mut seen = 0u64;
     let mut encoded = 0u64;
     let mut encoded_variants = 0u64;
-    let mut vae: Option<QwenVae> = None;
-    let mut conditioner: Option<Qwen3VlConditioner> = None;
-    // #200: the tokenizer is needed only by the caption closure, but resolved
-    // by whichever closure runs FIRST on a cache miss — before any multi-GB
-    // checkpoint is read. A ComfyUI layout ships none, so resolving means a
-    // fetch from a gated repo; discovering a missing credential after the
-    // 4.9 GiB text encoder had loaded cost ~9 minutes per attempt. Lazy on
-    // purpose: a fully warm cache never reaches either closure, so it still
-    // needs no tokenizer and no network.
-    let tokenizer: std::cell::OnceCell<PathBuf> = std::cell::OnceCell::new();
-    let ensure_tokenizer = || -> Result<&Path> {
-        if tokenizer.get().is_none() {
-            let path = resolve_tokenizer(&config.model, &base)?;
-            // `set` cannot fail: we just observed the cell empty and nothing
-            // else writes to it.
-            let _ = tokenizer.set(path);
-        }
-        Ok(tokenizer.get().expect("just resolved").as_path())
+    // Both encode closures below need the encoders. They run one at a time.
+    let encoders = RefCell::new(family.encoders(&config.model, &device));
+    let encode_caption = |caption: &str| {
+        run.stop.check()?;
+        let mut encoded = encoders.borrow_mut().encode_captions(&[caption], &run)?;
+        ensure!(
+            encoded.len() == 1,
+            "the text encoder returned {} results for one caption",
+            encoded.len()
+        );
+        Ok(encoded.remove(0))
     };
-    let mut encode_caption = |caption: &str| {
-        stop.check()?;
-        if conditioner.is_none() {
-            // Before the encoder load below — see `ensure_tokenizer`.
-            let tokenizer_path = ensure_tokenizer()?;
-            // A ComfyUI fp8 text encoder (F8_E4M3 text weights) is
-            // auto-detected from the file header and goes through the fp8
-            // snapshot loader; a bf16/f32 file takes the burn-store path.
-            // Both rename the keys and drop the vision tower.
-            let enc_path = text_encoder_path(&config.model, &base);
-            emit(
-                PhaseName::Load,
-                describe_checkpoint("text encoder", &enc_path),
+    let mut together = 0;
+    if F::Encoders::CAPTIONS_AT_ONCE > 1 {
+        let missing = MissingCaptions::find(&config.dataset, fingerprint)?;
+        together = missing.len();
+        if together > 0 {
+            run.phase(
+                PhaseName::Encode,
+                format!("encoding {together} captions together"),
                 None,
             );
-            let encoder = if crate::fp8::is_fp8_checkpoint(&enc_path)? {
-                load_fp8_encoder(
-                    Qwen3VlEncoder::init(enc_cfg.clone(), &device),
-                    &enc_path,
-                    "text encoder",
-                    &device,
-                )?
-            } else {
-                load_module(
-                    Qwen3VlEncoder::init(enc_cfg.clone(), &device),
-                    &enc_path,
-                    &Qwen3VlEncoder::key_remap(),
-                    true,
-                    Some(Qwen3VlEncoder::load_filter()),
-                    false,
-                    WeightFile::TextEncoder,
-                    &device,
-                )?
-            }
-            .no_grad();
-            conditioner = Some(Qwen3VlConditioner::new(
-                encoder,
-                tokenizer_path,
-                max_length,
-            )?);
+            missing.encode(F::Encoders::CAPTIONS_AT_ONCE, |captions| {
+                run.stop.check()?;
+                encoders.borrow_mut().encode_captions(captions, &run)
+            })?;
         }
-        conditioner
-            .as_ref()
-            .expect("just initialized")
-            .encode_caption_packed(caption, &device)
-    };
-    let prepared = prepare_dataset(
+    }
+    let prepared = prepare_with(
         &config.dataset,
-        &fingerprint,
+        fingerprint,
         &device,
+        info.caption_length.into(),
         |image| {
-            stop.check()?;
-            if vae.is_none() {
-                // Before the VAE load below — see `ensure_tokenizer`.
-                ensure_tokenizer()?;
-                let path = vae_path(&config.model, &base);
-                emit(PhaseName::Load, describe_checkpoint("VAE", &path), None);
-                vae = Some(load_vae(&path, vae_cfg.clone(), &device)?);
-            }
-            Ok(vae.as_ref().expect("just initialized").encode(image))
+            run.stop.check()?;
+            encoders.borrow_mut().encode_image(image, &run)
         },
-        &mut encode_caption,
+        encode_caption,
         |p| {
             seen = p.total as u64;
             // A miss is the expensive case (minutes on the real encoders), so
@@ -692,7 +598,7 @@ fn encode_phase(
                 None => {}
             }
             if !p.cached || emit_every(p.done, p.total) {
-                emit(
+                run.phase(
                     PhaseName::Encode,
                     format!(
                         "{} {}{}",
@@ -707,7 +613,7 @@ fn encode_phase(
                             None => String::new(),
                         }
                     ),
-                    Some(PhaseCounters::new(p.done as u64, p.total as u64)),
+                    Some((p.done as u64, p.total as u64)),
                 );
             }
         },
@@ -715,14 +621,14 @@ fn encode_phase(
     if config.output.sample_every > 0 {
         // With every latent cached nothing has opened the VAE yet, so look for it
         // before the prompt encode and the denoiser load.
-        let vae = vae_path(&config.model, &base);
+        let vae = vae_path(&config.model, Path::new(&config.model.base));
         ensure!(
             vae.is_file(),
             "sample images need the VAE, and there is no file at {}",
             vae.display()
         );
-        prepare_sample_prompts(config, &fingerprint, |prompt| {
-            emit(
+        prepare_sample_prompts(config, fingerprint, |prompt| {
+            run.phase(
                 PhaseName::Encode,
                 format!("encoding sample prompt {prompt:?}"),
                 None,
@@ -730,7 +636,7 @@ fn encode_phase(
             encode_caption(prompt)
         })?;
     } else if !config.sample.prompts.is_empty() {
-        (sink.borrow_mut())(TrainEvent::Warning {
+        run.emit(TrainEvent::Warning {
             message: "sample.prompts is set but output.sample_every is 0, so this run writes \
                       no sample images"
                 .to_string(),
@@ -741,11 +647,11 @@ fn encode_phase(
     // (`crate::cache_guard`). Checked here as well as in the training phase:
     // this is the pass that would otherwise *write* the mixed cache.
     // Read from the cached header (#175 made items a plan, not tensors).
-    crate::cache_guard::check_conditioning_lengths(
-        prepared.items.iter().map(|i| i.cond_shape[1]),
-        max_length,
+    crate::cache_guard::check_conditioning(
+        &prepared,
+        info.caption_length,
         &config.dataset.path,
-        &fingerprint,
+        fingerprint,
     )?;
     // Bucket occupancy and batch count are surfaced here because the
     // #147/#148 knobs degrade *quietly*: finer bucketing means smaller
@@ -765,47 +671,22 @@ fn encode_phase(
     }
     let populated = occupancy.iter().filter(|&&n| n > 0).count();
     let batches: usize = occupancy.iter().map(|n| n.div_ceil(batch_size)).sum();
-    emit(
+    run.phase(
         PhaseName::Encode,
         format!(
             "cache ready — {seen} examples ({encoded} encoded this pass{}) in {populated} \
              bucket(s) → {batches} batch(es) at batch_size {batch_size}",
             if encoded_variants > 0 {
                 format!(", plus {encoded_variants} tag variants")
+            } else if together > 0 {
+                format!(", plus {together} captions")
             } else {
                 String::new()
             }
         ),
-        Some(PhaseCounters::new(seen, seen)),
+        Some((seen, seen)),
     );
     Ok(())
-}
-
-/// Load the VAE at `path`.
-///
-/// A ComfyUI-native (Qwen/WAN) keyed VAE names the same weights under a
-/// different *scheme* than the diffusers file this port mirrors, auto-detected
-/// from the header (like the fp8-vs-bf16 dispatch) so no config flag is needed.
-/// Native keys take `native_key_remap`, which reproduces diffusers'
-/// `convert_wan_vae_to_diffusers` then flattens `resample.1`; diffusers keys
-/// take `key_remap`.
-fn load_vae(path: &Path, config: QwenVaeConfig, device: &Device) -> Result<QwenVae> {
-    let remap: Vec<(&str, &str)> = if vae_is_native_keyed(path)? {
-        QwenVae::native_key_remap()
-    } else {
-        QwenVae::key_remap().to_vec()
-    };
-    Ok(load_module(
-        QwenVae::init(config, device),
-        path,
-        &remap,
-        false,
-        None,
-        false,
-        WeightFile::Vae,
-        device,
-    )?
-    .no_grad())
 }
 
 /// Look up or `encode` every preview prompt of `config`: the prompts, and the
@@ -831,7 +712,8 @@ fn prepare_sample_prompts(
 }
 
 /// Everything a run needs to write previews, or `None` when it writes none.
-fn load_sampler(
+fn load_sampler<F: ModelFamily>(
+    family: &F,
     config: &TrainConfig,
     fingerprint: &str,
     sink: &mut dyn FnMut(TrainEvent),
@@ -845,12 +727,11 @@ fn load_sampler(
     })?;
     let vae = vae_path(&config.model, base);
     emit_phase(sink, PhaseName::Load, describe_checkpoint("VAE", &vae));
-    let (_, _, vae_cfg, _) = variant_configs(config.model.variant);
     Ok(Some(Sampler {
         settings: SampleSettings::resolve(config),
         prompts,
         negative,
-        vae: load_vae(&vae, vae_cfg, &cpu_device())?,
+        vae: family.load_preview_decoder(&vae, &cpu_device())?,
         training_adapter: training_adapter_path(&config.model, base),
         output_dir: config.output.dir.clone(),
     }))
@@ -887,15 +768,24 @@ fn human_bytes(bytes: u64) -> String {
 }
 
 /// `"MMDiT (13.1 GiB) from raw.safetensors"` — the detail string for a
-/// checkpoint load. The size comes from one `stat`; an unreadable size is
-/// omitted rather than guessed (the file's absence is the loader's error to
-/// report, not this label's).
-fn describe_checkpoint(what: &str, path: &Path) -> String {
+/// checkpoint load. A folder's size is that of the safetensors files in it. An
+/// unreadable size is omitted rather than guessed (the file's absence is the
+/// loader's error to report, not this label's).
+pub(crate) fn describe_checkpoint(what: &str, path: &Path) -> String {
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| path.display().to_string());
-    match std::fs::metadata(path).map(|m| m.len()) {
+    let size = |path: &Path| std::fs::metadata(path).map(|m| m.len());
+    let bytes = match std::fs::read_dir(path) {
+        Ok(files) => files
+            .filter_map(|file| file.ok().map(|file| file.path()))
+            .filter(|file| file.extension().is_some_and(|e| e == "safetensors"))
+            .map(|file| size(&file))
+            .sum(),
+        Err(_) => size(path),
+    };
+    match bytes {
         Ok(bytes) if bytes > 0 => format!("{what} ({}) from {name}", human_bytes(bytes)),
         _ => format!("{what} from {name}"),
     }
@@ -948,7 +838,9 @@ fn dispatch_checkpointing(
                 .into(),
         });
     }
-    run_diffusion(config, stop, watch, device, sink)
+    with_family!(config.model.variant, |family| run_diffusion(
+        family, config, stop, watch, device, sink
+    ))
 }
 
 /// The adapter that gives every loaded param the device's working float dtype.
@@ -1000,18 +892,16 @@ impl ModuleAdapter for FloatParams {
     }
 }
 
-/// Load a component checkpoint into a freshly-initialized module.
-///
-/// `reject_unused` makes a file tensor that no parameter consumed an error, as
-/// [`load_fp8_module`] and [`load_quant_module`] do.
+/// Load an encoder checkpoint into a freshly-initialized module. Tensors that
+/// the module does not have are ignored: an encoder file also holds the parts
+/// training does not run.
 #[allow(clippy::too_many_arguments)]
-fn load_module<M: ModuleSnapshot>(
+pub(crate) fn load_module<M: ModuleSnapshot>(
     mut module: M,
     path: &Path,
     remap: &[(&str, &str)],
     transpose_linears: bool,
     filter: Option<&str>,
-    reject_unused: bool,
     kind: WeightFile,
     device: &Device,
 ) -> Result<M> {
@@ -1020,15 +910,7 @@ fn load_module<M: ModuleSnapshot>(
         .with_context(|| format!("loading {what} from {}", path.display()))?;
     let remapper = KeyRemapper::from_patterns(remap.to_vec())
         .unwrap_or_else(|e| panic!("invalid {what} remap patterns: {e}"));
-    // Skip enum-variant path segments: `Mmdit`'s `BaseLinear` sites are an
-    // enum in the module tree, and burn-store would otherwise inject the
-    // active variant name (`Plain`/`Quant`) into every key path
-    // (`blocks.0.attn.wq.Plain.weight`), so the checkpoint's
-    // `blocks.0.attn.wq.weight` would not match. Inert for enum-free modules
-    // (the VAE/text encoder) — they contain no `Enum:` container.
-    let mut store = SafetensorsStore::from_file(path)
-        .remap(remapper)
-        .skip_enum_variants(true);
+    let mut store = SafetensorsStore::from_file(path).remap(remapper);
     if let Some(pattern) = filter {
         store = store.with_regex(pattern).allow_partial(true);
     }
@@ -1058,51 +940,76 @@ fn load_module<M: ModuleSnapshot>(
             result.missing
         );
     }
-    if reject_unused && !result.unused.is_empty() {
-        bail!(
-            "{what} at {} contains tensors the model does not consume: {:?}",
-            path.display(),
-            result.unused
-        );
-    }
     Ok(module)
 }
 
-/// Load a scaled-fp8 checkpoint into a freshly-initialized module — the fp8
-/// twin of [`load_module`] (M15, #82). [`crate::fp8::load_fp8_snapshots`]
-/// supplies the lazily-dequantizing f32 snapshots; the remap, the
-/// `PyTorchToBurnAdapter` linear transpose, [`FloatParams`], and
-/// `module.apply` are the exact machinery `SafetensorsStore::apply_to`
-/// drives on the bf16/f32 path, so both loads land byte-equivalent params.
+/// Load a scaled-fp8 checkpoint into a freshly-initialized module (M15, #82).
+/// [`crate::fp8::load_fp8_snapshots`] supplies the lazily-dequantizing f32
+/// snapshots; from there on it is the plain denoiser load.
 ///
-/// Unlike [`load_module`], `unused` is a hard error: after fp8 weights and
-/// their consumed `*_scale` sidecars are accounted for, leftover tensors
-/// (e.g. an fp8mixed repack's baked-in LoRA) mean the file is not a clean
-/// repack of the model this config names. The guard is sound only while
-/// [`Mmdit`] contains no burn normalization modules: the Applier's
-/// alternative-param-name lookup (serving burn LayerNorm/RmsNorm's
-/// `weight`→`gamma` rename) deliberately does not mark the file-side key
-/// visited, so adopting those modules would land their keys in `unused` and
-/// false-positive this error. Mmdit's norms are custom `ZRmsNorm` with
-/// param `scale`, which loads by name.
+/// Unused tensors are an error: after fp8 weights and their consumed `*_scale`
+/// sidecars are accounted for, leftovers (e.g. an fp8mixed repack's baked-in
+/// LoRA) mean the file is not a clean repack of the model this config names.
+/// The guard is sound only while the module contains no burn normalization
+/// modules: the Applier's alternative-param-name lookup (serving burn
+/// LayerNorm/RmsNorm's `weight`→`gamma` rename) deliberately does not mark the
+/// file-side key visited, so their keys would land in `unused` and
+/// false-positive this error. The denoisers here have norms of their own.
 pub fn load_fp8_module<M: ModuleSnapshot>(
-    mut module: M,
+    module: M,
     path: &Path,
     remap: &[(&str, &str)],
     what: &str,
     device: &Device,
 ) -> Result<M> {
-    let snapshots = crate::fp8::load_fp8_snapshots(path)
+    let tensors = crate::fp8::load_fp8_snapshots(path)
         .with_context(|| format!("loading {what} (scaled fp8) from {}", path.display()))?;
+    apply_tensors(module, tensors, remap, what, path, device)
+}
+
+/// Load a plain or scaled-fp8 denoiser checkpoint into `init`. Which of the two
+/// it is comes from the file header, never from the variant or the filename.
+pub(crate) fn load_denoiser<D: Denoiser>(
+    init: D,
+    path: &Path,
+    what: &str,
+    device: &Device,
+) -> Result<D> {
+    let tensors = denoiser_tensors::<D>(path, what)?;
+    apply_tensors(init, tensors, &D::key_remap(), what, path, device)
+}
+
+/// The tensors of a denoiser checkpoint in `D`'s layout, not yet renamed. Each
+/// is read when it is used.
+fn denoiser_tensors<D: Denoiser>(path: &Path, what: &str) -> Result<Vec<PackTensor>> {
+    let (tensors, kind) = if crate::fp8::is_fp8_checkpoint(path)? {
+        (crate::fp8::load_fp8_snapshots(path), " (scaled fp8)")
+    } else {
+        let plain = crate::fp8::load_plain_snapshots(path, WeightFile::Denoiser);
+        (plain, "")
+    };
+    tensors
+        .and_then(D::adapt_checkpoint)
+        .with_context(|| format!("loading {what}{kind} from {}", path.display()))
+}
+
+/// Rename `tensors` by `remap` and load them into `module`, which has to
+/// consume them all and get every parameter from them.
+fn apply_tensors<M: ModuleSnapshot>(
+    mut module: M,
+    tensors: Vec<PackTensor>,
+    remap: &[(&str, &str)],
+    what: &str,
+    path: &Path,
+    device: &Device,
+) -> Result<M> {
     let remapper = KeyRemapper::from_patterns(remap.to_vec())
         .unwrap_or_else(|e| panic!("invalid {what} remap patterns: {e}"));
-    let (snapshots, _) = remapper.remap(snapshots);
-    // Same adapter chain as [`load_module`]'s transpose_linears=true arm.
-    let cast = FloatParams::on(device);
-    let adapter: Box<dyn ModuleAdapter> = Box::new(PyTorchToBurnAdapter.chain(cast));
-    // `skip_enum_variants = true`: `Mmdit`'s `BaseLinear` enum sites must not
-    // inject a variant name into key paths — see [`load_module`].
-    let result = module.apply(snapshots, None, Some(adapter), true);
+    let (tensors, _) = remapper.remap(tensors);
+    let adapter = PyTorchToBurnAdapter.chain(FloatParams::on(device));
+    // The last argument skips enum variant names: a `BaseLinear` site would
+    // otherwise be looked up as `blocks.0.attn.wq.Plain.weight`.
+    let result = module.apply(tensors, None, Some(Box::new(adapter)), true);
     if !result.errors.is_empty() {
         bail!(
             "{what} load errors from {}: {:?}",
@@ -1119,8 +1026,7 @@ pub fn load_fp8_module<M: ModuleSnapshot>(
     }
     if !result.unused.is_empty() {
         bail!(
-            "{what} at {} contains tensors the model does not consume \
-             (not a clean scaled-fp8 repack of this architecture): {:?}",
+            "{what} at {} contains tensors the model does not consume: {:?}",
             path.display(),
             result.unused
         );
@@ -1210,7 +1116,7 @@ pub fn load_fp8_encoder(
 
 /// Load a checkpoint into an **already-[`into_quantized`](Mmdit::into_quantized)**
 /// MMDiT, quantizing each frozen base weight from the file **one tensor at a
-/// time** — the quantized twin of [`load_module`] / [`load_fp8_module`]
+/// time** — the quantized twin of `load_denoiser`
 /// (PR-B3, #96). `value` is the scheme the placeholders were built with
 /// ([`quant_value`](crate::quant::quant_value): `Q8S` for int8, `Q4S` for int4).
 ///
@@ -1276,8 +1182,8 @@ pub fn load_fp8_encoder(
 // The signature is a two-caller internal seam (trainer + on-box probe), and a
 // one-off params struct would only move the same names one level down.
 #[allow(clippy::too_many_arguments)]
-pub fn load_quant_module<M: QuantizableBase>(
-    mut module: M,
+pub fn load_quant_module<D: Denoiser>(
+    mut module: D,
     path: &Path,
     remap: &[(&str, &str)],
     what: &str,
@@ -1286,18 +1192,10 @@ pub fn load_quant_module<M: QuantizableBase>(
     mut adapter: Option<AdapterMerge>,
     device: &Device,
     sink: &mut dyn FnMut(TrainEvent),
-) -> Result<M> {
+) -> Result<D> {
     // 1. Lazy per-tensor snapshots (fp8 auto-detected from the header), remapped
     //    to module paths. Each materializes its tensor only when forced.
-    let snapshots = if crate::fp8::is_fp8_checkpoint(path)? {
-        crate::fp8::load_fp8_snapshots(path)
-            .with_context(|| format!("loading {what} (scaled fp8) from {}", path.display()))?
-    } else {
-        crate::fp8::load_plain_snapshots(path, WeightFile::Denoiser)
-            .with_context(|| format!("loading {what} from {}", path.display()))?
-    };
-    let snapshots = M::adapt_checkpoint(snapshots)
-        .with_context(|| format!("loading {what} from {}", path.display()))?;
+    let snapshots = denoiser_tensors::<D>(path, what)?;
     let remapper = KeyRemapper::from_patterns(remap.to_vec())
         .unwrap_or_else(|e| panic!("invalid {what} remap patterns: {e}"));
     let (snapshots, _) = remapper.remap(snapshots);
@@ -1407,8 +1305,8 @@ pub fn load_quant_module<M: QuantizableBase>(
     }
 
     // 4. Applier over the REST — norms, modulations, first/last/projector, base
-    //    biases, and any Plain base weight. Same adapter chain as load_module's
-    //    transpose_linears=true / load_fp8_module path; `skip_enum_variants` so
+    //    biases, and any Plain base weight. Same adapter chain as
+    //    `apply_tensors`; `skip_enum_variants` so
     //    the BaseLinear enum sites don't inject `Plain`/`Quant` into key paths.
     let cast = FloatParams::on(device);
     let layout: Box<dyn ModuleAdapter> = Box::new(PyTorchToBurnAdapter.chain(cast));
@@ -1501,9 +1399,11 @@ fn check_device(watch: &DeviceWatch, device: &Device, during: &str) -> Result<()
 /// Both are read back from the device, and a task can fail during those reads,
 /// so neither file is written unless the device is still clean after the last
 /// one.
+#[allow(clippy::too_many_arguments)]
 fn save_artifacts(
     set: &LoraAdapters,
     optim: &crate::resume::LoraOptimizer,
+    format: ExportFormat,
     metadata: &LoraMetadata,
     progress: crate::resume::OptimProgress,
     path: &Path,
@@ -1513,17 +1413,11 @@ fn save_artifacts(
     let sidecar = crate::resume::optim_sidecar_path(path);
     let state = crate::resume::read_optimizer_state(optim, set, progress)
         .with_context(|| format!("reading the optimizer state for {}", path.display()))?;
-    export_adapters_checked(
-        set,
-        ExportFormat::Krea2Diffusers,
-        Some(metadata),
-        path,
-        || {
-            #[cfg(test)]
-            watch.inject_readback_failure(path);
-            check_device(watch, device, &format!("step {}", progress.steps_done))
-        },
-    )
+    export_adapters_checked(set, format, Some(metadata), path, || {
+        #[cfg(test)]
+        watch.inject_readback_failure(path);
+        check_device(watch, device, &format!("step {}", progress.steps_done))
+    })
     .with_context(|| format!("writing the adapter to {}", path.display()))?;
     if let Some(state) = state {
         state
@@ -1649,7 +1543,7 @@ fn check_step_loss(loss_value: f32, step: u64, compute: &ComputeConfig) -> Resul
 fn tag_dropout_report(
     config: &crate::config::DatasetConfig,
     cost: &TagDropoutCost,
-    entry_bytes: usize,
+    entry_bytes: Option<usize>,
 ) -> (bool, String) {
     let head = format!(
         "tag dropout {}: {} variants per caption, {} of {} captions have droppable tags",
@@ -1663,11 +1557,14 @@ fn tag_dropout_report(
                     dataset.caption_tag_dropout_rate or dataset.caption_tag_dropout_variants";
         (true, format!("{head}; {tail}"))
     } else if cost.encodes > 0 {
-        let size = human_bytes((cost.encodes * entry_bytes) as u64);
         let n = cost.encodes;
+        let size = match entry_bytes {
+            Some(bytes) => format!(" ({} of cache)", human_bytes((n * bytes) as u64)),
+            None => String::new(),
+        };
         (
             true,
-            format!("{head}; {n} extra captions to encode first ({size} of cache)"),
+            format!("{head}; {n} extra captions to encode first{size}"),
         )
     } else {
         (false, format!("{head}; all {} cached", cost.subsets))
@@ -1688,7 +1585,8 @@ fn tag_dropout_note(config: &crate::config::DatasetConfig) -> String {
 
 /// One training job on `device`, which has autodiff: re-read the cache
 /// [`encode_phase`] populated, load the MMDiT, and train the injected LoRA.
-fn run_diffusion(
+fn run_diffusion<F: ModelFamily>(
+    family: &F,
     config: &TrainConfig,
     stop: &StopSignal,
     watch: &DeviceWatch,
@@ -1697,45 +1595,48 @@ fn run_diffusion(
 ) -> Result<RunOutcome> {
     let total = config.steps.max(1);
     let base = PathBuf::from(&config.model.base);
-    let variant = config.model.variant;
-    let (mmdit_cfg, _, _, max_length) = variant_configs(variant);
-    let fingerprint = encoder_fingerprint(variant, max_length);
-    let sampler = load_sampler(config, &fingerprint, sink)?;
+    let info = family.info();
+    let label = info.denoiser_label;
+    let fingerprint = &info.fingerprint;
+    let sampler = load_sampler(family, config, fingerprint, sink)?;
 
     // Seeds the adapter init and LoRA dropout. Timesteps and noise come from
     // `crate::draws`, which is keyed by the step. It follows the sampler's
     // load, so that sampling cannot move these draws.
     device.seed(config.seed);
 
-    let patch = mmdit_cfg.patch;
-
     // ---- Phase 1: PLAN over the cache the f32 encode phase just wrote —
-    // file paths and shapes, no tensors (#175). `plan_dataset` takes no
+    // file paths and shapes, no tensors (#175). `plan_with` takes no
     // encoder closures at all, so the training phase structurally cannot
     // re-encode at the training precision (f16 encoders are exactly the bug
     // this split exists to prevent); a missing cache file after
     // `encode_phase` means the dataset changed mid-run and is its error to
     // report.
-    let prepared = plan_dataset(&config.dataset, &fingerprint, |p| {
-        // Pure header reads here (the encode phase already ran), so this is
-        // throttled unconditionally — it exists to prove the run is moving
-        // through a large dataset, not to narrate every file.
-        if emit_every(p.done, p.total) {
-            sink(TrainEvent::Phase {
-                name: PhaseName::Dataset,
-                detail: format!("reading cached {}", p.name),
-                counters: Some(PhaseCounters::new(p.done as u64, p.total as u64)),
-            });
-        }
-    })?;
+    let prepared = plan_with(
+        &config.dataset,
+        fingerprint,
+        info.caption_length.into(),
+        |p| {
+            // Pure header reads here (the encode phase already ran), so this is
+            // throttled unconditionally — it exists to prove the run is moving
+            // through a large dataset, not to narrate every file.
+            if emit_every(p.done, p.total) {
+                sink(TrainEvent::Phase {
+                    name: PhaseName::Dataset,
+                    detail: format!("reading cached {}", p.name),
+                    counters: Some(PhaseCounters::new(p.done as u64, p.total as u64)),
+                });
+            }
+        },
+    )?;
     // The encode phase checked this too, but a run can reach here without one
     // (a warm `.loractl-cache/` from an older build, the very case the rank
     // check misses — `crate::cache_guard`).
-    crate::cache_guard::check_conditioning_lengths(
-        prepared.items.iter().map(|i| i.cond_shape[1]),
-        max_length,
+    crate::cache_guard::check_conditioning(
+        &prepared,
+        info.caption_length,
         &config.dataset.path,
-        &fingerprint,
+        fingerprint,
     )?;
     // Plans, not tensors: the step loop materializes exactly one batch at a
     // time. `plans.len()` still means what `batches().len()` always did,
@@ -1770,11 +1671,7 @@ fn run_diffusion(
 
     // ---- Phase 2: the denoiser + adapters. ----
     let denoiser = denoiser_path(&config.model, &base);
-    emit_phase(
-        sink,
-        PhaseName::Load,
-        describe_checkpoint("MMDiT", &denoiser),
-    );
+    emit_phase(sink, PhaseName::Load, describe_checkpoint(label, &denoiser));
     // The frozen base stays off the autodiff device: its params join the graph
     // as constants.
     let base_device = device.clone().without_autodiff();
@@ -1782,7 +1679,7 @@ fn run_diffusion(
     // injection.
     let training_adapter = training_adapter_path(&config.model, &base);
     let merging = |path: &Path| format!("merging training adapter {}", path.display());
-    let mmdit = if let Some(value) = quant_value(config.compute.quant) {
+    let model = if let Some(value) = quant_value(config.compute.quant) {
         // The loader merges while it quantizes, so the adapter is read first.
         let merge = match &training_adapter {
             Some(path) => {
@@ -1808,7 +1705,7 @@ fn run_diffusion(
             PhaseName::Quantize,
             format!("building the int{} frozen-base skeleton", value.size_bits()),
         );
-        let skeleton = Mmdit::init(mmdit_cfg, &base_device).into_quantized_chunked(
+        let skeleton = family.init_denoiser(&base_device).into_quantized_chunked(
             value,
             chunk_bytes,
             &base_device,
@@ -1816,8 +1713,8 @@ fn run_diffusion(
         let loaded = load_quant_module(
             skeleton,
             &denoiser,
-            &Mmdit::key_remap(),
-            "MMDiT",
+            &F::Denoiser::key_remap(),
+            label,
             value,
             chunk_bytes,
             merge,
@@ -1827,30 +1724,21 @@ fn run_diffusion(
         // The allocator keeps the buffers of the f32 tensors quantized above.
         // On a 24 GB card they leave too little room for the first step, whose
         // allocations then fail and are retried.
-        check_device(watch, &base_device, "loading the quantized MMDiT")?;
+        check_device(
+            watch,
+            &base_device,
+            &format!("loading the quantized {label}"),
+        )?;
         base_device.memory_cleanup();
-        check_device(watch, &base_device, "loading the quantized MMDiT")?;
+        check_device(
+            watch,
+            &base_device,
+            &format!("loading the quantized {label}"),
+        )?;
         loaded.no_grad()
     } else {
-        let init = Mmdit::init(mmdit_cfg, &base_device);
-        // Scaled-fp8 repacks are auto-detected from the file header, never from
-        // the variant or the filename — a bf16 official checkpoint and a local
-        // fp8 repack both route to the right loader under any name.
-        let mut plain = if crate::fp8::is_fp8_checkpoint(&denoiser)? {
-            load_fp8_module(init, &denoiser, &Mmdit::key_remap(), "MMDiT", &base_device)?
-        } else {
-            load_module(
-                init,
-                &denoiser,
-                &Mmdit::key_remap(),
-                true,
-                None,
-                true,
-                WeightFile::Denoiser,
-                &base_device,
-            )?
-        }
-        .no_grad();
+        let init = family.init_denoiser(&base_device);
+        let mut plain = load_denoiser(init, &denoiser, label, &base_device)?.no_grad();
         if let Some(path) = &training_adapter {
             emit_phase(
                 sink,
@@ -1863,7 +1751,7 @@ fn run_diffusion(
         plain
     };
 
-    let sites = mmdit.injectable_sites();
+    let sites = family.injectable_sites();
     let mut set = build_adapters(&sites, &config.lora, &device)?;
     emit_phase(
         sink,
@@ -1896,7 +1784,7 @@ fn run_diffusion(
     let plan = crate::resume::plan_resume(&config.resume, &config.output)?;
     let mut resume_deltas = 0usize;
     if let Some(plan) = &plan {
-        resume_deltas = import_adapters(&mut set, ExportFormat::Krea2Diffusers, &plan.source)
+        resume_deltas = import_adapters(&mut set, info.export_format, &plan.source)
             .with_context(|| format!("resuming from {}", plan.source.display()))?;
     }
     // `steps` is a TOTAL, not a remainder (`ResumeConfig`'s docs): an artifact
@@ -2019,19 +1907,19 @@ fn run_diffusion(
     // plain inner backend, and so does a preview. `valid()` is an Arc rewrap (no
     // copy) and the base never changes, so hoist it once. `None` when neither
     // needs it.
-    let mmdit_inner =
-        (config.compute.grad_checkpointing || sampler.is_some()).then(|| mmdit.valid());
+    let model_inner =
+        (config.compute.grad_checkpointing || sampler.is_some()).then(|| model.valid());
 
     check_device(watch, &device, "loading the model")?;
 
     let sample =
         |step: u64, adapters: LoraAdapters, sink: &mut dyn FnMut(TrainEvent)| -> Result<()> {
-            let (Some(sampler), Some(mmdit)) = (&sampler, &mmdit_inner) else {
+            let (Some(sampler), Some(model)) = (&sampler, &model_inner) else {
                 return Ok(());
             };
             let outcome = sampler.sample(
                 step,
-                mmdit,
+                model,
                 adapters,
                 &base_device,
                 |during| {
@@ -2086,6 +1974,7 @@ fn run_diffusion(
         .with_context(|| format!("loading the batch for step {step}"))?;
         let [b, z, h, w] = batch.latents.dims();
         let flat = z * h * w;
+        let patch = model.patch();
         let (gh, gw) = (h / patch, w / patch);
 
         // The M8 objective over the cached latents. Under `flow.shift_mode:
@@ -2112,19 +2001,16 @@ fn run_diffusion(
             patch,
         );
 
-        // Token layout: text first, image tokens on the patch grid.
-        let img_tokens = patchify(xt, patch);
-        let txt_len = batch.conditioning.dims()[1];
-        let pos = krea2_positions(txt_len, gh, gw, b);
-        let mask = crate::compute::cat(
-            vec![
-                batch.mask.clone().float(),
-                Tensor::ones([b, gh * gw], &device),
-            ],
-            1,
-        );
+        let inputs = DenoiserInputs {
+            image: patchify(xt, patch),
+            grid: [gh, gw],
+            t,
+            text_lengths: batch.text_lengths,
+            text: batch.conditioning,
+            text_mask: batch.mask,
+        };
 
-        let grads = if let Some(mmdit_inner) = mmdit_inner
+        let grads = if let Some(model_inner) = model_inner
             .as_ref()
             .filter(|_| config.compute.grad_checkpointing)
         {
@@ -2137,13 +2023,9 @@ fn run_diffusion(
             // from_grads produces.
             crate::probe::phase("FORWARD_START", step);
             let stepped = crate::block_ckpt::checkpointed_step(
-                mmdit_inner,
+                model_inner,
                 &set,
-                img_tokens.inner(),
-                batch.conditioning.clone().inner(),
-                t.inner(),
-                pos,
-                mask.inner(),
+                inputs.inner(),
                 target.inner(),
                 loss_scale.scale(),
             );
@@ -2159,14 +2041,7 @@ fn run_diffusion(
             grads
         } else {
             crate::probe::phase("FORWARD_START", step);
-            let pred = mmdit.forward_with_adapters(
-                img_tokens,
-                batch.conditioning.clone(),
-                t,
-                pos,
-                mask,
-                &set,
-            );
+            let pred = model.velocity(inputs, &set);
 
             let diff = pred - target;
             let loss = diff.clone().mul(diff).mean();
@@ -2269,6 +2144,7 @@ fn run_diffusion(
             save_artifacts(
                 &set,
                 &optim,
+                info.export_format,
                 &metadata_for(step, false),
                 crate::resume::OptimProgress {
                     steps_done: step,
@@ -2321,6 +2197,7 @@ fn run_diffusion(
         save_artifacts(
             &set,
             &optim,
+            info.export_format,
             &final_metadata,
             crate::resume::OptimProgress {
                 steps_done,
@@ -2362,6 +2239,9 @@ fn run_diffusion(
     });
     Ok(RunOutcome::Finished(adapter_path))
 }
+
+#[cfg(test)]
+mod second_family_tests;
 
 #[cfg(test)]
 mod tests {
@@ -2505,27 +2385,6 @@ mod tests {
             training_adapter_path(&m, base),
             Some(base.join("loras/assistant.safetensors")),
             "relative joins onto base"
-        );
-    }
-
-    /// The VAE key-scheme auto-detect: the diffusers-keyed tiny fixture reads as
-    /// diffusers, the re-keyed ComfyUI-native fixture reads as native — so
-    /// `encode_phase` picks `native_key_remap` vs `key_remap` without a flag.
-    #[test]
-    fn vae_native_scheme_is_autodetected_from_the_header() {
-        assert!(
-            !vae_is_native_keyed(Path::new(
-                "tests/fixtures/tiny-qwen-vae/diffusion_pytorch_model.safetensors"
-            ))
-            .expect("probe diffusers fixture"),
-            "the diffusers-keyed fixture must NOT be detected as native"
-        );
-        assert!(
-            vae_is_native_keyed(Path::new(
-                "tests/fixtures/tiny-qwen-vae-native/qwen_image_vae.safetensors"
-            ))
-            .expect("probe native fixture"),
-            "the ComfyUI-native-keyed fixture must be detected as native"
         );
     }
 
@@ -2777,7 +2636,7 @@ mod tag_dropout_report_tests {
                 subsets,
                 encodes,
             };
-            tag_dropout_report(&config, &cost, 1 << 20)
+            tag_dropout_report(&config, &cost, Some(1 << 20))
         };
         let (warn, text) = report(0, 0);
         assert!(warn && text.contains("as if it were off"), "{text}");

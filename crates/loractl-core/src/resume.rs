@@ -47,10 +47,10 @@
 use crate::adapters::LoraAdapters;
 use crate::atomic_file::write_atomically;
 use crate::config::{OutputConfig, ResumeConfig, ScheduleConfig, ScheduleKind, TrainConfig};
-use crate::export::{ExportFormat, OwnedF32Tensor, site_mismatch};
+use crate::export::{OwnedF32Tensor, site_mismatch};
+use crate::family::{FamilyInfo, injectable_sites};
 use crate::history::{RunRecord, inherited_history};
-use crate::metadata::{LoraMetadata, base_model_version, dataset_name, read_metadata};
-use crate::mmdit::MmditConfig;
+use crate::metadata::{LoraMetadata, dataset_name, read_metadata};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use burn::module::ParamId;
 use burn::optim::{ModuleOptimizer, OptimizerRecord};
@@ -604,7 +604,7 @@ fn differences_from(source: &Path, config: &TrainConfig) -> Result<Vec<String>> 
     }
 
     let mut differences = Vec::new();
-    let version = base_model_version(config.model.variant);
+    let version = FamilyInfo::of(config.model.variant).base_model_version;
     if let Some(recorded) = meta.get("ss_base_model_version")
         && recorded != version
     {
@@ -636,7 +636,7 @@ fn site_difference(source: &Path, config: &TrainConfig) -> Result<Option<String>
         .with_context(|| format!("parsing adapter export {}", source.display()))?;
     let (missing, extra) = site_mismatch(
         file.names(),
-        ExportFormat::Krea2Diffusers,
+        FamilyInfo::of(config.model.variant).export_format,
         &configured_sites(config)?,
     );
     Ok((!missing.is_empty() || !extra.is_empty()).then(|| {
@@ -661,8 +661,7 @@ fn configured_sites(config: &TrainConfig) -> Result<Vec<String>> {
                 .with_context(|| format!("invalid LoRA target pattern {:?}", t.pattern))
         })
         .collect::<Result<Vec<_>>>()?;
-    Ok(MmditConfig::for_variant(config.model.variant)
-        .injectable_sites()
+    Ok(injectable_sites(config.model.variant)
         .into_iter()
         .map(|site| site.path)
         .filter(|path| patterns.iter().any(|re| re.is_match(path)))

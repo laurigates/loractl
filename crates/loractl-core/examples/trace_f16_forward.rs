@@ -91,7 +91,7 @@ mod wgpu_main {
             .remap(remapper)
             // Bridge BaseLinear's `Plain`/`Quant` enum-variant path segment
             // (`blocks.0.attn.wq.Plain.weight`) so the checkpoint's
-            // `blocks.0.attn.wq.weight` matches — as `load_module` does.
+            // `blocks.0.attn.wq.weight` matches — as the trainer's loader does.
             .skip_enum_variants(true)
             .with_from_adapter(PyTorchToBurnAdapter.chain(FloatCastAdapter::to(DType::F16)));
         let result = mmdit.load_from(&mut store)?;

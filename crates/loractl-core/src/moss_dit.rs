@@ -62,18 +62,17 @@
 use crate::adapters::{LoraAdapters, LoraSite};
 use crate::compute::cat;
 use crate::config::DEFAULT_DEQUANT_CHUNK_MIB;
-use crate::diffusion_trainer::FloatParams;
-use crate::fp8::{WeightFile, is_fp8_checkpoint, load_fp8_snapshots, load_plain_snapshots};
-use crate::mmdit::{BaseLinear, MASK_NEG, QuantizableBase, RopeTables, quantize_field, site};
-use anyhow::{Context, Result, bail, ensure};
+use crate::diffusion_trainer::load_denoiser;
+use crate::family::{Denoiser, DenoiserInputs};
+use crate::mmdit::{BaseLinear, MASK_NEG, RopeTables, patchify, quantize_field, site, unpatchify};
+use anyhow::{Result, bail, ensure};
 use burn::module::{Module, Param};
 use burn::nn::{Linear, LinearConfig};
-use burn::optim::GradientsParams;
 use burn::tensor::activation::{sigmoid, silu, softmax};
 use burn::tensor::quantization::QuantValue;
-use burn::tensor::{DType, Device, Tensor, TensorData, TensorReadError};
+use burn::tensor::{DType, Device, Tensor, TensorData};
+use burn_store::bridge;
 use burn_store::burn_pack::Tensor as PackTensor;
-use burn_store::{KeyRemapper, ModuleAdapter, ModuleSnapshot, PyTorchToBurnAdapter, bridge};
 use std::collections::HashSet;
 use std::path::Path;
 
@@ -587,6 +586,8 @@ pub struct MossShared {
     /// `[b, 1, 1, l]`, added to the attention scores to hide padding. `None`
     /// if no row has padding.
     pub mask: Option<Tensor<4>>,
+    /// How many tokens at the start of the sequence are the image's.
+    pub image_tokens: usize,
 }
 
 impl MossShared {
@@ -600,18 +601,9 @@ impl MossShared {
                 sin: Tensor::from_inner(self.rope.sin.clone()),
             },
             mask: self.mask.clone().map(Tensor::from_inner),
+            image_tokens: self.image_tokens,
         }
     }
-}
-
-/// What [`MossDit::forward_capture`] records for a block-wise backward.
-pub struct MossCapture {
-    /// The input of each block, in order.
-    pub block_inputs: Vec<Tensor<3>>,
-    /// The output of the last block.
-    pub x_final: Tensor<3>,
-    /// The constants the blocks, the text embedder and the head read.
-    pub shared: MossShared,
 }
 
 /// Activations for locating a parity failure. Rows after a caption's end are
@@ -719,36 +711,7 @@ impl MossDit {
     /// [`load_quant_module`](crate::diffusion_trainer::load_quant_module) on
     /// [`into_quantized_chunked`](Self::into_quantized_chunked)'s result.
     pub fn load(config: MossDitConfig, path: &Path, device: &Device) -> Result<Self> {
-        let context = || format!("loading the MOSS-Image denoiser from {}", path.display());
-        let tensors = if is_fp8_checkpoint(path)? {
-            load_fp8_snapshots(path)
-        } else {
-            load_plain_snapshots(path, WeightFile::Denoiser)
-        }
-        .and_then(adapt_checkpoint)
-        .with_context(context)?;
-        let remapper = KeyRemapper::from_patterns(Self::key_remap().to_vec())
-            .expect("the key patterns are valid");
-        let (tensors, _) = remapper.remap(tensors);
-
-        let mut model = Self::init(config, device);
-        let adapter = PyTorchToBurnAdapter.chain(FloatParams::on(device));
-        // `BaseLinear` is an enum: without the last argument its variant name
-        // would be part of every key.
-        let result = model.apply(tensors, None, Some(Box::new(adapter)), true);
-        for (problem, found) in [
-            ("could not load", format!("{:?}", result.errors)),
-            ("lacks parameters", format!("{:?}", result.missing)),
-            (
-                "has tensors the model does not",
-                format!("{:?}", result.unused),
-            ),
-        ] {
-            if found != "[]" {
-                return Err(anyhow::anyhow!("the file {problem}: {found}")).with_context(context);
-            }
-        }
-        Ok(model)
+        load_denoiser(Self::init(config, device), path, "MOSS-Image", device)
     }
 
     /// [`MossDitConfig::injectable_sites`] of this model.
@@ -834,51 +797,31 @@ impl MossDit {
         adapters: Option<&LoraAdapters>,
     ) -> Tensor<4> {
         let [_, _, h, w] = latent.dims();
-        let shared = self.shared(&latent, text, sigma);
-        let mut x = self.embed(latent, text, &shared, adapters);
+        let (mut x, shared) = self.begin(patchify(latent, 1), [h, w], text, sigma, adapters);
         for (i, block) in self.layers.iter().enumerate() {
             x = block.forward(x, &shared, adapters, i);
         }
-        self.head(x, &shared, [h, w])
+        unpatchify(self.head(x, &shared), [h, w], 1)
     }
 
     /// [`forward`](Self::forward), keeping its intermediate activations.
     pub fn forward_trace(&self, latent: Tensor<4>, text: &MossText, sigma: &[f32]) -> MossTrace {
         let [_, _, h, w] = latent.dims();
         let time = self.time(sigma, &latent.device());
-        let capture = self.forward_capture(latent, text, sigma, None);
-        let joined = capture.block_inputs[0].clone();
+        let (joined, shared) = self.begin(patchify(latent, 1), [h, w], text, sigma, None);
         let steps = text.embeds.dims()[1];
-        let mut blocks = capture.block_inputs[1..].to_vec();
-        blocks.push(capture.x_final.clone());
+        let mut x = joined.clone();
+        let mut blocks = Vec::with_capacity(self.layers.len());
+        for (i, block) in self.layers.iter().enumerate() {
+            x = block.forward(x, &shared, None, i);
+            blocks.push(x.clone());
+        }
         MossTrace {
             time,
             image: joined.clone().narrow(1, 0, h * w),
             text: joined.narrow(1, h * w, steps),
             blocks,
-            output: self.head(capture.x_final, &capture.shared, [h, w]),
-            shared: capture.shared,
-        }
-    }
-
-    /// Run everything before the head, recording each block's input.
-    pub fn forward_capture(
-        &self,
-        latent: Tensor<4>,
-        text: &MossText,
-        sigma: &[f32],
-        adapters: Option<&LoraAdapters>,
-    ) -> MossCapture {
-        let shared = self.shared(&latent, text, sigma);
-        let mut x = self.embed(latent, text, &shared, adapters);
-        let mut block_inputs = Vec::with_capacity(self.layers.len());
-        for (i, block) in self.layers.iter().enumerate() {
-            block_inputs.push(x.clone());
-            x = block.forward(x, &shared, adapters, i);
-        }
-        MossCapture {
-            block_inputs,
-            x_final: x,
+            output: unpatchify(self.head(x, &shared), [h, w], 1),
             shared,
         }
     }
@@ -899,15 +842,39 @@ impl MossDit {
         time.fc2.forward(silu(time.fc1.forward(wave)))
     }
 
-    /// The constants of a step on `latent`'s grid.
-    fn shared(&self, latent: &Tensor<4>, text: &MossText, sigma: &[f32]) -> MossShared {
-        let [b, c, h, w] = latent.dims();
+    /// The input of the first block, image tokens and then text tokens, and the
+    /// constants of the step. `image` is `[b, h·w, latent_channels]`.
+    fn begin(
+        &self,
+        image: Tensor<3>,
+        grid: [usize; 2],
+        text: &MossText,
+        sigma: &[f32],
+        adapters: Option<&LoraAdapters>,
+    ) -> (Tensor<3>, MossShared) {
+        let [b, _, c] = image.dims();
         assert_eq!(c, self.config.latent_channels, "latent channels");
         assert_eq!(text.lens.len(), b, "captions for a batch of {b}");
         assert_eq!(sigma.len(), b, "timesteps for a batch of {b}");
-        let device = latent.device();
+        let shared = self.shared(grid, text, sigma, &image.device());
+        let image = self.video_embedder.forward(image);
+        let text = self
+            .text_embedder
+            .forward(text.embeds.clone(), &shared, adapters);
+        (cat(vec![image, text], 1), shared)
+    }
+
+    /// The constants of a step on the grid `[h, w]`.
+    fn shared(
+        &self,
+        [h, w]: [usize; 2],
+        text: &MossText,
+        sigma: &[f32],
+        device: &Device,
+    ) -> MossShared {
+        let b = text.lens.len();
         let d = self.config.dim;
-        let time = self.time(sigma, &device);
+        let time = self.time(sigma, device);
         let steps = text.embeds.dims()[1];
         let image = h * w;
         let mask = text.lens.iter().any(|&n| n < steps).then(|| {
@@ -915,7 +882,7 @@ impl MossDit {
             for (row, &n) in values.chunks_mut(image + steps).zip(&text.lens) {
                 row[image + n..].fill(MASK_NEG);
             }
-            Tensor::from_data(TensorData::new(values, [b, 1, 1, image + steps]), &device)
+            Tensor::from_data(TensorData::new(values, [b, 1, 1, image + steps]), device)
         });
         MossShared {
             modulation: self
@@ -923,38 +890,10 @@ impl MossDit {
                 .forward(time.clone())
                 .reshape([b, 6, d]),
             head_modulation: self.video_head_modulation.forward(time).reshape([b, 2, d]),
-            rope: moss_rope_tables(&self.config, [h, w], &text.lens, steps, &device),
+            rope: moss_rope_tables(&self.config, [h, w], &text.lens, steps, device),
             mask,
+            image_tokens: image,
         }
-    }
-
-    /// The input of the first block: image tokens, then text tokens.
-    fn embed(
-        &self,
-        latent: Tensor<4>,
-        text: &MossText,
-        shared: &MossShared,
-        adapters: Option<&LoraAdapters>,
-    ) -> Tensor<3> {
-        let [b, c, h, w] = latent.dims();
-        let pixels = latent.reshape([b, c, h * w]).swap_dims(1, 2);
-        let image = self.video_embedder.forward(pixels);
-        let text = self
-            .text_embedder
-            .forward(text.embeds.clone(), shared, adapters);
-        cat(vec![image, text], 1)
-    }
-
-    /// The prediction `[b, latent_channels, h, w]` from the last block's output.
-    pub fn head(&self, x: Tensor<3>, shared: &MossShared, [h, w]: [usize; 2]) -> Tensor<4> {
-        let b = x.dims()[0];
-        let slot = |i: usize| shared.head_modulation.clone().narrow(1, i, 1);
-        let x = self.final_norm_video.forward(x.narrow(1, 0, h * w));
-        let x = self
-            .final_linear_video
-            .forward(x * (slot(1) + 1.0) + slot(0));
-        x.swap_dims(1, 2)
-            .reshape([b, self.config.latent_channels, h, w])
     }
 }
 
@@ -976,13 +915,77 @@ fn block_sites(layers: &mut [MossBlock]) -> Vec<(String, &mut BaseLinear)> {
     out
 }
 
-impl QuantizableBase for MossDit {
-    fn all_base_linears_mut(&mut self) -> Vec<(String, &mut BaseLinear)> {
-        MossDit::all_base_linears_mut(self)
+/// The image tokens are the latent's pixels in row-major order, so
+/// [`patch`](Denoiser::patch) is 1.
+///
+/// Rows are told apart from padding by [`DenoiserInputs::text_lengths`]: a
+/// MOSS-Image caption has no masked token of its own, so the mask adds nothing.
+impl Denoiser for MossDit {
+    type Context = MossShared;
+
+    fn patch(&self) -> usize {
+        1
+    }
+
+    fn key_remap() -> Vec<(&'static str, &'static str)> {
+        MossDit::key_remap().to_vec()
     }
 
     fn adapt_checkpoint(tensors: Vec<PackTensor>) -> Result<Vec<PackTensor>> {
         adapt_checkpoint(tensors)
+    }
+
+    fn into_quantized_chunked(self, value: QuantValue, chunk_bytes: u64, device: &Device) -> Self {
+        MossDit::into_quantized_chunked(self, value, chunk_bytes, device)
+    }
+
+    fn all_base_linears_mut(&mut self) -> Vec<(String, &mut BaseLinear)> {
+        MossDit::all_base_linears_mut(self)
+    }
+
+    /// Reads `inputs.t` back to the host, where the timestep's sinusoid is
+    /// computed in f64.
+    ///
+    /// # Panics
+    ///
+    /// If the read fails, if a caption is empty or longer than `inputs.text`, or
+    /// if the conditioning has more than one hidden state per token.
+    fn prepare(&self, inputs: DenoiserInputs, adapters: &LoraAdapters) -> (Tensor<3>, MossShared) {
+        let sigma: Vec<f32> = inputs.t.into_data().iter().collect();
+        let text = MossText::new(inputs.text.squeeze_dim(2), inputs.text_lengths)
+            .expect("the cache holds captions of at least one token");
+        self.begin(inputs.image, inputs.grid, &text, &sigma, Some(adapters))
+    }
+
+    fn track(context: &MossShared) -> MossShared {
+        context.lift()
+    }
+
+    fn block_count(&self) -> usize {
+        self.layers.len()
+    }
+
+    fn block_path(index: usize) -> String {
+        format!("layers.{index}")
+    }
+
+    fn block(
+        &self,
+        index: usize,
+        x: Tensor<3>,
+        context: &MossShared,
+        adapters: &LoraAdapters,
+    ) -> Tensor<3> {
+        self.layers[index].forward(x, context, Some(adapters), index)
+    }
+
+    fn head(&self, x: Tensor<3>, context: &MossShared) -> Tensor<3> {
+        let slot = |i: usize| context.head_modulation.clone().narrow(1, i, 1);
+        let x = self
+            .final_norm_video
+            .forward(x.narrow(1, 0, context.image_tokens));
+        self.final_linear_video
+            .forward(x * (slot(1) + 1.0) + slot(0))
     }
 }
 
@@ -1038,111 +1041,4 @@ fn split_rows(fused: &PackTensor, stem: &str) -> Result<[PackTensor; 3]> {
             },
         )
     }))
-}
-
-/// One training step that keeps only the block inputs and recomputes each block
-/// in the backward, as [`crate::block_ckpt`] does for Krea 2.
-///
-/// Returns the loss, `mean((prediction − target)²)`, and the gradients of every
-/// adapter in `set`, scaled by `loss_scale`. `model` and the tensors are on the
-/// plain device, `set` on the autodiff one. Adapter dropout must be 0, since a
-/// block is run twice.
-///
-/// The text embedder runs before the blocks and its sites are adapters too, so
-/// the sweep does not end at the first block: the gradient of that block's text
-/// rows is carried through the text embedder when `set` has an adapter there.
-///
-/// # Errors
-///
-/// If the device reports an error when the loss is read.
-///
-/// # Panics
-///
-/// If `set` names a site this model does not have.
-pub fn checkpointed_step(
-    model: &MossDit,
-    set: &LoraAdapters,
-    latent: Tensor<4>,
-    text: &MossText,
-    sigma: &[f32],
-    target: Tensor<4>,
-    loss_scale: f32,
-) -> Result<(f32, GradientsParams), TensorReadError> {
-    let [_, _, h, w] = latent.dims();
-    let set = set.valid();
-    let capture = model.forward_capture(latent, text, sigma, Some(&set));
-    let shared = capture.shared.lift();
-
-    // The adapters whose path starts with `prefix`, tracked on a new graph.
-    let subset = |prefix: &str| -> LoraAdapters {
-        let (deltas, targets) = set
-            .targets
-            .iter()
-            .zip(&set.deltas)
-            .filter(|(path, _)| path.starts_with(prefix))
-            .map(|(path, delta)| (delta.clone(), path.clone()))
-            .unzip();
-        LoraAdapters { deltas, targets }.train()
-    };
-    let mut out = GradientsParams::new();
-    let mut register = |adapters: &LoraAdapters, grads: &mut burn::tensor::Gradients| {
-        for delta in &adapters.deltas {
-            for weight in [&delta.lora_a.weight, &delta.lora_b.weight] {
-                let grad = weight
-                    .val()
-                    .grad_remove(grads)
-                    .expect("the adapter's site is in the replayed part");
-                out.register::<2>(weight.id, grad);
-            }
-        }
-    };
-
-    let (loss, mut cotangent) = {
-        let x: Tensor<3> = Tensor::from_inner(capture.x_final).require_grad();
-        let diff = model.head(x.clone(), &shared, [h, w]) - Tensor::from_inner(target);
-        let loss = diff.clone().mul(diff).mean();
-        let value: f32 = loss.clone().try_into_scalar()?;
-        let mut grads = (loss * loss_scale).backward();
-        let grad = x
-            .grad_remove(&mut grads)
-            .expect("the head reads the last block's output");
-        (value, grad)
-    };
-
-    // `(y ⊙ g).sum().backward()` seeds the backward of `y` with `g` exactly.
-    for (i, (block, input)) in model
-        .layers
-        .iter()
-        .zip(capture.block_inputs)
-        .enumerate()
-        .rev()
-    {
-        let adapters = subset(&format!("layers.{i}."));
-        let x: Tensor<3> = Tensor::from_inner(input).require_grad();
-        let y = block.forward(x.clone(), &shared, Some(&adapters), i);
-        let mut grads = (y * Tensor::from_inner(cotangent)).sum().backward();
-        register(&adapters, &mut grads);
-        cotangent = x
-            .grad_remove(&mut grads)
-            .expect("the block reads its input");
-    }
-
-    let adapters = subset("text_embedder.");
-    if !adapters.deltas.is_empty() {
-        let embeds = Tensor::from_inner(text.embeds.clone());
-        let steps = text.embeds.dims()[1];
-        let y = model
-            .text_embedder
-            .forward(embeds, &shared, Some(&adapters));
-        let seed = Tensor::from_inner(cotangent.narrow(1, h * w, steps));
-        let mut grads = (y * seed).sum().backward();
-        register(&adapters, &mut grads);
-    }
-    assert_eq!(
-        out.len(),
-        2 * set.deltas.len(),
-        "an adapter targets a site MOSS-Image does not have: {:?}",
-        set.targets
-    );
-    Ok((loss, out))
 }

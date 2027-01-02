@@ -97,8 +97,9 @@
 //!
 //! [ModelSpec]: https://github.com/Stability-AI/ModelSpec
 
-use crate::config::{ModelVariant, Precision, Quant, ShiftMode, TrainConfig};
+use crate::config::{Precision, Quant, ShiftMode, TrainConfig};
 use crate::dataset::{Bucket, DatasetEntry};
+use crate::family::FamilyInfo;
 use crate::history::{DATASET_HASH_KEY, RUN_HISTORY_KEY, RunRecord};
 use anyhow::{Context, Result, bail};
 use std::collections::BTreeMap;
@@ -328,15 +329,6 @@ pub(crate) fn dataset_name(path: &Path) -> String {
         .unwrap_or_else(|| "dataset".to_string())
 }
 
-/// The `ss_base_model_version` label for a model variant.
-pub(crate) fn base_model_version(variant: ModelVariant) -> &'static str {
-    match variant {
-        ModelVariant::Krea2 => "krea-2-raw",
-        ModelVariant::Krea2Turbo => "krea-2-turbo",
-        ModelVariant::TinyKrea2 => "tiny-krea2",
-    }
-}
-
 /// `ss_mixed_precision`, in kohya's vocabulary (`no` for full precision).
 fn mixed_precision(precision: Precision) -> &'static str {
     match precision {
@@ -421,7 +413,10 @@ pub fn build_metadata(facts: &RunFacts<'_>) -> LoraMetadata {
     m.set("modelspec.sai_model_spec", "1.0.0");
     m.set(
         "modelspec.architecture",
-        format!("{}/lora", base_model_version(config.model.variant)),
+        format!(
+            "{}/lora",
+            FamilyInfo::of(config.model.variant).base_model_version
+        ),
     );
     m.set(
         "modelspec.implementation",
@@ -519,7 +514,7 @@ pub fn build_metadata(facts: &RunFacts<'_>) -> LoraMetadata {
     // ---- Base model. ----
     m.set(
         "ss_base_model_version",
-        base_model_version(config.model.variant),
+        FamilyInfo::of(config.model.variant).base_model_version,
     );
     m.set_opt("ss_sd_model_name", facts.base_model_file.clone());
     if let Some(ta) = &config.model.training_adapter {

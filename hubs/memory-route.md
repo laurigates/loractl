@@ -10,22 +10,23 @@ anchors:
       autodiff.
     at:
       - crates/loractl-core/src/block_ckpt.rs > checkpointed_step
-    hash: 2:140d0f9b979b
+    hash: 2:dcc28e3b8d9b
     id: c_18c63b4af2b909e00003
-    verified_at: 2026-12-25T18:19:53Z
-    verified_commit: 4043bb9cc287ee9cb61568264d4e0b5a689e77d5
+    verified_at: 2027-01-02T07:24:45Z
+    verified_commit: 26af2aae9b8047d800497a0a6a4d452e02740ada
   - claim: >
-      Every Mmdit checkpoint load must set `skip_enum_variants(true)` on the SafetensorsStore
-      builder, because the `BaseLinear` Plain/Quant module enum injects its active variant name
-      as a path segment; without it the checkpoint's `blocks.0.attn.wq.weight` never matches
-      `...wq.Plain.weight`, the tensors report as unused, and the base silently stays at random
-      init. `load_module` is the canonical site.
+      Every denoiser checkpoint load must skip enum variant names (the last argument of
+      `ModuleSnapshot::apply`, or `skip_enum_variants(true)` on a store), because the
+      `BaseLinear` Plain/Quant module enum injects its active variant name as a path
+      segment; without it the checkpoint's `blocks.0.attn.wq.weight` never matches
+      `...wq.Plain.weight`, the parameters report as missing and the tensors as unused.
+      `apply_tensors` is the canonical site.
     at:
-      - crates/loractl-core/src/diffusion_trainer.rs > load_module
-    hash: 2:7c27b531360c
+      - crates/loractl-core/src/diffusion_trainer.rs > apply_tensors
+    hash: 2:48b194cde700
     id: c_18c63b4af45c1f080005
-    verified_at: 2026-12-23T05:45:46Z
-    verified_commit: d3d22a26d2fb2f23affa91f7c975dec266b11116
+    verified_at: 2027-01-02T07:59:02Z
+    verified_commit: 493d9cc796eb289f2c239ba09608c60489e3f0e9
 refs: []
 ---
 

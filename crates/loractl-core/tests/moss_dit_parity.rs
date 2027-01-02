@@ -18,13 +18,14 @@ use burn_store::bridge;
 use burn_store::burn_pack::Tensor as PackTensor;
 use common::{assert_stage, cosine, max_abs_diff};
 use loractl_core::adapters::{LoraAdapters, build_adapters};
+use loractl_core::block_ckpt::checkpointed_step;
 use loractl_core::config::{LoraConfig, TargetSpec};
 use loractl_core::cpu_device;
 use loractl_core::diffusion_trainer::load_quant_module;
-use loractl_core::mmdit::BaseLinear;
+use loractl_core::family::DenoiserInputs;
+use loractl_core::mmdit::{BaseLinear, patchify};
 use loractl_core::moss_dit::{
-    DEFAULT_TARGETS, MossDit, MossDitConfig, MossText, adapt_checkpoint, checkpointed_step,
-    moss_rope_tables, situ,
+    DEFAULT_TARGETS, MossDit, MossDitConfig, MossText, adapt_checkpoint, moss_rope_tables, situ,
 };
 use safetensors::SafeTensors;
 use safetensors::tensor::{Dtype, TensorView, serialize_to_file};
@@ -383,15 +384,28 @@ fn assert_checkpointed_equals_monolithic(model: &MossDit, pattern: &str, sites: 
 
     let (latent, text, sigma) = g.inputs(&device);
     let output = model.forward_with_adapters(latent, &text, &sigma, &set);
-    let diff = output - g.tensor("target", &device);
+    // In token order, so that the mean adds up in the same order.
+    let diff = patchify(output - g.tensor("target", &device), 1);
     let loss = diff.clone().mul(diff).mean();
     let want_loss = flat(loss.clone())[0];
     let want = GradientsParams::from_grads((loss * S).backward(), &set);
 
-    let (latent, text, sigma) = g.inputs(&plain);
-    let target = g.tensor("target", &plain);
-    let (loss, got) =
-        checkpointed_step(model, &set, latent, &text, &sigma, target, S).expect("the loss reads");
+    let (latent, _, sigma) = g.inputs(&plain);
+    let [_, _, h, w] = latent.dims();
+    let mask: Vec<i32> = TEXT_LENS
+        .iter()
+        .flat_map(|&n| (0..5).map(move |i| i32::from(i < n)))
+        .collect();
+    let inputs = DenoiserInputs {
+        image: patchify(latent, 1),
+        grid: [h, w],
+        t: Tensor::from_data(TensorData::new(sigma, [2]), &plain),
+        text: g.tensor::<3>("context", &plain).unsqueeze_dim(2),
+        text_mask: Tensor::from_data(TensorData::new(mask, [2, 5]), &plain),
+        text_lengths: TEXT_LENS.to_vec(),
+    };
+    let target = patchify(g.tensor("target", &plain), 1);
+    let (loss, got) = checkpointed_step(model, &set, inputs, target, S).expect("the loss reads");
     assert_eq!(loss, want_loss);
     assert_eq!(got.len(), 2 * sites);
     for (delta, site) in set.deltas.iter().zip(&set.targets) {
@@ -466,6 +480,62 @@ fn a_fused_checkpoint_loads_like_the_separate_one() {
     );
 }
 
+/// A scaled-fp8 file whose q, k and v are fused, loaded in full precision and
+/// quantized, against the same bytes in separate tensors.
+#[test]
+fn a_fused_scaled_fp8_checkpoint_loads_like_the_separate_one() {
+    let (g, device) = (Golden::open(), cpu_device());
+    let dir = TempDir::new("fp8");
+    let mut separate = read_checkpoint();
+    let sites = MossDitConfig::tiny().injectable_sites();
+    let blocks = sites.iter().filter(|s| s.path.starts_with("layers."));
+    for (i, site) in blocks.enumerate() {
+        let (dtype, _, bytes) = separate.get_mut(&format!("{}.weight", site.path)).unwrap();
+        // Every finite positive and negative fp8 value.
+        *bytes = (0..site.d_in * site.d_out)
+            .map(|k| ((k * 31 + i * 7) % 127) as u8 | if k % 3 == 0 { 0x80 } else { 0 })
+            .collect();
+        *dtype = Dtype::F8_E4M3;
+    }
+    let mut fused = fuse(separate.clone());
+    for checkpoint in [&mut separate, &mut fused] {
+        let scaled: Vec<String> = checkpoint
+            .iter()
+            .filter(|(_, (dtype, ..))| *dtype == Dtype::F8_E4M3)
+            .map(|(name, _)| name.clone())
+            .collect();
+        for name in scaled {
+            let scale = 1e-3f32.to_le_bytes().to_vec();
+            checkpoint.insert(format!("{name}_scale"), (Dtype::F32, vec![], scale));
+        }
+    }
+    let (latent, text, sigma) = g.inputs(&device);
+    let run = |name: &str, checkpoint: &Checkpoint| {
+        let path = dir.0.join(name);
+        write_checkpoint(&path, checkpoint);
+        let plain = MossDit::load(MossDitConfig::tiny(), &path, &device).unwrap();
+        let skeleton =
+            MossDit::init(MossDitConfig::tiny(), &device).into_quantized(QuantValue::Q8S, &device);
+        let quantized = load_quant_module(
+            skeleton,
+            &path,
+            &MossDit::key_remap(),
+            "MOSS-Image",
+            QuantValue::Q8S,
+            0,
+            None,
+            &device,
+            &mut |_| {},
+        )
+        .unwrap();
+        [plain, quantized].map(|model| flat(model.forward(latent.clone(), &text, &sigma)))
+    };
+    let (separate, fused) = (run("separate", &separate), run("fused", &fused));
+    assert!(separate[0].iter().all(|v| v.is_finite()));
+    assert_eq!(separate, fused);
+    assert!(cosine(&fused[0], &fused[1]) > 0.999);
+}
+
 #[test]
 fn a_wrong_checkpoint_is_refused() {
     let good = read_checkpoint();
@@ -489,14 +559,17 @@ fn a_wrong_checkpoint_is_refused() {
     let mut missing = good.clone();
     missing.remove("layers.2.proj.v.weight");
     let error = load_error(&missing);
-    assert!(error.contains("lacks parameters"), "{error}");
+    assert!(error.contains("is missing parameters"), "{error}");
     assert!(error.contains("layers.2.proj.v"), "{error}");
 
     let mut extra = good;
     let weight = extra["layers.0.proj.o.weight"].clone();
     extra.insert("layers.3.proj.o.weight".into(), weight);
     let error = load_error(&extra);
-    assert!(error.contains("tensors the model does not"), "{error}");
+    assert!(
+        error.contains("tensors the model does not consume"),
+        "{error}"
+    );
 }
 
 /// Splitting reads nothing, and reading one part reads the fused tensor once.
