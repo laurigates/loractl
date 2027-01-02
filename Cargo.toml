@@ -32,7 +32,7 @@ axum = { version = "=0.8.9", default-features = false, features = [
 ] }
 # `time` is deliberate: axum's SSE keep-alive timer and the test timeout
 # guards both need it.
-tokio = { version = "=1.55.0", features = [
+tokio = { version = "=1.55.1", features = [
     "rt-multi-thread",
     "macros",
     "sync",
