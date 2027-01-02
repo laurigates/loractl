@@ -157,7 +157,7 @@ flex-simd = ["flex", "burn/simd"]
 [dev-dependencies]
 # `examples/step_probe.rs` counts the warnings cubecl logs: since 0.11 a failed
 # allocation is only logged, so a probe without a logger would miss it.
-log = "=0.4.34"
+log = "=0.4.35"
 # `tests/adapter_metadata.rs` recomputes the exported LoRA's
 # `sshs_model_hash` from the finished file — an INDEPENDENT check of the
 # consumer's algorithm, so it must hash for itself rather than trust the
