@@ -297,10 +297,13 @@ both have. A value you write, in the file, the environment or an API request, is
 used as it is.
 
 **Targets.** `'^layers\.\d+\.proj\.'` is every projection of the 42 blocks.
+Krea 2's `blocks\.` matches only the small text refiner here. A run whose targets
+miss every block warns when it starts, and trains what they match.
 
 **Captions** of up to 4096 tokens are used in full. The 9B text encoder runs on the
 CPU, layer by layer, for up to 64 captions at once: besides the page cache it needs
-about 3 GB of memory, and up to 4 GB more for 64 very long captions.
+about 3 GB of memory for captions of ordinary length and, by calculation, about
+8 GB for 64 captions of 4096 tokens.
 
 **Not supported**, and refused before the run starts: preview images
 (`output.sample_every`), `model.training_adapter` and `compute.precision: f16`.

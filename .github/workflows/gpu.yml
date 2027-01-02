@@ -422,7 +422,8 @@ jobs:
             exit 1
           fi
 
-          # 8 GiB is what a cold caption encode can need (ADR-0016).
+          # A cold caption encode can need 8 GB: 64 captions of 4096 tokens, and
+          # the attention scores of one of them (ADR-0016).
           ram_kib=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)
           echo "host memory available: $((ram_kib / 1024)) MiB"
           if [ "$ram_kib" -lt $((8 * 1024 * 1024)) ]; then

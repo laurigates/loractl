@@ -233,9 +233,10 @@ impl Encoders for MossEncoders {
     /// Every call reads the whole text encoder (18 GB in bf16) once, and keeps
     /// the hidden states of its captions in memory: 16 KB a token. 64 captions
     /// of the longest kind, 4096 tokens, take 4.3 GB, and 64 of 200 tokens take
-    /// 0.2 GB. At 200 tokens each the reading is already the smaller part of a
-    /// call: one token costs about 18 GFLOP, so a CPU that does 500 GFLOP/s
-    /// needs 8 minutes for the 12,800. It is also what a stopped run loses.
+    /// 0.2 GB. Attention over one caption at a time adds up to 2.2 GB. At 200
+    /// tokens each the reading is already the smaller part of a call: one token
+    /// costs about 18 GFLOP, so a CPU that does 500 GFLOP/s needs 8 minutes for
+    /// the 12,800. It is also what a stopped run loses.
     const CAPTIONS_AT_ONCE: usize = 64;
 
     fn encode_image(&mut self, image: Tensor<4>, run: &EncodeRun<'_>) -> Result<Tensor<4>> {

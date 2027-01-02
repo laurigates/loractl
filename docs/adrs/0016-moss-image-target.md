@@ -39,10 +39,17 @@ less than half Krea 2's size. It shares nothing with Krea 2 but the objective:
 3. **The text encoder is streamed.** In f32, which the encode phase always uses,
    the 9B trunk takes 31.7 GB. It is read one decoder layer at a time instead,
    over all captions of a call, so a call costs one pass over the file. Up to 64
-   captions share a call. Their hidden states take 16 KB a token, which is at
-   most 4.3 GB, for 64 captions of the full 4096 tokens, and about 0.2 GB for 64
-   of 200. Each call is cached before the next, so a stopped run loses at most
-   one.
+   captions share a call. Each call is cached before the next, so a stopped run
+   loses at most one.
+
+   The most a call can need is about 8 GB, for 64 captions of the full 4096
+   tokens: 4.3 GB of hidden states (16 KB a token), 0.9 GB for the layer, 2.2 GB
+   for full attention over one caption (two copies of its `[1, 16, L, L]` scores
+   at 1.07 GB each, and a 67 MB mask), and about 0.4 GB for queries, keys, values
+   and position tables. 64 captions of 200 tokens have 0.2 GB of hidden states
+   and next to no scores; their peak is the 2 GB embedding table, read before the
+   first layer. These are calculated, except for the two copies, which
+   `tests/moss_cond_residency.rs` measures on a small trunk.
 
 4. **The cache key names both encoders**:
    `moss-h4096-l32-enc32-v1-flux2vae-p2x2-bn-enc32`. Captions are cached without
