@@ -89,7 +89,7 @@ use crate::fp8::WeightFile;
 use crate::image_sample::{SampleSettings, Sampler};
 use crate::loss_scale::LossScale;
 use crate::metadata::LoraMetadata;
-use crate::mmdit::{BaseLinear, Mmdit, MmditConfig, krea2_positions, patchify};
+use crate::mmdit::{BaseLinear, Mmdit, MmditConfig, QuantizableBase, krea2_positions, patchify};
 use crate::quant::{quant_value, quantize_linear_weight_chunked};
 use crate::qwen_vae::{QwenVae, QwenVaeConfig};
 use crate::qwen3vl::{Qwen3VlConditioner, Qwen3VlConfig, Qwen3VlEncoder};
@@ -964,12 +964,12 @@ fn dispatch_checkpointing(
 /// (`Expected float dtype`), which aborted the process while unwinding. Only
 /// for modules whose parameters are all float, as every model here is.
 #[derive(Clone)]
-struct FloatParams {
+pub(crate) struct FloatParams {
     target: DType,
 }
 
 impl FloatParams {
-    fn on(device: &Device) -> Self {
+    pub(crate) fn on(device: &Device) -> Self {
         Self {
             target: device.settings().float_dtype.into(),
         }
@@ -1276,8 +1276,8 @@ pub fn load_fp8_encoder(
 // The signature is a two-caller internal seam (trainer + on-box probe), and a
 // one-off params struct would only move the same names one level down.
 #[allow(clippy::too_many_arguments)]
-pub fn load_quant_module(
-    mut module: Mmdit,
+pub fn load_quant_module<M: QuantizableBase>(
+    mut module: M,
     path: &Path,
     remap: &[(&str, &str)],
     what: &str,
@@ -1286,7 +1286,7 @@ pub fn load_quant_module(
     mut adapter: Option<AdapterMerge>,
     device: &Device,
     sink: &mut dyn FnMut(TrainEvent),
-) -> Result<Mmdit> {
+) -> Result<M> {
     // 1. Lazy per-tensor snapshots (fp8 auto-detected from the header), remapped
     //    to module paths. Each materializes its tensor only when forced.
     let snapshots = if crate::fp8::is_fp8_checkpoint(path)? {
@@ -1296,6 +1296,8 @@ pub fn load_quant_module(
         crate::fp8::load_plain_snapshots(path, WeightFile::Denoiser)
             .with_context(|| format!("loading {what} from {}", path.display()))?
     };
+    let snapshots = M::adapt_checkpoint(snapshots)
+        .with_context(|| format!("loading {what} from {}", path.display()))?;
     let remapper = KeyRemapper::from_patterns(remap.to_vec())
         .unwrap_or_else(|e| panic!("invalid {what} remap patterns: {e}"));
     let (snapshots, _) = remapper.remap(snapshots);

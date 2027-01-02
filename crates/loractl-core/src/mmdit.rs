@@ -75,6 +75,8 @@ use burn::tensor::Device;
 use burn::tensor::activation::{sigmoid, silu, softmax};
 use burn::tensor::quantization::QuantValue;
 use burn::tensor::{DType, Tensor, TensorData};
+use burn_store::ModuleSnapshot;
+use burn_store::burn_pack::Tensor as PackTensor;
 
 /// Additive-mask sentinel — finite **in f16 too** (f16 max ≈ 65504, so a
 /// larger magnitude saturates to `-inf`, and a fully-masked row's
@@ -83,7 +85,7 @@ use burn::tensor::{DType, Tensor, TensorData};
 /// intended semantics hold in every float dtype: masked contributions
 /// underflow to exactly 0 after the max shift, and fully-masked rows softmax
 /// to uniform garbage that valid positions never read.
-const MASK_NEG: f32 = -3.0e4;
+pub(crate) const MASK_NEG: f32 = -3.0e4;
 
 /// The trunk zero-pads the combined text+image sequence up to a multiple of
 /// this before the attention stack ([`Mmdit::forward`] step 4), exactly like
@@ -342,6 +344,7 @@ pub struct QkNorm {
 /// Per-token RoPE tables: `(cos, sin)`, each `[b, l, head_dim / 2]`, built
 /// from 3-axis integer positions with per-axis frequency bands (computed in
 /// f64, like the reference).
+#[derive(Debug, Clone)]
 pub struct RopeTables {
     /// Cosine table.
     pub cos: Tensor<3>,
@@ -562,11 +565,33 @@ impl BaseLinear {
     }
 }
 
+/// A denoiser whose frozen base
+/// [`load_quant_module`](crate::diffusion_trainer::load_quant_module) can
+/// quantize from a checkpoint, one tensor at a time.
+pub trait QuantizableBase: ModuleSnapshot {
+    /// Every base linear the model's `into_quantized` visits, with its module
+    /// path. A checkpoint weight is looked up as `{path}.weight`.
+    fn all_base_linears_mut(&mut self) -> Vec<(String, &mut BaseLinear)>;
+
+    /// Bring a checkpoint's tensors to this model's layout before their keys
+    /// are remapped. They are lazy, and have to stay lazy: the file is larger
+    /// than the memory the loader may use.
+    fn adapt_checkpoint(tensors: Vec<PackTensor>) -> anyhow::Result<Vec<PackTensor>> {
+        Ok(tensors)
+    }
+}
+
+impl QuantizableBase for Mmdit {
+    fn all_base_linears_mut(&mut self) -> Vec<(String, &mut BaseLinear)> {
+        Mmdit::all_base_linears_mut(self)
+    }
+}
+
 /// Run a base linear at an injectable site, adding any adapter registered for
 /// `path` (the M6 attach seam; `None` is the plain loaded forward). `base`
 /// carries whichever precision the frozen weight has — the seam is identical
 /// for [`BaseLinear::Plain`] and [`BaseLinear::Quant`].
-fn site<const D: usize>(
+pub(crate) fn site<const D: usize>(
     adapters: Option<&LoraAdapters>,
     path: &str,
     base: &BaseLinear,
@@ -1306,7 +1331,7 @@ impl Mmdit {
 /// then [`quantize_linear_weight_chunked`] under the row-chunk threshold);
 /// a `Quant` arm, or a `Plain` whose `d_in` is not a multiple of
 /// [`QUANT_BLOCK`], is left untouched.
-fn quantize_field(base: &mut BaseLinear, value: QuantValue, chunk_bytes: u64) {
+pub(crate) fn quantize_field(base: &mut BaseLinear, value: QuantValue, chunk_bytes: u64) {
     let BaseLinear::Plain(lin) = base else {
         return;
     };
