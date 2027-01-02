@@ -331,6 +331,13 @@ encode phase. Before the refusal existed, the full-precision load panicked, and
 error (ADR-0011's addendum). Supported denoiser inputs are bf16/f16/f32 or a
 scaled-**fp8** repack.
 
+Since #204 the `convrot` int8 repacks are read for the denoiser and the text
+encoder: `src/convrot.rs` undoes the per-row scale and the grouped Hadamard
+rotation lazily, one tensor at a time, checked against comfy-kitchen's own
+dequantization (`tests/convrot.rs`). Every other integer weight is still
+refused as above, and so is a ConvRot VAE or training adapter
+([formats](configuration.md#checkpoint-formats)).
+
 ## First measured throughput on the 4090 (#110, 2026-08-05)
 
 Every memory lever so far — int4, block-level gradient checkpointing — was

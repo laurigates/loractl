@@ -1,7 +1,8 @@
 //! Checkpoints whose weights are stored as integers (ComfyUI's int8 repacks)
 //! are refused with an error naming the file, tensor and dtype, on every path
-//! that loads one. The files are the tiny-krea2 fixtures with some tensors
-//! rewritten.
+//! that loads one. The exception is a ConvRot layer of a denoiser or text
+//! encoder, which is read (`tests/convrot.rs`). The files are the tiny-krea2
+//! fixtures with some tensors rewritten.
 
 use loractl_core::config::{
     DatasetConfig, LoraConfig, ModelConfig, ModelVariant, OutputConfig, TargetSpec, TaskKind,
@@ -267,24 +268,131 @@ fn the_quantized_loader_refuses_an_int8_denoiser() {
     );
 }
 
-/// A convrot repack is rotated as well as scaled, and the message says so,
-/// wherever the marker puts the flag.
+/// A ConvRot layer is read, wherever its marker puts the flag. The same weight
+/// without the flag is plain int8, which is refused.
 #[test]
-fn a_convrot_repack_is_named_as_rotated() {
-    for (marker, rotated) in [
-        (r#"{"format":"int8_tensorwise","convrot":true}"#, true),
+fn a_convrot_layer_is_read_and_a_plain_int8_one_is_refused() {
+    for (marker, read) in [
         (
-            r#"{"format":"int8_tensorwise","params":{"convrot":true}}"#,
+            r#"{"format":"int8_tensorwise","convrot":true,"convrot_groupsize":16}"#,
             true,
         ),
-        (r#"{"format":"int8_tensorwise","convrot":false}"#, false),
+        (
+            r#"{"format":"int8_tensorwise","params":{"convrot":true,"convrot_groupsize":16}}"#,
+            true,
+        ),
+        (
+            r#"{"format":"int8_tensorwise","convrot":false,"convrot_groupsize":16}"#,
+            false,
+        ),
+        (
+            r#"{"format":"int8_tensorwise","convrot_groupsize":16}"#,
+            false,
+        ),
     ] {
         let dir = TempDir::new();
         let mut cfg = config(&dir);
         cfg.model.denoiser = Some(int8_denoiser(&dir, Some(marker)));
-        let (message, _) = refused(&cfg);
-        assert_eq!(message.contains("Hadamard"), rotated, "{marker}: {message}");
+        let result = DiffusionTrainer.train(&cfg, &mut |_| {});
+        match (read, result) {
+            (true, result) => {
+                result.unwrap_or_else(|e| panic!("{marker}: {e:#}"));
+            }
+            (false, Ok(_)) => panic!("{marker}: plain int8 must be refused"),
+            (false, Err(err)) => assert_names_the_problem(
+                &format!("{err:#}"),
+                "int8.safetensors",
+                "blocks.0.attn.wq.weight",
+                &[FP8, QUANT],
+            ),
+        }
     }
+}
+
+/// An integer weight that is not a ConvRot layer the reader can take is
+/// refused before the run starts, by name: a marker that is not JSON or names
+/// another format, a missing or mis-shaped scale, a group size that does not
+/// divide the width.
+#[test]
+fn an_int8_weight_that_is_not_a_readable_convrot_layer_is_refused_by_name() {
+    const CONVROT: &str = r#"{"format":"int8_tensorwise","convrot":true,"convrot_groupsize":16}"#;
+    let scale = format!("{SITE}.weight_scale");
+    type Edit<'a> = Box<dyn Fn(&mut Tensors) + 'a>;
+    let cases: [(&str, Edit, &str); 6] = [
+        ("not json", Box::new(|_| {}), "integer-quantized"),
+        (
+            r#"{"format":"int8_blockwise","convrot":true,"convrot_groupsize":16}"#,
+            Box::new(|_| {}),
+            "int8_blockwise",
+        ),
+        (
+            CONVROT,
+            Box::new(|t| {
+                t.remove(&scale);
+            }),
+            "weight_scale",
+        ),
+        (
+            CONVROT,
+            Box::new(|t| t.get_mut(&scale).unwrap().1 = vec![64]),
+            "[64, 1]",
+        ),
+        (
+            CONVROT,
+            Box::new(|t| t.get_mut(&scale).unwrap().0 = Dtype::I32),
+            "F32",
+        ),
+        // No group size means 256, and the weight is 64 wide.
+        (
+            r#"{"format":"int8_tensorwise","convrot":true}"#,
+            Box::new(|_| {}),
+            "256",
+        ),
+    ];
+    for (marker, edit, expected) in cases {
+        let dir = TempDir::new();
+        let mut tensors = read(format!("{BUNDLE}/raw.safetensors"));
+        to_i8(&mut tensors, &format!("{SITE}.weight"));
+        add_sidecars(&mut tensors, SITE, marker);
+        edit(&mut tensors);
+        let mut cfg = config(&dir);
+        cfg.model.denoiser = Some(write(&dir, "int8.safetensors", &tensors));
+        let (message, events) = refused(&cfg);
+        for part in ["int8.safetensors", "blocks.0.attn.wq.weight", expected] {
+            assert!(
+                message.contains(part),
+                "{marker}: no {part:?} in: {message}"
+            );
+        }
+        assert!(events.is_empty(), "{marker}: {events:?}");
+        assert!(!cfg.dataset.path.join(".loractl-cache").exists());
+    }
+}
+
+/// Only the denoiser and the text encoder are read as ConvRot. A VAE or a
+/// training adapter with such a layer is refused like any integer file.
+#[test]
+fn a_convrot_vae_or_training_adapter_is_still_refused() {
+    const CONVROT: &str = r#"{"format":"int8_tensorwise","convrot":true,"convrot_groupsize":16}"#;
+    let dir = TempDir::new();
+    let mut vae = read(format!("{BUNDLE}/vae/diffusion_pytorch_model.safetensors"));
+    to_i8(&mut vae, "decoder.conv_in.weight");
+    add_sidecars(&mut vae, "decoder.conv_in", CONVROT);
+    let mut cfg = config(&dir);
+    cfg.model.vae = Some(write(&dir, "vae.safetensors", &vae));
+    let (message, _) = refused(&cfg);
+    assert_names_the_problem(&message, "vae.safetensors", "decoder.conv_in.weight", &[]);
+
+    let mut adapter = lora_factors();
+    let site = format!("{SITE}.lora_A");
+    let key = format!("{site}.weight");
+    to_i8(&mut adapter, &key);
+    add_sidecars(&mut adapter, &site, CONVROT);
+    let mut cfg = config(&dir);
+    cfg.model.training_adapter = Some(write(&dir, "adapter.safetensors", &adapter));
+    let (message, events) = refused(&cfg);
+    assert_names_the_problem(&message, "adapter.safetensors", &key, &[FP8]);
+    assert!(events.is_empty(), "{events:?}");
 }
 
 /// A file mixing fp8 and int8 weights gets the integer message, not the one

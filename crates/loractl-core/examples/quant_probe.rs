@@ -165,15 +165,13 @@ mod run {
         // sampled f32 weight from the checkpoint and compare to the quantized twin.
         // (Re-forcing a handful of tensors is cheap; the point is real-weight
         // error, which the tiny fixtures cannot show.)
-        let mut snaps = if loractl_core::fp8::is_fp8_checkpoint(&denoiser)? {
+        let mut snaps = if loractl_core::fp8::needs_snapshot_loader(&denoiser)? {
             loractl_core::fp8::load_fp8_snapshots(&denoiser)?
         } else {
-            // plain-safetensors snapshots aren't part of the public surface;
-            // the real denoisers on the GPU host are all scaled-fp8 repacks, so
-            // this arm is only reached by a bf16 snapshot — fall back to the
-            // module's own store load for that case is out of scope here.
+            // Plain-safetensors snapshots aren't part of the public surface, so
+            // a bf16/f16/f32 base has no sampling path here.
             anyhow::bail!(
-                "dequant-error sampling supports scaled-fp8 checkpoints; got a plain checkpoint"
+                "dequant-error sampling supports scaled-fp8 and int8 ConvRot checkpoints; got a plain checkpoint"
             )
         };
         let remapper = burn_store::KeyRemapper::from_patterns(Mmdit::key_remap().to_vec())
