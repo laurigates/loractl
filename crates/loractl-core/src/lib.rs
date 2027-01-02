@@ -27,6 +27,8 @@
 //! - [`Mmdit`] — the Krea 2 single-stream MMDiT denoiser itself, with forward
 //!   parity vs the official implementation and the M6 LoRA attach across its
 //!   trunk projections (milestone 11).
+//! - [`qwen35`] — MOSS-Image's caption encoder, the Qwen3.5 hybrid text
+//!   trunk (#236).
 //! - [`dataset`] — the image dataset pipeline: kohya-style folder scanning,
 //!   aspect-ratio bucketing, and one-time latent/conditioning caching
 //!   (milestone 12).
@@ -95,6 +97,7 @@ pub mod mmdit;
 pub mod model;
 pub mod probe;
 pub mod quant;
+pub mod qwen35;
 pub mod qwen3vl;
 pub mod qwen_vae;
 pub mod resume;
