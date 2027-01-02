@@ -275,8 +275,9 @@ impl H3DitConfig {
         })
     }
 
-    /// [`minimax_h3`](Self::minimax_h3) with `layers` blocks, for real-weights
-    /// parity at a depth that fits in memory.
+    /// [`minimax_h3`](Self::minimax_h3) with `layers` blocks. The loaders take
+    /// the depth from the checkpoint, so this describes a file that holds
+    /// `layers` blocks; it does not cut a deeper file down.
     pub fn minimax_h3_truncated(layers: usize) -> Self {
         Self {
             num_layers: layers,
@@ -1449,8 +1450,8 @@ impl H3QuantLoad {
     /// random tensors in the real shapes peaked at its resident size on a
     /// 24 GB card (#204). The Krea 2 loader reclaims once at the end, and its
     /// quantize pass was the peak of the whole run (ADR-0005, burn 0.22
-    /// addendum). The cost is two device syncs per Linear, 208 on the real
-    /// model.
+    /// addendum). The cost is two device syncs per Linear: 416 on the real
+    /// model, which has 208.
     pub fn new(value: QuantValue) -> Self {
         Self {
             value,
