@@ -10,6 +10,14 @@ name: GPU
 # VRAM/dequant proof, the cuda/wgpu smokes) into a repeatable CI artifact
 # instead of a hand-run on the box.
 #
+# The #204 probes take the path of a file on the runner, and every dispatch has
+# to pass `bench_dataset`, a required input that only the bench reads:
+#
+#   # + the H3 video VAE encoder, on cuda and then on the CPU
+#   gh workflow run gpu.yml -f bench_dataset=unused -f h3_vae_probe=/mnt/sabrent/comfyui-workspace/ComfyUI/models/vae/minimax_h3_video_vae_fp16.safetensors
+#   # + the H3 conditioner, on the CPU
+#   gh workflow run gpu.yml -f bench_dataset=unused -f h3_cond_probe=/mnt/sabrent/comfyui-workspace/ComfyUI/models/text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors
+#
 # Runner: the self-hosted popos box, registered with the same labels CAEF uses
 # ([self-hosted, gpu] + gpu,cuda / gpu,wgpu). It processes one job at a time,
 # so these jobs never contend for the GPU within a run.
@@ -79,6 +87,23 @@ on:
         # on a path the workflow still advertised. Requiring it also matches
         # `bench_step`'s own contract: a measurement is described by its
         # invocation, so a bench result names the dataset it measured.
+      h3_vae_probe:
+        description: "Also run the #204 video VAE encode probe on this file (see the header)"
+        required: false
+        type: string
+        default: ""
+      h3_vae_probe_args:
+        description: "Flags forwarded to `just h3-vae-probe` for both backends, e.g. --clip 512x512x39"
+        required: false
+        type: string
+        # A 512x512x39 clip is 27 encoder passes against the default clip's 2, and
+        # the CPU may need minutes for each.
+        default: ""
+      h3_cond_probe:
+        description: "Also run the #204 streamed text encoder probe on this file (see the header)"
+        required: false
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -313,4 +338,123 @@ jobs:
         with:
           name: bench-log
           path: bench.log
+          if-no-files-found: error
+
+  # The #204 video VAE probe: load the real H3 encoder and time synthetic clips,
+  # on cuda and then on the CPU, whose lines are read side by side. Opt-in via
+  # `h3_vae_probe`, the path of the VAE on the runner. cuda goes first: how long
+  # the CPU takes is what is being asked, and if the job times out there, the log
+  # has the other half.
+  h3-vae-probe:
+    name: H3 video VAE probe (#204, self-hosted GPU)
+    if: inputs.h3_vae_probe != ''
+    runs-on: [self-hosted, gpu, cuda]
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      # Before the build, which takes minutes. 8 GiB is an estimate for one
+      # 256 px tile of 17 frames in f32, not a measurement.
+      - name: Preflight — VAE present and GPU uncontended
+        shell: bash -euo pipefail {0}
+        env:
+          VAE: ${{ inputs.h3_vae_probe }}
+        run: |
+          if [ ! -f "$VAE" ]; then
+            echo "::error::H3 video VAE not found on the runner: $VAE"
+            exit 1
+          fi
+          free_mib=$(nvidia-smi --query-gpu=memory.free --format=csv,noheader,nounits | head -1)
+          echo "GPU free: ${free_mib} MiB"
+          nvidia-smi --query-compute-apps=pid,process_name,used_gpu_memory --format=csv || true
+          if [ "$free_mib" -lt 8192 ]; then
+            echo "::error::only ${free_mib} MiB GPU memory free; another process is holding the card."
+            echo "If it is an idle ComfyUI cache, release it and re-dispatch:"
+            echo "  curl -X POST http://127.0.0.1:8188/free -H 'Content-Type: application/json' -d '{\"unload_models\":true,\"free_memory\":true}'"
+            exit 1
+          fi
+
+      # The rust-toolchain.toml pin, with superseded pins pruned (#254).
+      - name: Install Rust
+        uses: ./.github/actions/rust-pinned
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2.9.3
+        with:
+          # Persistent self-hosted runner — see the cuda job's cache-bin note.
+          cache-bin: "false"
+
+      # An INVALID arm fails the job after the other one has run. cuda encodes
+      # twice because its first pass of a shape also compiles the kernels; a flag
+      # in the input overrides that. Inputs go through `env:` for the reason given
+      # in the bench job; PROBE_ARGS is unquoted because it must word-split.
+      - name: H3 video VAE probe
+        shell: bash -euo pipefail {0}
+        env:
+          VAE: ${{ inputs.h3_vae_probe }}
+          PROBE_ARGS: ${{ inputs.h3_vae_probe_args }}
+        run: |
+          failed=0
+          # shellcheck disable=SC2086
+          just h3-vae-probe "$VAE" --backend cuda --repeats 2 $PROBE_ARGS 2>&1 | tee h3-vae-probe.log || failed=1
+          # shellcheck disable=SC2086
+          just h3-vae-probe "$VAE" --backend ndarray $PROBE_ARGS 2>&1 | tee -a h3-vae-probe.log || failed=1
+          exit "$failed"
+
+      - name: Upload VAE probe log
+        if: always()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: h3-vae-probe-log
+          path: h3-vae-probe.log
+          if-no-files-found: error
+
+  # The #204 conditioner probe: the 32B text encoder, streamed one layer at a
+  # time. It runs on the CPU and asks nothing of the card; it needs this runner
+  # because the 27 GB file is there. Opt-in via `h3_cond_probe`, that file's path.
+  # The timeout is generous because the time is what is being measured.
+  h3-cond-probe:
+    name: H3 conditioner probe (#204, self-hosted CPU)
+    if: inputs.h3_cond_probe != ''
+    runs-on: [self-hosted, gpu, cuda]
+    timeout-minutes: 360
+    env:
+      # Where the tokenizer is cached. The default is on the small root disk.
+      HF_HOME: /mnt/sabrent/comfyui-workspace/hf-cache
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - name: Preflight — text encoder present
+        shell: bash -euo pipefail {0}
+        env:
+          TEXT_ENCODER: ${{ inputs.h3_cond_probe }}
+        run: |
+          if [ ! -f "$TEXT_ENCODER" ]; then
+            echo "::error::H3 text encoder not found on the runner: $TEXT_ENCODER"
+            exit 1
+          fi
+          free -m
+
+      # The rust-toolchain.toml pin, with superseded pins pruned (#254).
+      - name: Install Rust
+        uses: ./.github/actions/rust-pinned
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2.9.3
+        with:
+          # Persistent self-hosted runner — see the cuda job's cache-bin note.
+          cache-bin: "false"
+
+      - name: H3 conditioner probe
+        shell: bash -euo pipefail {0}
+        env:
+          TEXT_ENCODER: ${{ inputs.h3_cond_probe }}
+        run: just h3-cond-probe "$TEXT_ENCODER" 2>&1 | tee h3-cond-probe.log
+
+      - name: Upload conditioner probe log
+        if: always()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: h3-cond-probe-log
+          path: h3-cond-probe.log
           if-no-files-found: error

@@ -278,9 +278,10 @@ pub struct ModelConfig {
     /// instead of `base/<variant default | checkpoint>`. Absolute paths are
     /// used verbatim; relative paths join onto `base`. fp8-vs-bf16 (including
     /// ComfyUI's scaled-fp8 with `comfy_quant` markers) is auto-detected from
-    /// the header. A repack with integer weights (ComfyUI's int8 files) is
-    /// refused before the encode phase; use bf16/f16/f32 or scaled-fp8 and set
-    /// `compute.quant` instead. Env: `LORACTL_MODEL__DENOISER`.
+    /// the header, and so is ComfyUI's int8 ConvRot repack (`*_int8_convrot`).
+    /// Any other file with integer weights is refused before the encode phase.
+    /// To train on a quantized base, set `compute.quant`.
+    /// Env: `LORACTL_MODEL__DENOISER`.
     #[serde(default)]
     pub denoiser: Option<PathBuf>,
     /// Full path to the **text encoder** file (Qwen3-VL), overriding

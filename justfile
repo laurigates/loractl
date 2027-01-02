@@ -405,6 +405,31 @@ bench *args:
 decode-probe *args:
     cargo run --release -p loractl-core --example decode_probe -- "$@"
 
+# MiniMax H3's video VAE encoder on its real weights (#204): loads the file and
+# times the encode of synthetic clips, one H3_VAE_CASE line each. Runs on the CPU
+# unless `--backend cuda` is given, which is also what builds the cuda feature.
+# Needs the fp16 file ComfyUI uses, and no images. Nothing is compared with a
+# reference: see the example's header for what it does not show.
+# e.g. `just h3-vae-probe <vae.safetensors> --backend cuda --clip 512x512x39 --repeats 2`
+[group('probe')]
+h3-vae-probe *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    features=""
+    case " $* " in *" --backend cuda "*) features="--features cuda" ;; esac
+    # shellcheck disable=SC2086
+    cargo run --release -p loractl-core $features --example h3_vae_probe -- "$@"
+
+# MiniMax H3's 32B text encoder on its real weights (#204): encodes a few fixed
+# captions, one decoder layer in memory at a time, and prints the time and peak
+# memory of each as H3_COND_CASE lines. CPU only. It reads the whole 27 GB file
+# once per caption, so expect it to be slow. Takes the pinned tokenizer from
+# `$HF_HOME/loractl/`, or fetches it there (7 MB, no token needed).
+# e.g. `just h3-cond-probe <text_encoder.safetensors> --caption "a red fox"`
+[group('probe')]
+h3-cond-probe *args:
+    cargo run --release -p loractl-core --example h3_cond_probe -- "$@"
+
 # The offline arm of the bench: the tiny-krea2 fixture on ndarray, no GPU. Its
 # NUMBERS are meaningless (a 2-block toy at 32px) — it exists to keep the
 # harness itself runnable and honest on any host. Stages a dataset copy under
@@ -629,6 +654,13 @@ vae-real-reference:
 vae-native-reference:
     uv run reference/qwen_vae_native_reference.py --out crates/loractl-core/tests/fixtures
 
+# Regenerate the checked-in tiny MiniMax H3 video VAE encode fixture (weights +
+# golden; torch via uv). Needs network: uv installs diffusers from the pinned
+# git commit, and the script fetches that commit's checkpoint converter.
+[group('maintenance')]
+h3-vae-reference:
+    uv run reference/h3_vae_reference.py --out crates/loractl-core/tests/fixtures
+
 # Regenerate the checked-in tiny Qwen3-VL parity fixture (weights + golden;
 # torch + transformers via uv, no network — the tiny model is constructed locally).
 [group('maintenance')]
@@ -671,6 +703,26 @@ krea2-reference:
 [group('maintenance')]
 fp8-reference:
     uv run reference/fp8_reference.py --out crates/loractl-core/tests/fixtures
+
+# Regenerate the checked-in int8 ConvRot fixtures (#204): the dequant golden and
+# the tiny-convrot cases, denoiser and text encoder, quantized by comfy-kitchen
+# at a pinned version from the committed tiny-krea2 files. torch via uv.
+[group('maintenance')]
+convrot-reference:
+    uv run reference/convrot_reference.py --out crates/loractl-core/tests/fixtures
+
+# Regenerate the checked-in tiny MiniMax H3 conditioner fixture (#204): a tiny
+# tokenizer, a tiny Qwen3-VL text encoder and the golden tap state. Offline
+# once torch/transformers are installed via uv.
+[group('maintenance')]
+h3-cond-reference:
+    uv run reference/h3_cond_reference.py --out crates/loractl-core/tests/fixtures
+
+# Regenerate the token ids transformers gives the H3 captions under the real
+# tokenizer, from a local copy of MiniMax-H3's tokenizer/ directory. Offline.
+[group('maintenance')]
+h3-cond-real-tokenizer-reference tokenizer_dir:
+    uv run reference/h3_cond_reference.py --out crates/loractl-core/tests/fixtures --real-tokenizer {{tokenizer_dir}}
 
 # Regenerate the LoRA `__metadata__` consumer-contract golden — the metadata
 # keys AUTOMATIC1111's Lora extension reads, extracted from PINNED upstream

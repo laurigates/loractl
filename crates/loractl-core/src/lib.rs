@@ -24,6 +24,9 @@
 //! - [`Qwen3VlEncoder`]/[`Qwen3VlConditioner`] — Krea 2's caption
 //!   conditioner: a frozen, text-only Qwen3-VL trunk emitting the 12-layer
 //!   hidden-state stack the MMDiT cross-attends to (milestone 10).
+//! - [`H3Conditioner`] — MiniMax H3's caption conditioner: the Qwen3-VL-32B
+//!   text trunk tapped once before its final norm, read from the checkpoint
+//!   one decoder layer at a time ([`h3_cond`], #204).
 //! - [`Mmdit`] — the Krea 2 single-stream MMDiT denoiser itself, with forward
 //!   parity vs the official implementation and the M6 LoRA attach across its
 //!   trunk projections (milestone 11).
@@ -75,6 +78,7 @@ pub mod cache_guard;
 pub mod captions;
 pub mod compute;
 pub mod config;
+mod convrot;
 pub mod dataset;
 mod device_watch;
 pub mod diffusion_trainer;
@@ -85,6 +89,8 @@ pub mod export;
 pub mod flow;
 pub mod fp8;
 pub mod gpt2;
+pub mod h3_cond;
+pub mod h3_vae;
 pub mod hf;
 pub mod history;
 pub mod image_sample;
@@ -116,6 +122,8 @@ pub use diffusion_trainer::DiffusionTrainer;
 pub use event::{PhaseCounters, PhaseName, TrainEvent};
 pub use export::{ExportFormat, export_adapters, import_adapters};
 pub use gpt2::{Gpt2, Gpt2Config, Gpt2Trace};
+pub use h3_cond::{H3Conditioner, H3TokenIds, H3Tokenizer, StreamedTrunk};
+pub use h3_vae::{H3Vae, H3VaeConfig};
 pub use history::{RunRecord, read_history};
 pub use lora::{LoraDelta, LoraLinear};
 pub use metadata::{DatasetFacts, LoraMetadata, RunFacts, build_metadata, read_metadata};
