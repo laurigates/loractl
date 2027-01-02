@@ -629,6 +629,13 @@ vae-real-reference:
 vae-native-reference:
     uv run reference/qwen_vae_native_reference.py --out crates/loractl-core/tests/fixtures
 
+# Regenerate the checked-in tiny MiniMax H3 video VAE encode fixture (weights +
+# golden; torch via uv). Needs network: uv installs diffusers from the pinned
+# git commit, and the script fetches that commit's checkpoint converter.
+[group('maintenance')]
+h3-vae-reference:
+    uv run reference/h3_vae_reference.py --out crates/loractl-core/tests/fixtures
+
 # Regenerate the checked-in tiny Qwen3-VL parity fixture (weights + golden;
 # torch + transformers via uv, no network — the tiny model is constructed locally).
 [group('maintenance')]
