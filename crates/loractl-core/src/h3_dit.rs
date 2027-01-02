@@ -11,7 +11,9 @@
 //! rows, the conditioning and target video rows and the audio rows. There is
 //! no cross-attention, no attention mask and no padding; the caller builds the
 //! layout ([`H3Layout`]) and the model returns a velocity for the video rows
-//! and one for the audio rows.
+//! and one for the audio rows. A sequence may hold no audio rows: the audio
+//! projection and the audio head are then skipped. H3's own pipelines never
+//! build that sequence.
 //!
 //! ## What the source says, pinned by the parity fixture
 //!
@@ -864,15 +866,19 @@ impl H3FinalLayer {
     }
 
     /// Each head on the rows of its modality.
-    fn heads(&self, x: Tensor<3>, shared: &H3Shared) -> (Tensor<3>, Tensor<3>) {
+    fn heads(&self, x: Tensor<3>, shared: &H3Shared) -> (Tensor<3>, Option<Tensor<3>>) {
         let video = x.clone().select(1, shared.video_index.clone());
-        let audio = x.select(1, shared.audio_index.clone());
-        (self.video_out.forward(video), self.audio_out.forward(audio))
+        let audio = shared
+            .audio_index
+            .clone()
+            .map(|index| self.audio_out.forward(x.select(1, index)));
+        (self.video_out.forward(video), audio)
     }
 
     /// The block stack's output to `(video velocity, audio velocity)`, for the
-    /// video rows and the audio rows in the order of their index sets.
-    pub fn forward(&self, x: Tensor<3>, shared: &H3Shared) -> (Tensor<3>, Tensor<3>) {
+    /// video rows and the audio rows in the order of their index sets. The
+    /// audio velocity is `None` for a sequence without audio rows.
+    pub fn forward(&self, x: Tensor<3>, shared: &H3Shared) -> (Tensor<3>, Option<Tensor<3>>) {
         self.heads(self.modulate(x, shared), shared)
     }
 }
@@ -947,8 +953,8 @@ pub struct H3Shared {
     pub rope: H3RopeTables,
     /// Positions of the video rows.
     pub video_index: Tensor<1, Int>,
-    /// Positions of the audio rows.
-    pub audio_index: Tensor<1, Int>,
+    /// Positions of the audio rows, or `None` when the sequence has none.
+    pub audio_index: Option<Tensor<1, Int>>,
 }
 
 /// The state [`H3Dit::prepare`] hands the block stack.
@@ -1253,7 +1259,8 @@ impl H3Dit {
     /// `[b, text rows, text_dim]`, each in the order of its index set in
     /// `layout`. Returns the velocities of the video rows and of the audio
     /// rows, in the same orders. The velocity points at the data:
-    /// `x₀ = x_t + (1 − t) · v`.
+    /// `x₀ = x_t + (1 − t) · v`. An `audio` of no rows is a sequence without
+    /// audio rows, and comes back as the audio velocity.
     ///
     /// # Panics
     ///
@@ -1298,7 +1305,8 @@ impl H3Dit {
     /// Everything before the block stack: the projections, the token refiner,
     /// the packed sequence and the per-forward constants. With
     /// [`H3Block::forward`] and [`H3FinalLayer::forward`] this is the forward
-    /// in three steps, for a caller that drives the blocks itself.
+    /// in three steps, for a caller that drives the blocks itself. `audio` is
+    /// `None`, or has no rows, for a sequence without audio rows.
     ///
     /// # Panics
     ///
@@ -1306,16 +1314,21 @@ impl H3Dit {
     pub fn prepare(
         &self,
         video: Tensor<3>,
-        audio: Tensor<3>,
+        audio: Option<Tensor<3>>,
         text: Tensor<3>,
         layout: &H3Layout,
         adapters: Option<&LoraAdapters>,
     ) -> H3Prepared {
         let device = video.device();
         let source_rows = layout.source_rows();
+        let audio = audio.filter(|rows| rows.dims()[1] > 0);
         for (name, rows, indices) in [
             ("video", video.dims()[1], &layout.video_indices),
-            ("audio", audio.dims()[1], &layout.audio_indices),
+            (
+                "audio",
+                audio.as_ref().map_or(0, |rows| rows.dims()[1]),
+                &layout.audio_indices,
+            ),
             ("text", text.dims()[1], &layout.text_indices),
         ] {
             assert_eq!(rows, indices.len(), "{name} rows and {name} indices");
@@ -1330,12 +1343,9 @@ impl H3Dit {
         // Scatter the three streams into the sequence, as a gather over
         // their concatenation; the trailing zero row serves uncovered rows.
         let [b, _, h] = after_refiner.dims();
-        let streams = vec![
-            after_refiner.clone(),
-            self.video_patch_proj.forward(video),
-            self.audio_patch_proj.forward(audio),
-            Tensor::zeros([b, 1, h], &device),
-        ];
+        let mut streams = vec![after_refiner.clone(), self.video_patch_proj.forward(video)];
+        streams.extend(audio.map(|rows| self.audio_patch_proj.forward(rows)));
+        streams.push(Tensor::zeros([b, 1, h], &device));
         let len = source_rows.len();
         let source = Tensor::from_data(TensorData::new(source_rows, [len]), &device);
         let x = cat(streams, 1).select(1, source);
@@ -1362,7 +1372,8 @@ impl H3Dit {
             timestep_index: index_tensor(layout.timestep_indices.iter().copied(), &device),
             rope: h3_rope_tables(&layout.position_ids, &self.config.rope_inv_freq(), &device),
             video_index: index_tensor(layout.video_indices.iter().copied(), &device),
-            audio_index: index_tensor(layout.audio_indices.iter().copied(), &device),
+            audio_index: (!layout.audio_indices.is_empty())
+                .then(|| index_tensor(layout.audio_indices.iter().copied(), &device)),
         };
         H3Prepared {
             x,
@@ -1380,7 +1391,7 @@ impl H3Dit {
         layout: &H3Layout,
         adapters: Option<&LoraAdapters>,
     ) -> H3DitTrace {
-        let pre = self.prepare(video, audio, text, layout, adapters);
+        let pre = self.prepare(video, Some(audio.clone()), text, layout, adapters);
         let mut x = pre.x.clone();
         let mut after_block0 = x.clone();
         for (i, block) in self.blocks.iter().enumerate() {
@@ -1398,7 +1409,8 @@ impl H3Dit {
             after_block0,
             after_norm_out,
             video_out,
-            audio_out,
+            // Without audio rows the velocity is the caller's own empty input.
+            audio_out: audio_out.unwrap_or(audio),
         }
     }
 }
