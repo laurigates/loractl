@@ -1286,13 +1286,13 @@ pub fn load_fp8_encoder(
 // one-off params struct would only move the same names one level down.
 #[allow(clippy::too_many_arguments)]
 pub fn load_quant_module(
-    mut module: Mmdit,
+    module: Mmdit,
     path: &Path,
     remap: &[(&str, &str)],
     what: &str,
     value: QuantValue,
     chunk_bytes: u64,
-    mut adapter: Option<AdapterMerge>,
+    adapter: Option<AdapterMerge>,
     device: &Device,
     sink: &mut dyn FnMut(TrainEvent),
 ) -> Result<Mmdit> {
@@ -1313,6 +1313,79 @@ pub fn load_quant_module(
     let remapper = KeyRemapper::from_patterns(remap.to_vec())
         .unwrap_or_else(|e| panic!("invalid {what} remap patterns: {e}"));
     let (snapshots, _) = remapper.remap(snapshots);
+    let stream = QuantStream {
+        what,
+        value,
+        chunk_bytes,
+        // The trainer reclaims once, after the load.
+        reclaim_every: 0,
+        layout: Box::new(PyTorchToBurnAdapter.chain(FloatParams::on(device))),
+    };
+    stream_quantized(module, snapshots, path, stream, adapter, device, sink)
+}
+
+/// A denoiser whose frozen base linears [`stream_quantized`] fills.
+pub(crate) trait QuantBase: ModuleSnapshot {
+    /// Every [`BaseLinear`] with its checkpoint key stem, the list the
+    /// module's `into_quantized` quantizes.
+    fn all_base_linears_mut(&mut self) -> Vec<(String, &mut BaseLinear)>;
+}
+
+impl QuantBase for Mmdit {
+    fn all_base_linears_mut(&mut self) -> Vec<(String, &mut BaseLinear)> {
+        Mmdit::all_base_linears_mut(self)
+    }
+}
+
+/// How [`stream_quantized`] quantizes and loads one checkpoint.
+pub(crate) struct QuantStream<'a> {
+    /// The model's name in events and errors.
+    pub what: &'a str,
+    /// The scheme of the quantized sites.
+    pub value: QuantValue,
+    /// The row-chunk threshold in bytes (`0` disables chunking).
+    pub chunk_bytes: u64,
+    /// Return the device's freed buffers to the driver after every this many
+    /// sites. `0` never does inside the loop.
+    pub reclaim_every: usize,
+    /// The adapter of the tensors that stay float: the Linear transpose, then
+    /// the cast to the module's precision.
+    pub layout: Box<dyn ModuleAdapter>,
+}
+
+/// Wait for the device's queued work, then return its freed buffers to the
+/// driver. A failed operation is an error here.
+fn reclaim(device: &Device) -> Result<()> {
+    let sync = || {
+        device
+            .sync()
+            .map_err(|e| anyhow!("the device reported: {e:?}"))
+    };
+    sync()?;
+    device.memory_cleanup();
+    sync()
+}
+
+/// Fill a module whose [`BaseLinear::Quant`] sites are placeholders from lazy
+/// snapshots named by module path: the shared body of [`load_quant_module`]
+/// and [`H3Dit::load_quantized`](crate::h3_dit::H3Dit::load_quantized). See
+/// the former for the memory discipline and the accounting.
+pub(crate) fn stream_quantized<M: QuantBase>(
+    mut module: M,
+    snapshots: Vec<PackTensor>,
+    path: &Path,
+    stream: QuantStream<'_>,
+    mut adapter: Option<AdapterMerge>,
+    device: &Device,
+    sink: &mut dyn FnMut(TrainEvent),
+) -> Result<M> {
+    let QuantStream {
+        what,
+        value,
+        chunk_bytes,
+        reclaim_every,
+        layout,
+    } = stream;
     let mut by_key: HashMap<String, PackTensor> =
         snapshots.into_iter().map(|s| (s.name.clone(), s)).collect();
 
@@ -1380,6 +1453,11 @@ pub fn load_quant_module(
             // applier — leave its key in `by_key`.
             BaseLinear::Plain(_) => left_plain += 1,
         }
+        // The f32 weight just quantized is freed, but its buffer stays in the
+        // device's pool until it is reclaimed.
+        if reclaim_every > 0 && (site + 1).is_multiple_of(reclaim_every) {
+            reclaim(device).with_context(|| format!("{what}: quantizing {path_key}"))?;
+        }
     }
     // The loop reports `site` BEFORE quantizing it, so its last in-loop report
     // is `site_count - 1` — a countable phase that ends at 99% and then simply
@@ -1422,8 +1500,6 @@ pub fn load_quant_module(
     //    biases, and any Plain base weight. Same adapter chain as load_module's
     //    transpose_linears=true / load_fp8_module path; `skip_enum_variants` so
     //    the BaseLinear enum sites don't inject `Plain`/`Quant` into key paths.
-    let cast = FloatParams::on(device);
-    let layout: Box<dyn ModuleAdapter> = Box::new(PyTorchToBurnAdapter.chain(cast));
     let rest: Vec<PackTensor> = by_key.into_values().collect();
     let result = module.apply(rest, None, Some(layout), true);
 

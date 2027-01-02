@@ -61,6 +61,23 @@
 //! `FL2VA/transformer` shards as storing `qkv_proj` per head
 //! (`[head: q, k, v]`); this loader does not reorder them.
 //!
+//! ## Loading
+//!
+//! A checkpoint stores its tensors as bf16, f16 or f32, and any Linear may be
+//! an int8 ConvRot layer ([`crate::convrot`]), as the four token-path Linears
+//! of each block are in the ComfyUI `*_int8_convrot` files. Both loaders read
+//! one tensor at a time from lazy snapshots, a ConvRot layer dequantized to
+//! f32 when it is read:
+//!
+//! - [`H3Dit::load`] holds every tensor in float.
+//! - [`H3Dit::load_quantized`] quantizes each base Linear on the device as it
+//!   arrives, so the float model never exists: the most held in float is one
+//!   weight.
+//!
+//! [`H3Dit::preflight`] reads the header alone. The AdaLN form and the depth
+//! are the file's; every other tensor has to be the one the requested
+//! [`H3DitConfig`] expects, and the first that is not is named.
+//!
 //! ## The two AdaLN forms
 //!
 //! [`AdaLn::Full`] is the released model: a timestep MLP and a
@@ -81,8 +98,10 @@
 //! [`H3DitConfig::injectable_sites`] advertises the four token-path Linears of
 //! each block (`attn.qkv_proj`, `attn.out_proj`, `mlp.fc1`, `mlp.fc2`) under
 //! their checkpoint names. They are [`BaseLinear`] sites behind the same
-//! attach seam as the Krea 2 denoiser, so [`H3Dit::into_quantized`] swaps them
-//! for int8 or int4 twins without touching the adapters.
+//! attach seam as the Krea 2 denoiser, so [`H3Dit::into_quantized`] and
+//! [`H3Dit::load_quantized`] hold them as int8 or int4 twins without touching
+//! the adapters. The token refiner's Linears are quantized too; the AdaLN
+//! projections, the input and output projections and the norms are not.
 //!
 //! The rest of the forward runs at the device's float precision and is proven
 //! in f32. Like the rest of `loractl-core`, this module emits no output and
@@ -92,8 +111,11 @@
 use crate::adapters::{LoraAdapters, LoraSite};
 use crate::compute::cat;
 use crate::config::DEFAULT_DEQUANT_CHUNK_MIB;
-use crate::fp8::{WeightFile, refuse_integer_weights};
-use crate::mmdit::{BaseLinear, quantize_field, site};
+use crate::diffusion_trainer::{QuantBase, QuantStream, stream_quantized};
+use crate::event::TrainEvent;
+use crate::fp8::{WeightFile, load_fp8_snapshots_of, refuse_integer_weights};
+use crate::mmdit::{BaseLinear, QuantLinear, quantize_field, site};
+use crate::quant::QUANT_BLOCK;
 use crate::qwen3vl::RmsNorm;
 use anyhow::{Context, Result, bail, ensure};
 use burn::module::{Module, Param};
@@ -104,9 +126,9 @@ use burn::tensor::{DType, Device, Int, Tensor, TensorData};
 use burn_store::burn_pack::Tensor as PackTensor;
 use burn_store::{
     FloatCastAdapter, ModuleAdapter, ModuleContext, ModuleSnapshot, PyTorchToBurnAdapter,
-    SafetensorsStore,
 };
-use std::path::Path;
+use std::collections::{BTreeMap, HashSet};
+use std::path::{Path, PathBuf};
 
 /// Modalities a row of the packed sequence can belong to; each has its own
 /// set of AdaLN parameters per timestep.
@@ -1047,57 +1069,116 @@ impl H3Dit {
         }
     }
 
-    /// Load an original-layout float checkpoint of `config`'s architecture.
+    /// Check `path` against `config` from its safetensors header alone, before
+    /// any tensor is read: the file exists, is an H3 denoiser in the original
+    /// layout, and holds the tensors of `config`'s architecture.
     ///
-    /// The AdaLN form is read from the file's header (an `adaln_t_table`
-    /// makes it pruned, with the table's shape) and replaces `config.adaln`.
-    /// Float tensors of any precision are cast to the device's, and the pruned
-    /// AdaLN ones to f32. The load fails if a parameter has no tensor, a
-    /// tensor has no parameter or the wrong shape, a weight is stored as
-    /// integers, or the file's `rope.inv_freq` is not the buffer this config
-    /// computes.
+    /// The AdaLN form and the depth are the file's and replace `config`'s; the
+    /// returned [`H3Checkpoint::config`] is what a load builds. The error names
+    /// the first tensor that is missing, misshapen or not consumed.
+    pub fn preflight(config: &H3DitConfig, path: &Path) -> Result<H3Checkpoint> {
+        let checkpoint = H3Checkpoint::read(config, path)?;
+        checkpoint.check()?;
+        Ok(checkpoint)
+    }
+
+    /// Load an original-layout checkpoint of `config`'s architecture in float.
+    ///
+    /// The AdaLN form (an `adaln_t_table` makes it pruned, with the table's
+    /// shape) and the depth are read from the file's header and replace
+    /// `config`'s. Tensors are read one at a time: float ones of any precision
+    /// are cast to the device's, the pruned AdaLN ones to f32, and an int8
+    /// ConvRot layer is dequantized. The load fails if a parameter has no
+    /// tensor, a tensor has no parameter or the wrong shape, a weight is stored
+    /// as integers that are not a ConvRot layer, or the file's `rope.inv_freq`
+    /// is not the buffer this config computes ([`preflight`](Self::preflight)).
     pub fn load(config: H3DitConfig, path: &Path, device: &Device) -> Result<Self> {
         let context = || format!("loading the H3 denoiser from {}", path.display());
-        refuse_integer_weights(path, WeightFile::H3Denoiser).with_context(context)?;
-        let header = NativeHeader::read(path).with_context(context)?;
-        let config = config.with_adaln(header.adaln);
-        if let Some(stored) = &header.rope_inv_freq {
-            let computed = config.rope_inv_freq();
-            let same = stored.len() == computed.len()
-                && stored
-                    .iter()
-                    .zip(&computed)
-                    .all(|(a, b)| (a - b).abs() <= 1e-6 * b.abs());
-            ensure!(
-                same,
-                "{}: {ROPE_KEY} is {stored:?}, but rope_theta {} over {} frequencies gives \
-                 {computed:?}",
-                path.display(),
-                config.rope_theta,
-                config.rope_freq_dim
-            );
-        }
-
-        let cast = H3CastAdapter {
-            pruned: matches!(config.adaln, AdaLn::Pruned { .. }),
-            device: device.settings().float_dtype.into(),
-        };
-        let mut model = Self::init(config, device);
-        // `BaseLinear` is an enum in the module tree; without this its variant
+        let checkpoint = Self::preflight(&config, path).with_context(context)?;
+        let layout = H3CastAdapter::layout(&checkpoint.config, device);
+        let mut model = Self::init(checkpoint.config, device);
+        let snapshots = native_snapshots(path).with_context(context)?;
+        // `BaseLinear` is an enum in the module tree; without `true` its variant
         // name would sit in every key path.
-        let mut store = SafetensorsStore::from_file(path)
-            .skip_enum_variants(true)
-            .with_from_adapter(PyTorchToBurnAdapter.chain(cast));
-        // The store itself fails on a missing parameter and on a wrong shape.
-        let result = model.load_from(&mut store).with_context(context)?;
-        let unused: Vec<&String> = result.unused.iter().filter(|k| *k != ROPE_KEY).collect();
-        if !unused.is_empty() {
-            bail!(
-                "{} contains tensors the H3 denoiser does not consume: {unused:?}",
-                path.display()
-            );
-        }
+        let result = model.apply(snapshots, None, Some(layout), true);
+        ensure!(
+            result.errors.is_empty(),
+            "H3 denoiser load errors from {}: {:?}",
+            path.display(),
+            result.errors
+        );
+        ensure!(
+            result.missing.is_empty(),
+            "H3 denoiser at {} is missing parameters: {:?}",
+            path.display(),
+            result.missing
+        );
+        ensure!(
+            result.unused.is_empty(),
+            "{} contains tensors the H3 denoiser does not consume: {:?}",
+            path.display(),
+            result.unused
+        );
         Ok(model)
+    }
+
+    /// Load an original-layout checkpoint with every block-aligned base Linear
+    /// quantized while it loads, the result [`load`](Self::load) followed by
+    /// [`into_quantized_chunked`](Self::into_quantized_chunked) gives.
+    ///
+    /// The float model is never held. The module is built with empty
+    /// quantized sites, and each Linear of the blocks and the token refiner is
+    /// then read as one f32 tensor (a ConvRot layer dequantized), quantized on
+    /// `device` and dropped. Everything else loads as in [`load`](Self::load),
+    /// one tensor at a time. Peak host memory is one f32 weight; on the device
+    /// it is the quantized model and one f32 weight, as long as
+    /// [`H3QuantLoad::reclaim_every`] returns the freed ones.
+    ///
+    /// `sink` receives a countable [`PhaseName::Quantize`](crate::PhaseName)
+    /// phase, one report per Linear, and the count of quantized sites as a
+    /// warning. The load fails as [`load`](Self::load) does, and when a device
+    /// operation fails at a reclaim.
+    pub fn load_quantized(
+        config: H3DitConfig,
+        path: &Path,
+        options: &H3QuantLoad,
+        device: &Device,
+        sink: &mut dyn FnMut(TrainEvent),
+    ) -> Result<Self> {
+        let context = || format!("loading the H3 denoiser from {}", path.display());
+        let checkpoint = Self::preflight(&config, path).with_context(context)?;
+        let stream = QuantStream {
+            what: WeightFile::H3Denoiser.label(),
+            value: options.value,
+            chunk_bytes: options.chunk_bytes,
+            reclaim_every: options.reclaim_every,
+            layout: H3CastAdapter::layout(&checkpoint.config, device),
+        };
+        let skeleton = Self::quant_skeleton(checkpoint.config, device);
+        let snapshots = native_snapshots(path).with_context(context)?;
+        stream_quantized(skeleton, snapshots, path, stream, None, device, sink)
+    }
+
+    /// The model with every block-aligned base Linear as a quantized site that
+    /// holds no weight yet, for [`load_quantized`](Self::load_quantized) to
+    /// fill. Nothing is drawn or quantized: the Linears it replaces were never
+    /// initialized.
+    fn quant_skeleton(config: H3DitConfig, device: &Device) -> Self {
+        let mut model = Self::init(config, device);
+        for (_, base) in model.all_base_linears_mut() {
+            let BaseLinear::Plain(linear) = base else {
+                continue;
+            };
+            let [d_in, _] = linear.weight.lazy_shape().dims();
+            if d_in.is_multiple_of(QUANT_BLOCK) {
+                let bias = linear.bias.clone();
+                *base = BaseLinear::Quant(QuantLinear {
+                    weight: Vec::new(),
+                    bias,
+                });
+            }
+        }
+        model
     }
 
     /// Every injectable LoRA site. Pure delegation to
@@ -1339,12 +1420,73 @@ fn push_sites<'a>(
     }
 }
 
+impl QuantBase for H3Dit {
+    fn all_base_linears_mut(&mut self) -> Vec<(String, &mut BaseLinear)> {
+        H3Dit::all_base_linears_mut(self)
+    }
+}
+
+/// How [`H3Dit::load_quantized`] quantizes the base Linears.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct H3QuantLoad {
+    /// The scheme: `Q8S` for int8, `Q4S` for int4.
+    pub value: QuantValue,
+    /// The row-chunk threshold in bytes (`0` disables chunking), as
+    /// [`H3Dit::into_quantized_chunked`] takes it.
+    pub chunk_bytes: u64,
+    /// Return the device's freed buffers to the driver after every this many
+    /// Linears. `0` never does during the load.
+    pub reclaim_every: usize,
+}
+
+impl H3QuantLoad {
+    /// `value` at the default row-chunk threshold, reclaiming after every
+    /// Linear.
+    ///
+    /// Each Linear arrives on the device as one f32 tensor, up to 588 MiB on
+    /// the real model, and its buffer stays in the device's pool after it is
+    /// quantized and dropped. With a reclaim after every tensor, a run over
+    /// random tensors in the real shapes peaked at its resident size on a
+    /// 24 GB card (#204). The Krea 2 loader reclaims once at the end, and its
+    /// quantize pass was the peak of the whole run (ADR-0005, burn 0.22
+    /// addendum). The cost is two device syncs per Linear, 208 on the real
+    /// model.
+    pub fn new(value: QuantValue) -> Self {
+        Self {
+            value,
+            chunk_bytes: u64::from(DEFAULT_DEQUANT_CHUNK_MIB) << 20,
+            reclaim_every: 1,
+        }
+    }
+}
+
+/// Every model tensor of an original-layout checkpoint as a lazy snapshot: a
+/// float tensor as stored, an int8 ConvRot layer dequantized to f32 when read.
+/// The `rope.inv_freq` buffer is left out, since the model computes it.
+fn native_snapshots(path: &Path) -> Result<Vec<PackTensor>> {
+    let mut snapshots = load_fp8_snapshots_of(path, WeightFile::H3Denoiser)?;
+    snapshots.retain(|snapshot| snapshot.name != ROPE_KEY);
+    Ok(snapshots)
+}
+
 /// Casts float tensors on load: the pruned AdaLN tensors to f32, every other
 /// one to the device's precision.
 #[derive(Clone)]
 struct H3CastAdapter {
     pruned: bool,
     device: DType,
+}
+
+impl H3CastAdapter {
+    /// The adapter of a load into `config` on `device`: the `nn.Linear`
+    /// transpose, then the cast.
+    fn layout(config: &H3DitConfig, device: &Device) -> Box<dyn ModuleAdapter> {
+        let cast = Self {
+            pruned: matches!(config.adaln, AdaLn::Pruned { .. }),
+            device: device.settings().float_dtype.into(),
+        };
+        Box::new(PyTorchToBurnAdapter.chain(cast))
+    }
 }
 
 impl ModuleAdapter for H3CastAdapter {
@@ -1366,45 +1508,206 @@ impl ModuleAdapter for H3CastAdapter {
     }
 }
 
-/// What [`H3Dit::load`] reads from a checkpoint's header before building the
-/// model.
-struct NativeHeader {
-    adaln: AdaLn,
-    rope_inv_freq: Option<Vec<f32>>,
+/// What the safetensors header of an original-layout checkpoint says, read
+/// against a requested architecture. No tensor data is read except the 16
+/// values of `rope.inv_freq`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct H3Checkpoint {
+    /// The file.
+    pub path: PathBuf,
+    /// The requested architecture with the file's AdaLN form and depth: what a
+    /// load of this file builds.
+    pub config: H3DitConfig,
+    /// Tensors in the file, ConvRot scales and markers included.
+    pub tensors: usize,
+    /// How many of them are stored in each dtype, by the dtype's name
+    /// (`"BF16"`, `"I8"`, ...).
+    pub dtypes: BTreeMap<String, usize>,
+    /// The int8 ConvRot layers a load dequantizes.
+    pub convrot_layers: usize,
+    /// Tensors [`config`](Self::config) expects and the file lacks, in
+    /// checkpoint order.
+    pub missing: Vec<String>,
+    /// Tensors the model does not consume, by name.
+    pub unused: Vec<String>,
+    /// Every way the file differs from [`config`](Self::config), one sentence
+    /// each: the missing, misshapen and unreadable tensors in checkpoint order,
+    /// then the unused ones, then a `rope.inv_freq` that is not the config's.
+    pub mismatches: Vec<String>,
 }
 
-impl NativeHeader {
-    fn read(path: &Path) -> Result<Self> {
+impl H3Checkpoint {
+    /// Read the header of `path` against `config`.
+    ///
+    /// The depth is one more than the largest `blocks.N` index and the AdaLN
+    /// form is pruned when there is an `adaln_t_table`. Everything else is
+    /// `config`'s, and where the file differs is recorded in
+    /// [`mismatches`](Self::mismatches), not raised. Errors are a file that
+    /// cannot be read, one that is not an H3 denoiser in the original layout,
+    /// and an integer weight that is not a readable ConvRot layer.
+    pub fn read(config: &H3DitConfig, path: &Path) -> Result<Self> {
         use memmap2::Mmap;
         use safetensors::{Dtype, SafeTensors};
-        let file = std::fs::File::open(path).context("opening the file")?;
+
+        refuse_integer_weights(path, WeightFile::H3Denoiser)?;
+        let file =
+            std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
         // SAFETY: as `fp8::is_fp8_checkpoint`: the mapping is undefined only if
         // the file is truncated or changed while mapped.
-        let mmap = unsafe { Mmap::map(&file) }.context("mapping the file")?;
-        let st = SafeTensors::deserialize(&mmap).context("parsing the safetensors header")?;
+        let mmap =
+            unsafe { Mmap::map(&file) }.with_context(|| format!("mapping {}", path.display()))?;
+        let st = SafeTensors::deserialize(&mmap)
+            .with_context(|| format!("parsing the safetensors header of {}", path.display()))?;
+        let convrot = crate::convrot::layers(&st, path)?;
+        let header: BTreeMap<String, (Dtype, Vec<usize>)> = st
+            .iter()
+            .map(|(name, view)| (name.to_string(), (view.dtype(), view.shape().to_vec())))
+            .collect();
 
-        let adaln = match st.tensor(TABLE_KEY) {
-            Ok(table) => match table.shape() {
-                &[grid, rank] => AdaLn::Pruned { grid, rank },
-                shape => bail!("{TABLE_KEY} has shape {shape:?}, not [grid, rank]"),
+        let block = |name: &str| -> Option<usize> {
+            name.strip_prefix("blocks.")?
+                .split('.')
+                .next()?
+                .parse()
+                .ok()
+        };
+        let is_h3 = header
+            .keys()
+            .any(|name| block(name).is_some() && name.ends_with(".attn.qkv_proj.weight"));
+        if !is_h3 {
+            let diffusers = header
+                .keys()
+                .any(|name| name.starts_with("transformer_blocks."));
+            let hint = if diffusers {
+                " Its `transformer_blocks.*` tensors are the diffusers layout, which this loader \
+                 does not read."
+            } else {
+                ""
+            };
+            bail!(
+                "{} is not a MiniMax H3 denoiser in the original layout: it has no \
+                 `blocks.N.attn.qkv_proj.weight`.{hint}",
+                path.display()
+            );
+        }
+        let num_layers = header.keys().filter_map(|name| block(name)).max();
+        let adaln = match header.get(TABLE_KEY) {
+            Some((_, shape)) => match shape[..] {
+                [grid, rank] if grid >= 2 => AdaLn::Pruned { grid, rank },
+                _ => bail!(
+                    "{}: {TABLE_KEY} is {shape:?}, not a [grid, rank] table of two rows or more",
+                    path.display()
+                ),
             },
-            Err(_) => AdaLn::Full,
+            None => AdaLn::Full,
         };
-        let rope_inv_freq = match st.tensor(ROPE_KEY) {
-            Ok(buffer) => {
-                ensure!(
-                    buffer.dtype() == Dtype::F32,
-                    "{ROPE_KEY} is stored as {:?}, not F32",
-                    buffer.dtype()
-                );
-                let (values, _) = buffer.data().as_chunks::<4>();
-                Some(values.iter().map(|b| f32::from_le_bytes(*b)).collect())
-            }
-            Err(_) => None,
-        };
-        Ok(Self {
+        let config = H3DitConfig {
+            num_layers: num_layers.map_or(0, |last| last + 1),
             adaln,
-            rope_inv_freq,
+            ..config.clone()
+        };
+
+        let is_float =
+            |dtype: Dtype| matches!(dtype, Dtype::F16 | Dtype::BF16 | Dtype::F32 | Dtype::F64);
+        let mut missing = Vec::new();
+        let mut mismatches = Vec::new();
+        let mut expected = HashSet::new();
+        for (key, shape) in config.native_tensors() {
+            match header.get(&key) {
+                // The buffer is optional, and checked by value below.
+                _ if key == ROPE_KEY => {}
+                None => {
+                    mismatches.push(format!("it has no '{key}' {shape:?}"));
+                    missing.push(key.clone());
+                }
+                Some((_, found)) if *found != shape => {
+                    mismatches.push(format!("'{key}' is {found:?}, expected {shape:?}"));
+                }
+                Some((dtype, _)) if !is_float(*dtype) && !convrot.contains_key(&key) => {
+                    mismatches.push(format!(
+                        "'{key}' is stored as {dtype:?}, which the H3 loader does not read"
+                    ));
+                }
+                Some(_) => {}
+            }
+            expected.insert(key);
+        }
+
+        // A ConvRot layer's scale and marker are read with it, and the snapshot
+        // source drops every other marker.
+        let read_with_a_layer = |name: &str| {
+            [".weight_scale", ".comfy_quant"].iter().any(|suffix| {
+                name.strip_suffix(suffix)
+                    .is_some_and(|site| convrot.contains_key(&format!("{site}.weight")))
+            })
+        };
+        let dropped = |name: &str| name.ends_with(".comfy_quant") || name.ends_with(".input_scale");
+        let unused: Vec<String> = header
+            .keys()
+            .filter(|name| !expected.contains(*name) && !read_with_a_layer(name) && !dropped(name))
+            .cloned()
+            .collect();
+        mismatches.extend(
+            unused.iter().map(|name| {
+                format!("it contains '{name}', which the H3 denoiser does not consume")
+            }),
+        );
+
+        match header.get(ROPE_KEY) {
+            Some((Dtype::F32, _)) => {
+                let buffer = st.tensor(ROPE_KEY).context("reading rope.inv_freq")?;
+                let stored: Vec<f32> = (buffer.data().as_chunks::<4>().0.iter())
+                    .map(|bytes| f32::from_le_bytes(*bytes))
+                    .collect();
+                let computed = config.rope_inv_freq();
+                let same = stored.len() == computed.len()
+                    && stored
+                        .iter()
+                        .zip(&computed)
+                        .all(|(a, b)| (a - b).abs() <= 1e-6 * b.abs());
+                if !same {
+                    mismatches.push(format!(
+                        "{ROPE_KEY} is {stored:?}, but rope_theta {} over {} frequencies gives \
+                         {computed:?}",
+                        config.rope_theta, config.rope_freq_dim
+                    ));
+                }
+            }
+            Some((dtype, _)) => {
+                mismatches.push(format!("{ROPE_KEY} is stored as {dtype:?}, not F32"));
+            }
+            None => {}
+        }
+
+        let mut dtypes = BTreeMap::new();
+        for (dtype, _) in header.values() {
+            *dtypes.entry(format!("{dtype:?}")).or_insert(0) += 1;
+        }
+        Ok(Self {
+            path: path.to_path_buf(),
+            config,
+            tensors: header.len(),
+            dtypes,
+            convrot_layers: convrot.len(),
+            missing,
+            unused,
+            mismatches,
         })
+    }
+
+    /// Fail on the first of [`mismatches`](Self::mismatches), saying how many
+    /// more there are.
+    pub fn check(&self) -> Result<()> {
+        let Some((first, rest)) = self.mismatches.split_first() else {
+            return Ok(());
+        };
+        let more = match rest.len() {
+            0 => String::new(),
+            count => format!(" ({count} more)"),
+        };
+        bail!(
+            "{} is not the requested H3 denoiser: {first}{more}",
+            self.path.display()
+        )
     }
 }

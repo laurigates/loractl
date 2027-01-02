@@ -5,6 +5,8 @@
 #   "numpy",
 #   "safetensors",
 #   "diffusers @ git+https://github.com/huggingface/diffusers@f53d552036a0d1bd5570782a39cd40cfabf112bc",
+#   "comfy-kitchen==0.2.44",
+#   "packaging",
 # ]
 # ///
 """MiniMax H3 denoiser PyTorch reference for the loractl forward-parity fixtures (#204).
@@ -15,7 +17,7 @@ layout converter is a repository script and not part of the package; it is
 downloaded at the same commit. Network is needed only to regenerate: the
 fixtures are checked in and the Rust tests run offline.
 
-Two fixtures come out of one seeded tiny model:
+Three fixtures come out of one seeded tiny model:
 
 1. `tiny-h3-dit/model.safetensors` + `h3_dit_tiny_golden.json`: the FULL AdaLN
    form. The model is the real diffusers class; the saved state dict is
@@ -30,6 +32,18 @@ Two fixtures come out of one seeded tiny model:
    `[out, k]`. The fold is derived here from the tiny full model; its golden
    comes from the same diffusers model with only the modulation swapped for
    the folded tensors.
+3. `tiny-h3-dit-convrot/model.safetensors` + `tiny-h3-dit-convrot/golden.json`:
+   the pruned tensors of (2) stored the way the ComfyUI
+   `*_pruned_int8_convrot` single-file checkpoint stores them. The four
+   token-path Linears of each block are int8 ConvRot layers (`X.weight` I8,
+   `X.weight_scale` F32 `[d_out, 1]`, `X.comfy_quant` U8), quantized by
+   comfy-kitchen (Apache-2.0) at the version pinned above; the token refiner,
+   the norms and `condition_proj` are bfloat16; the folded AdaLN projections
+   are float16; the curve table, the patch projections, the output heads and
+   `rope.inv_freq` are float32. The group size is 16 where the real file uses
+   256, because the tiny Linears are 32, 96 and 160 wide. The
+   `py3-none-any` comfy-kitchen wheel imports `packaging` without declaring
+   it, and only its `eager` backend runs off CUDA.
 
 The fold (mean-centred truncated SVD of the time-embedding curve):
 
@@ -48,6 +62,7 @@ is `W' c + b'` with no SiLU.
 
 import argparse
 import copy
+import importlib.metadata
 import importlib.util
 import json
 import os
@@ -104,6 +119,13 @@ PRUNED_GRID = 33
 PRUNED_RANK = 4
 
 MODALITIES = 3  # 0 video, 1 text, 2 audio
+
+# The int8 ConvRot fixture: the Linears a ComfyUI repack quantizes, and the
+# rotation group size. The released repack uses 256; the tiny input widths (32,
+# 96, 160) are multiples of 16.
+CONVROT_SITES = ("attn.qkv_proj", "attn.out_proj", "mlp.fc1", "mlp.fc2")
+CONVROT_GROUP = 16
+COMFY_KITCHEN = "0.2.44"
 
 
 def build_model():
@@ -462,6 +484,64 @@ def pruned_model(model, pruned):
     return m.eval()
 
 
+def on_host_dtype(key):
+    """The dtype the on-host pruned checkpoint stores a float tensor in."""
+    if ".adaln_proj.linear." in key:
+        return torch.float16
+    norm = key.endswith(("norm.weight", "norm1.weight", "norm2.weight"))
+    if norm or key.startswith(("token_refiner.", "condition_proj.")):
+        return torch.bfloat16
+    return torch.float32
+
+
+def to_on_host(pruned):
+    """The pruned state in the layout of the ComfyUI int8 ConvRot checkpoint.
+
+    Returns the tensors and the facts the Rust test checks the file against.
+    """
+    from comfy_kitchen.tensor import QuantizedTensor
+
+    marker = json.dumps(
+        {"format": "int8_tensorwise", "convrot": True, "convrot_groupsize": CONVROT_GROUP}
+    ).encode("utf-8")
+    quantized = {
+        f"blocks.{i}.{site}.weight" for i in range(TINY["num_layers"]) for site in CONVROT_SITES
+    }
+    out = {}
+    for key, tensor in pruned.items():
+        if key not in quantized:
+            out[key] = tensor.to(on_host_dtype(key)).contiguous()
+            continue
+        site = key.removesuffix(".weight")
+        layer = QuantizedTensor.from_float(
+            tensor.float(),
+            "TensorWiseINT8Layout",
+            per_channel=True,
+            convrot=True,
+            convrot_groupsize=CONVROT_GROUP,
+        ).state_dict(key)
+        assert set(layer) == {key, f"{key}_scale"}, sorted(layer)
+        assert layer[key].dtype == torch.int8 and layer[key].shape == tensor.shape
+        assert layer[f"{key}_scale"].dtype == torch.float32
+        assert tuple(layer[f"{key}_scale"].shape) == (tensor.shape[0], 1)
+        out.update(layer)
+        out[f"{site}.comfy_quant"] = torch.tensor(list(marker), dtype=torch.uint8)
+    assert len(quantized & set(pruned)) == len(quantized), "a quantized site is not in the model"
+
+    dtypes = {}
+    for tensor in out.values():
+        name = str(tensor.dtype).removeprefix("torch.")
+        dtypes[name] = dtypes.get(name, 0) + 1
+    facts = {
+        "comfy_kitchen": COMFY_KITCHEN,
+        "group_size": CONVROT_GROUP,
+        "layers": len(quantized),
+        "tensors": len(out),
+        "dtypes": dict(sorted(dtypes.items())),
+    }
+    return out, facts
+
+
 def floats(tensor):
     """Row-major values as the shortest decimals that round-trip in float32."""
     return [float(str(x)) for x in np.asarray(tensor.detach().float(), dtype=np.float32).ravel()]
@@ -539,6 +619,15 @@ def main():
 
     pruned, stats = fold(model, native)
     save(args.out, "tiny-h3-dit-pruned", pruned)
+
+    installed = importlib.metadata.version("comfy-kitchen")
+    assert installed == COMFY_KITCHEN, installed
+    on_host, facts = to_on_host(pruned)
+    save(args.out, "tiny-h3-dit-convrot", on_host)
+    with open(os.path.join(args.out, "tiny-h3-dit-convrot", "golden.json"), "w") as f:
+        json.dump(facts, f)
+        f.write("\n")
+    print(f"on-host layout: {facts}", file=sys.stderr)
     folded = pruned_model(model, pruned)
     stages = staged_forward(folded, inp)
     stats["modulation_max_abs_diff"] = float(

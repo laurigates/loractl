@@ -648,9 +648,11 @@ mmdit-reference:
     uv run reference/mmdit_reference.py --out crates/loractl-core/tests/fixtures
 
 # Regenerate the checked-in tiny MiniMax H3 denoiser fixtures (#204): the full
-# and the pruned AdaLN form, each with its golden. Installs diffusers at a
-# pinned commit and downloads its layout converter at the same commit; torch
-# via uv. No model weights are downloaded.
+# and the pruned AdaLN form, each with its golden, and the pruned form as the
+# ComfyUI int8 ConvRot checkpoint stores it (tiny-h3-dit-convrot, quantized by
+# comfy-kitchen at a pinned version). Installs diffusers at a pinned commit and
+# downloads its layout converter at the same commit; torch via uv. No model
+# weights are downloaded.
 [group('maintenance')]
 h3-dit-reference:
     uv run reference/h3_dit_reference.py --out crates/loractl-core/tests/fixtures

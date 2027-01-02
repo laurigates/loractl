@@ -36,7 +36,9 @@
 //! - [`image_sample`] — preview images from the adapter while it trains (#221).
 //! - [`H3Dit`] — the MiniMax H3 video + audio denoiser in its original weight
 //!   layout, in the full and the pruned AdaLN form, with forward parity vs
-//!   diffusers on a tiny model (#204). Not wired into a trainer yet.
+//!   diffusers on a tiny model (#204). It loads float and int8 ConvRot
+//!   checkpoints one tensor at a time, in float or quantized to int8 or int4
+//!   on the way in. Not wired into a trainer yet.
 //! - [`bench`] — throughput measurement for a real run: the burn-side adapter
 //!   over the `loractl-bench` harness, timing a [`Trainer`]'s steps off its
 //!   own event stream and reporting `RESULT`/`SANITY`/`MODEL` lines (#110).

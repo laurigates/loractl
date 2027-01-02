@@ -125,9 +125,9 @@ impl WeightFile {
         }
     }
 
-    /// The files this one's loader reads. Only the Krea 2 denoiser can be
-    /// quantized from a config, and the H3 denoiser and the VAE have no fp8
-    /// loader.
+    /// The files this one's loader reads. Only the Krea 2 denoiser is
+    /// quantized from `compute.quant`, the H3 denoiser reads no scaled fp8,
+    /// and the VAE reads float files only.
     fn accepted(self) -> &'static str {
         match self {
             Self::Denoiser => {
@@ -136,7 +136,8 @@ impl WeightFile {
                  quantizes it on the device"
             }
             Self::H3Denoiser => {
-                "The MiniMax H3 loader reads only bf16, f16 and f32 files in the original layout"
+                "The MiniMax H3 loader reads only bf16, f16 and f32 files and int8 ConvRot \
+                 repacks, all in the original layout"
             }
             Self::TextEncoder => {
                 "Use a bf16, f16 or f32 file, or a scaled-fp8 (F8_E4M3) or int8 ConvRot one"
@@ -150,8 +151,10 @@ impl WeightFile {
     /// a denoiser or text encoder, none elsewhere.
     fn convrot_layers(self, st: &SafeTensors, path: &Path) -> Result<Layers> {
         match self {
-            Self::Denoiser | Self::TextEncoder => crate::convrot::layers(st, path),
-            Self::H3Denoiser | Self::Vae | Self::TrainingAdapter => Ok(Layers::new()),
+            Self::Denoiser | Self::H3Denoiser | Self::TextEncoder => {
+                crate::convrot::layers(st, path)
+            }
+            Self::Vae | Self::TrainingAdapter => Ok(Layers::new()),
         }
     }
 }
