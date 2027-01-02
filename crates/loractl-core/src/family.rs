@@ -13,7 +13,7 @@
 //! place that does.
 
 use crate::adapters::{LoraAdapters, LoraSite};
-use crate::config::{FlowConfig, ModelConfig, ModelVariant, TrainConfig};
+use crate::config::{FlowConfig, ModelConfig, ModelVariant, Precision, TrainConfig};
 use crate::dataset::CaptionLength;
 use crate::diffusion_trainer::describe_checkpoint;
 use crate::event::{PhaseCounters, PhaseName, TrainEvent};
@@ -39,6 +39,11 @@ macro_rules! with_family {
                 let $family = &crate::krea2::Krea2::new(variant);
                 $body
             }
+            variant @ (crate::config::ModelVariant::MossImage
+            | crate::config::ModelVariant::TinyMossImage) => {
+                let $family = &crate::moss_image::MossImage::new(variant);
+                $body
+            }
         }
     };
 }
@@ -51,7 +56,8 @@ pub struct FamilyInfo {
     pub name: &'static str,
     /// What messages call the denoiser.
     pub denoiser_label: &'static str,
-    /// Default denoiser file, relative to `model.base`.
+    /// Default denoiser, relative to `model.base`: a file, or a folder of
+    /// safetensors shards.
     pub denoiser_file: &'static str,
     /// Default text encoder, relative to `model.base`: a file, or a folder of
     /// safetensors shards.
@@ -71,13 +77,18 @@ pub struct FamilyInfo {
     pub base_model_version: &'static str,
     /// The key layout of the adapter file.
     pub export_format: ExportFormat,
-    /// How training timesteps are drawn when the config's `flow` section is at
-    /// its defaults.
+    /// A `lora.targets` pattern that matches every projection of the denoiser's
+    /// blocks, as messages suggest it.
+    pub block_targets: &'static str,
+    /// The `flow` values a config file gets for the fields it leaves out.
     pub flow: FlowConfig,
     /// Whether `output.sample_every` works.
     pub preview_images: bool,
     /// Whether `model.training_adapter` works.
     pub training_adapter: bool,
+    /// Why `compute.precision: f16` cannot hold this model's activations, if it
+    /// cannot.
+    pub f16_overflow: Option<&'static str>,
 }
 
 impl FamilyInfo {
@@ -102,13 +113,14 @@ impl FamilyInfo {
                 self.name
             );
         }
+        if let (Precision::F16, Some(reason)) = (config.compute.precision, self.f16_overflow) {
+            bail!(
+                "compute.precision = f16 is not supported for {}: {reason}; set \
+                 compute.precision to f32",
+                self.name
+            );
+        }
         Ok(())
-    }
-
-    /// The timestep settings this run uses, where `configured` does not decide.
-    /// `None` when it does.
-    pub(crate) fn flow_in_place_of(&self, configured: FlowConfig) -> Option<FlowConfig> {
-        (configured == FlowConfig::default() && configured != self.flow).then_some(self.flow)
     }
 }
 
@@ -198,10 +210,6 @@ impl EncodeRun<'_> {
 
     /// Report a step of a long encode, and fail if the run was asked to stop.
     /// An encoder that takes many captions at once calls this as it goes.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "no family encodes captions together yet")
-    )]
     pub fn progress(&self, detail: String, done: u64, total: u64) -> Result<()> {
         self.stop.check()?;
         self.phase(PhaseName::Encode, detail, Some((done, total)));

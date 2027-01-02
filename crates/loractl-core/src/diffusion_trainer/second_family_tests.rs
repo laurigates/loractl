@@ -238,12 +238,14 @@ impl ModelFamily for ToyFamily {
             caption_bytes: None,
             base_model_version: "toy",
             export_format: ExportFormat::KohyaSs,
+            block_targets: "mix",
             flow: FlowConfig {
                 shift: 5.0,
                 ..Default::default()
             },
             preview_images: false,
             training_adapter: false,
+            f16_overflow: None,
         }
     }
 
@@ -804,23 +806,4 @@ fn what_a_family_lacks_is_refused_by_name() {
         "{err}"
     );
     krea.check_supported(&config).unwrap();
-}
-
-#[test]
-fn a_family_sets_the_timesteps_only_while_the_config_does_not() {
-    let toy = ToyFamily(Rc::default()).info();
-    let untouched = FlowConfig::default();
-    assert_eq!(toy.flow_in_place_of(untouched), Some(toy.flow));
-    let chosen = FlowConfig {
-        logit_mean: 0.5,
-        ..untouched
-    };
-    assert_eq!(toy.flow_in_place_of(chosen), None);
-    for variant in [
-        ModelVariant::Krea2,
-        ModelVariant::Krea2Turbo,
-        ModelVariant::TinyKrea2,
-    ] {
-        assert_eq!(FamilyInfo::of(variant).flow_in_place_of(untouched), None);
-    }
 }

@@ -19,16 +19,16 @@
 //! rayon pool, all writing into that tensor's single buffer, so more threads do
 //! not mean more f32 copies.
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use burn::tensor::{BoolStore, DType, TensorData};
 use burn_store::bridge;
 use burn_store::burn_pack::{Error as PackError, Tensor as PackTensor};
 use memmap2::Mmap;
 use rayon::prelude::*;
 use safetensors::{Dtype, SafeTensors};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Range;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// The exact 256-entry fp8-e4m3fn → f32 decode table, indexed by the raw
@@ -117,6 +117,50 @@ impl WeightFile {
             Self::Vae => "Use a bf16, f16 or f32 file",
         }
     }
+}
+
+/// The safetensors files of the checkpoint at `path`: the file itself, the
+/// shards an `*.index.json` names, or what a folder in the HF layout holds under
+/// the file name `stem`.
+pub(crate) fn checkpoint_files(path: &Path, stem: &str) -> Result<Vec<PathBuf>> {
+    let index = if path.is_dir() {
+        let index = path.join(format!("{stem}.safetensors.index.json"));
+        if !index.is_file() {
+            let single = path.join(format!("{stem}.safetensors"));
+            ensure!(
+                single.is_file(),
+                "{} holds neither {stem}.safetensors.index.json nor {stem}.safetensors",
+                path.display()
+            );
+            return Ok(vec![single]);
+        }
+        index
+    } else if path.extension().is_some_and(|e| e == "json") {
+        path.to_path_buf()
+    } else {
+        return Ok(vec![path.to_path_buf()]);
+    };
+
+    #[derive(serde::Deserialize)]
+    struct Index {
+        weight_map: BTreeMap<String, String>,
+    }
+    let shown = index.display();
+    let text = std::fs::read_to_string(&index).with_context(|| format!("reading {shown}"))?;
+    let parsed: Index =
+        serde_json::from_str(&text).with_context(|| format!("parsing the shard index {shown}"))?;
+    let shards: BTreeSet<String> = parsed.weight_map.into_values().collect();
+    ensure!(!shards.is_empty(), "the shard index {shown} names no files");
+    shards
+        .into_iter()
+        .map(|shard| {
+            ensure!(
+                Path::new(&shard).file_name() == Some(shard.as_ref()),
+                "the shard index {shown} names '{shard}', which is not a plain file name"
+            );
+            Ok(index.with_file_name(shard))
+        })
+        .collect()
 }
 
 /// Refuse a safetensors file that stores weights as integers (an int8 or

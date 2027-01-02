@@ -64,14 +64,14 @@ fn model_sites_delegate_to_config_sites() {
 fn for_variant_maps_each_variant_to_its_architecture() {
     assert_eq!(
         MmditConfig::for_variant(ModelVariant::Krea2),
-        MmditConfig::krea2()
+        Some(MmditConfig::krea2())
     );
     assert_eq!(
         MmditConfig::for_variant(ModelVariant::Krea2Turbo),
-        MmditConfig::krea2()
+        Some(MmditConfig::krea2())
     );
     assert_eq!(
         MmditConfig::for_variant(ModelVariant::TinyKrea2),
-        MmditConfig::tiny_krea2()
+        Some(MmditConfig::tiny_krea2())
     );
 }

@@ -27,10 +27,14 @@ use std::path::{Path, PathBuf};
 /// the variant → denoiser-architecture mapping (Turbo is architecturally
 /// identical to Krea2; the variants differ only in the default denoiser
 /// filename).
+///
+/// # Panics
+/// For a variant of another family.
 pub(crate) fn variant_configs(
     variant: ModelVariant,
 ) -> (MmditConfig, Qwen3VlConfig, QwenVaeConfig, usize) {
-    let mmdit = MmditConfig::for_variant(variant);
+    let mmdit = MmditConfig::for_variant(variant)
+        .unwrap_or_else(|| panic!("{variant:?} is not a Krea 2 variant"));
     match variant {
         ModelVariant::Krea2 | ModelVariant::Krea2Turbo => (
             mmdit,
@@ -38,7 +42,7 @@ pub(crate) fn variant_configs(
             QwenVaeConfig::qwen_image(),
             512,
         ),
-        ModelVariant::TinyKrea2 => (mmdit, Qwen3VlConfig::tiny(), QwenVaeConfig::tiny(), 16),
+        _ => (mmdit, Qwen3VlConfig::tiny(), QwenVaeConfig::tiny(), 16),
     }
 }
 
@@ -72,7 +76,7 @@ impl ModelFamily for Krea2 {
         let (denoiser_file, base_model_version) = match self.variant {
             ModelVariant::Krea2 => ("raw.safetensors", "krea-2-raw"),
             ModelVariant::Krea2Turbo => ("turbo.safetensors", "krea-2-turbo"),
-            ModelVariant::TinyKrea2 => ("raw.safetensors", "tiny-krea2"),
+            _ => ("raw.safetensors", "tiny-krea2"),
         };
         let states = self.encoder.select_layers.len() * self.encoder.hidden_size;
         FamilyInfo {
@@ -87,9 +91,11 @@ impl ModelFamily for Krea2 {
             caption_bytes: Some(self.max_length * states * size_of::<f32>()),
             base_model_version,
             export_format: ExportFormat::Krea2Diffusers,
+            block_targets: r"blocks\.",
             flow: FlowConfig::default(),
             preview_images: true,
             training_adapter: true,
+            f16_overflow: None,
         }
     }
 

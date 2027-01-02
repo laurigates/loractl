@@ -104,6 +104,7 @@ pub mod mmdit;
 pub mod model;
 pub mod moss_cond;
 pub mod moss_dit;
+mod moss_image;
 pub mod probe;
 pub mod quant;
 pub mod qwen35;

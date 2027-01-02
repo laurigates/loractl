@@ -56,15 +56,15 @@
 //! no CLI. Parity: `tests/moss_cond_parity.rs`; memory:
 //! `tests/moss_cond_residency.rs`; the real files: `tests/qwen35_real.rs`.
 
-use crate::fp8::{WeightFile, load_fp8_snapshots_of};
+use crate::fp8::{WeightFile, checkpoint_files, load_fp8_snapshots_of};
 use crate::qwen35::{DecoderLayer, Qwen35Config, SequenceTables, ZeroCentredRmsNorm};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use burn::module::Module;
 use burn::tensor::{Device, Tensor, TensorData};
 use burn_store::burn_pack::Tensor as PackTensor;
 use burn_store::{FloatCastAdapter, ModuleAdapter, ModuleSnapshot, PyTorchToBurnAdapter, bridge};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::path::{Path, PathBuf};
+use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
 
 /// The pipeline's `max_sequence_length`: a templated caption is cut to this
 /// many tokens.
@@ -153,49 +153,6 @@ impl MossTokenizer {
     }
 }
 
-/// The safetensors files of the text encoder at `path`: the file itself, the
-/// shards an `*.index.json` names, or what a folder in the HF layout holds.
-fn weight_files(path: &Path) -> Result<Vec<PathBuf>> {
-    let index = if path.is_dir() {
-        let index = path.join("model.safetensors.index.json");
-        if !index.is_file() {
-            let single = path.join("model.safetensors");
-            ensure!(
-                single.is_file(),
-                "{} holds neither model.safetensors.index.json nor model.safetensors",
-                path.display()
-            );
-            return Ok(vec![single]);
-        }
-        index
-    } else if path.extension().is_some_and(|e| e == "json") {
-        path.to_path_buf()
-    } else {
-        return Ok(vec![path.to_path_buf()]);
-    };
-
-    #[derive(serde::Deserialize)]
-    struct Index {
-        weight_map: BTreeMap<String, String>,
-    }
-    let shown = index.display();
-    let text = std::fs::read_to_string(&index).with_context(|| format!("reading {shown}"))?;
-    let parsed: Index =
-        serde_json::from_str(&text).with_context(|| format!("parsing the shard index {shown}"))?;
-    let shards: BTreeSet<String> = parsed.weight_map.into_values().collect();
-    ensure!(!shards.is_empty(), "the shard index {shown} names no files");
-    shards
-        .into_iter()
-        .map(|shard| {
-            ensure!(
-                Path::new(&shard).file_name() == Some(shard.as_ref()),
-                "the shard index {shown} names '{shard}', which is not a plain file name"
-            );
-            Ok(index.with_file_name(shard))
-        })
-        .collect()
-}
-
 /// A checkpoint tensor's name within the text trunk, `None` for the parts
 /// that conditioning never reads, and an error for anything else.
 ///
@@ -239,7 +196,7 @@ impl StreamedTrunk {
     pub fn open(path: &Path, config: Qwen35Config) -> Result<Self> {
         let source = path.display().to_string();
         let mut snapshots = Vec::new();
-        for file in weight_files(path)? {
+        for file in checkpoint_files(path, "model")? {
             snapshots.extend(
                 load_fp8_snapshots_of(&file, WeightFile::TextEncoder)
                     .with_context(|| format!("reading the text encoder at {source}"))?,

@@ -222,7 +222,8 @@ impl MmditConfig {
         raw.div_ceil(128) * 128
     }
 
-    /// The MMDiT architecture for a config-level [`ModelVariant`] — the one
+    /// The MMDiT architecture for a config-level [`ModelVariant`], `None` for a
+    /// variant whose denoiser is not an MMDiT — the one
     /// home of the variant → architecture mapping (the diffusion trainer's
     /// `variant_configs` delegates here). Turbo is architecturally identical
     /// to Krea2 (same 430 tensor keys); the variants differ only in the
@@ -232,10 +233,11 @@ impl MmditConfig {
     /// plain-serde config vocabulary and `config.rs` stays free of burn-adjacent
     /// model code, while this file owns the architectures (same split as
     /// `quant::quant_value` for [`crate::config::Quant`]).
-    pub fn for_variant(variant: ModelVariant) -> Self {
+    pub fn for_variant(variant: ModelVariant) -> Option<Self> {
         match variant {
-            ModelVariant::Krea2 | ModelVariant::Krea2Turbo => Self::krea2(),
-            ModelVariant::TinyKrea2 => Self::tiny_krea2(),
+            ModelVariant::Krea2 | ModelVariant::Krea2Turbo => Some(Self::krea2()),
+            ModelVariant::TinyKrea2 => Some(Self::tiny_krea2()),
+            ModelVariant::MossImage | ModelVariant::TinyMossImage => None,
         }
     }
 
