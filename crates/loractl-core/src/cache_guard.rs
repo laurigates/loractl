@@ -1,5 +1,11 @@
 //! One check on what the encoder cache hands back: the conditioning stack is
-//! exactly `max_length` positions long.
+//! as long as this run's text encoder makes it.
+//!
+//! For an encoder that pads every caption ([`CaptionLength::Fixed`]) that is
+//! exactly `max_length` positions. One that does not
+//! ([`CaptionLength::UpTo`]) has no such length to compare with, so there the
+//! check covers what is left: the length is in range, the mask has the same,
+//! and everything else about the shape agrees across the dataset.
 //!
 //! The cache ([`crate::dataset`]) keys on
 //! [`encoder_fingerprint`](crate::diffusion_trainer::encoder_fingerprint) and
@@ -30,8 +36,66 @@
 //! a guard on the *conditioning contract* ([`crate::qwen3vl`]), not part of
 //! the file/bucket/cache pipeline.
 
-use anyhow::{Result, bail};
+use crate::dataset::{CaptionLength, CondShapes, PreparedDataset};
+use anyhow::{Result, bail, ensure};
 use std::path::Path;
+
+/// Bail unless the conditioning of every caption in `prepared`, its tag-dropout
+/// variants and the empty caption could have come from an encoder that returns
+/// `length` tokens per caption.
+pub(crate) fn check_conditioning(
+    prepared: &PreparedDataset,
+    length: CaptionLength,
+    dataset: &Path,
+    fingerprint: &str,
+) -> Result<()> {
+    let max_length = match length {
+        CaptionLength::Fixed(max_length) => {
+            let lengths = prepared.items.iter().map(|item| item.cond_shape[1]);
+            return check_conditioning_lengths(lengths, max_length, dataset, fingerprint);
+        }
+        CaptionLength::UpTo(max_length) => max_length,
+    };
+    let captions = prepared.items.iter().flat_map(|item| {
+        let own = (&item.cond_path, (item.cond_shape, item.mask_shape));
+        let variants = item
+            .variants
+            .iter()
+            .zip(item.variant_shapes.iter().copied());
+        std::iter::once(own).chain(variants)
+    });
+    let empty = prepared.empty_conditioning.iter();
+    let empty = empty.map(|e| (&e.path, (e.cond_shape, e.mask_shape)));
+    let mut first: Option<(&Path, CondShapes)> = None;
+    for (path, (cond, mask)) in captions.chain(empty) {
+        let advice = format!(
+            "Delete {}/.loractl-cache and run again to encode the captions anew \
+             (fingerprint {fingerprint})",
+            dataset.display()
+        );
+        let [one, tokens, states, width] = cond;
+        ensure!(
+            one == 1 && (1..=max_length).contains(&tokens),
+            "the cached conditioning {} is {cond:?}, but this run's text encoder returns one \
+             caption of 1 to {max_length} tokens. {advice}",
+            path.display()
+        );
+        ensure!(
+            mask == [1, tokens],
+            "the cached conditioning {} is {cond:?} but its mask is {mask:?}. {advice}",
+            path.display()
+        );
+        let (first_path, (first_cond, _)) = *first.get_or_insert((path, (cond, mask)));
+        ensure!(
+            first_cond[2..] == [states, width],
+            "the cached conditioning {} is {cond:?} but {} is {first_cond:?}, and a batch may \
+             hold both. {advice}",
+            path.display(),
+            first_path.display()
+        );
+    }
+    Ok(())
+}
 
 /// Bail unless every cached conditioning stack is `max_length` positions long.
 ///

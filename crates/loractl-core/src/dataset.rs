@@ -4,7 +4,7 @@
 //! Implements the kohya/ai-toolkit folder convention the roadmap targets: a
 //! directory of images with same-named `.txt` caption files. Images are
 //! grouped into **aspect-ratio buckets** (each dimension a multiple of
-//! [`BUCKET_ALIGN`] = 16 — the Krea 2 constraint `ae.compression · patch`),
+//! [`BUCKET_ALIGN`] = 16 — the side of one image token),
 //! resized cover-style + center-cropped to their bucket, VAE-encoded once,
 //! and the latents cached to disk; captions are conditioning-encoded once and
 //! cached the same way. Caching is what makes per-step cost tractable at 12B:
@@ -182,6 +182,14 @@
 //! `.cond.safetensors` because `reference/krea2_lora_train.py` selects a
 //! caption's entry by that glob and must find exactly one.
 //!
+//! ## Captions of different lengths
+//!
+//! A family whose text encoder keeps each caption at its own length
+//! ([`CaptionLength::UpTo`]) caches stacks that differ in `s`. They are cached
+//! as encoded, and only a batch that mixes lengths pads: on the right, with
+//! zeros that its mask excludes ([`DatasetBatch::text_lengths`]). The empty
+//! caption and the tag-dropout variants have lengths of their own.
+//!
 //! Like the rest of `loractl-core`, this module emits no output and imports
 //! no CLI.
 
@@ -194,13 +202,12 @@ use burn::tensor::Device;
 use burn::tensor::{Int, Tensor, TensorData};
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 
-/// Every bucket dimension is a multiple of this: Krea 2's
-/// `ae.compression (8) · patch (2)` — the resolution granularity the latent
-/// patch grid supports.
+/// Every bucket dimension is a multiple of this: the image pixels one image
+/// token covers, per side. For Krea 2 that is `ae.compression (8) · patch (2)`.
 pub const BUCKET_ALIGN: u32 = 16;
 
 /// The aspect ratios buckets are generated for (width : height) under
@@ -211,6 +218,16 @@ const ASPECTS: [(u32, u32); 7] = [(1, 1), (4, 3), (3, 4), (3, 2), (2, 3), (16, 9
 /// full alignment step — a zero-sided bucket is not a bucket.
 fn align_down(v: f64) -> u32 {
     ((v.max(0.0) as u32) / BUCKET_ALIGN * BUCKET_ALIGN).max(BUCKET_ALIGN)
+}
+
+/// How many text tokens a family's text encoder returns per caption.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaptionLength {
+    /// Always this many. Shorter captions are padded by the encoder, and its
+    /// mask says where.
+    Fixed(usize),
+    /// As many as the caption needs, up to this many, without padding.
+    UpTo(usize),
 }
 
 /// One resolution bucket.
@@ -238,7 +255,7 @@ pub fn generate_buckets(resolution: u32) -> Result<Vec<Bucket>> {
     if !resolution.is_multiple_of(BUCKET_ALIGN) {
         bail!(
             "dataset.resolution = {resolution} must be a multiple of {BUCKET_ALIGN} \
-             (Krea 2's compression × patch grid)"
+             (the grid of the VAE and the denoiser)"
         );
     }
     let align = |v: f64| -> u32 {
@@ -300,13 +317,13 @@ pub fn generate_grid_buckets(resolution: u32, min_side: u32) -> Result<Vec<Bucke
     if !resolution.is_multiple_of(BUCKET_ALIGN) {
         bail!(
             "dataset.resolution = {resolution} must be a multiple of {BUCKET_ALIGN} \
-             (Krea 2's compression × patch grid)"
+             (the grid of the VAE and the denoiser)"
         );
     }
     if min_side == 0 || !min_side.is_multiple_of(BUCKET_ALIGN) {
         bail!(
             "dataset.min_bucket_resolution = {min_side} must be a non-zero multiple of \
-             {BUCKET_ALIGN} (Krea 2's compression × patch grid)"
+             {BUCKET_ALIGN} (the grid of the VAE and the denoiser)"
         );
     }
     if min_side > resolution {
@@ -1009,9 +1026,11 @@ pub struct CachedItem {
     pub cond_shape: [usize; 4],
     /// `[1, s]`.
     pub mask_shape: [usize; 2],
-    /// Conditioning file of each tag-dropout variant (#220), same shapes as
-    /// [`Self::cond_path`]'s. Empty when `caption_tag_dropout_rate` is `0`.
+    /// Conditioning file of each tag-dropout variant (#220). Empty when
+    /// `caption_tag_dropout_rate` is `0`.
     pub variants: Vec<PathBuf>,
+    /// Conditioning and mask shape of each of [`Self::variants`].
+    pub variant_shapes: Vec<CondShapes>,
     /// Index into [`PreparedDataset::buckets`].
     pub bucket: usize,
 }
@@ -1048,8 +1067,7 @@ pub struct PreparedDataset {
 pub struct EmptyConditioning {
     /// The `*.empty.cond.safetensors` file holding `"conditioning"` + `"mask"`.
     pub path: PathBuf,
-    /// `[1, s, n, d]` — must equal every item's, or a mixed batch could not
-    /// be concatenated ([`plan_dataset`] enforces it).
+    /// `[1, s, n, d]`.
     pub cond_shape: [usize; 4],
     /// `[1, s]`.
     pub mask_shape: [usize; 2],
@@ -1225,10 +1243,12 @@ pub struct BatchPlan {
 pub struct DatasetBatch {
     /// Latents `[b, z, h', w']`.
     pub latents: Tensor<4>,
-    /// Conditioning `[b, s, n, d]`.
+    /// Conditioning `[b, s, n, d]`, where `s` is the longest row's length.
     pub conditioning: Tensor<4>,
-    /// Conditioning mask `[b, s]`.
+    /// Conditioning mask `[b, s]`, 0 on every padded token.
     pub mask: Tensor<2, Int>,
+    /// Each row's own length, before it was padded to `s`.
+    pub text_lengths: Vec<usize>,
 }
 
 impl PreparedDataset {
@@ -1378,20 +1398,42 @@ impl PreparedDataset {
                             item.variants.len()
                         )
                     })?;
-                    let (cond, mask) =
-                        load_conditioning(path, &item.cond_shape, &item.mask_shape, device)?;
+                    let (cond_shape, mask_shape) = &item.variant_shapes[variant as usize];
+                    let (cond, mask) = load_conditioning(path, cond_shape, mask_shape, device)?;
                     conditioning.push(cond);
                     masks.push(mask);
                 }
             }
         }
+        let text_lengths: Vec<usize> = conditioning.iter().map(|c| c.dims()[1]).collect();
+        let longest = text_lengths.iter().copied().max().unwrap_or(0);
+        let conditioning = conditioning
+            .into_iter()
+            .map(|c| pad_tokens(c, longest))
+            .collect();
+        // compute::cat is float-only; the masks are 0/1, so the round trip is exact.
+        let masks = masks
+            .into_iter()
+            .map(|m| pad_tokens(m.float(), longest))
+            .collect();
         Ok(DatasetBatch {
             latents: crate::compute::cat(latents, 0),
             conditioning: crate::compute::cat(conditioning, 0),
-            // compute::cat is float-only; the masks are 0/1, so the round trip is exact.
-            mask: crate::compute::cat(masks.into_iter().map(|m| m.float()).collect(), 0).int(),
+            mask: crate::compute::cat(masks, 0).int(),
+            text_lengths,
         })
     }
+}
+
+/// `row`, `[1, s, …]`, with zeros appended along `s` up to `length`.
+fn pad_tokens<const D: usize>(row: Tensor<D>, length: usize) -> Tensor<D> {
+    let mut padding = row.dims();
+    if padding[1] == length {
+        return row;
+    }
+    padding[1] = length - padding[1];
+    let zeros = Tensor::<D>::zeros(padding, &row.device()).cast(row.dtype());
+    crate::compute::cat(vec![row, zeros], 1)
 }
 
 /// Read and upload one item's latent, checking it against the plan.
@@ -1761,7 +1803,7 @@ fn cache_key(name: &str) -> Option<Option<(String, String)>> {
 }
 
 /// A conditioning entry's `[1, s, n, d]` and mask `[1, s]` shapes.
-type CondShapes = ([usize; 4], [usize; 2]);
+pub type CondShapes = ([usize; 4], [usize; 2]);
 
 /// The shapes of the conditioning file at `path`, or `None` on a miss.
 fn cached_cond_shapes(path: &Path) -> Result<Option<CondShapes>> {
@@ -1943,10 +1985,53 @@ pub fn decode_window() -> usize {
 ///   on a miss, and every buffer it produces is one the loop then encodes.
 /// - **Nothing observable depends on the window size**, so a machine's core
 ///   count cannot change a single cached byte.
+///
+/// Every conditioning entry must have one shape.
 pub fn prepare_dataset(
     config: &DatasetConfig,
     fingerprint: &str,
     device: &Device,
+    encode_image: impl FnMut(Tensor<4>) -> Result<Tensor<4>>,
+    encode_caption: impl FnMut(&str) -> Result<(Tensor<4>, Tensor<2, Int>)>,
+    progress: impl FnMut(DatasetProgress<'_>),
+) -> Result<PreparedDataset> {
+    prepare_with(
+        config,
+        fingerprint,
+        device,
+        Shapes::Equal,
+        encode_image,
+        encode_caption,
+        progress,
+    )
+}
+
+/// Which conditioning shapes one dataset may hold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Shapes {
+    /// A caption, its variants and the empty caption have one shape.
+    Equal,
+    /// They may differ in length. Only
+    /// [`check_conditioning`](crate::cache_guard::check_conditioning) then
+    /// checks them, so the caller must run it.
+    AnyLength,
+}
+
+impl From<CaptionLength> for Shapes {
+    fn from(length: CaptionLength) -> Self {
+        match length {
+            CaptionLength::Fixed(_) => Self::Equal,
+            CaptionLength::UpTo(_) => Self::AnyLength,
+        }
+    }
+}
+
+/// [`prepare_dataset`] for a family's [`CaptionLength`].
+pub(crate) fn prepare_with(
+    config: &DatasetConfig,
+    fingerprint: &str,
+    device: &Device,
+    allowed: Shapes,
     mut encode_image: impl FnMut(Tensor<4>) -> Result<Tensor<4>>,
     mut encode_caption: impl FnMut(&str) -> Result<(Tensor<4>, Tensor<2, Int>)>,
     mut progress: impl FnMut(DatasetProgress<'_>),
@@ -2048,8 +2133,12 @@ pub fn prepare_dataset(
 
             // Tag-dropout variants (#220): none at rate 0.
             let variants = entry_variants(entry, paths.stem, &cache, config);
+            let mut variant_shapes = Vec::with_capacity(variants.len());
             for (k, variant) in variants.iter().enumerate() {
-                let Some(text) = &variant.text else { continue };
+                let Some(text) = &variant.text else {
+                    variant_shapes.push((cond_shape, mask_shape));
+                    continue;
+                };
                 let shapes = match cached_cond_shapes(&variant.path)? {
                     Some(shapes) => shapes,
                     None => {
@@ -2066,7 +2155,10 @@ pub fn prepare_dataset(
                         write_conditioning(&cache, &variant.path, encoded)?
                     }
                 };
-                check_batchable(&variant.path, shapes, &paths.cond, (cond_shape, mask_shape))?;
+                if allowed == Shapes::Equal {
+                    check_batchable(&variant.path, shapes, &paths.cond, (cond_shape, mask_shape))?;
+                }
+                variant_shapes.push(shapes);
             }
 
             items.push(CachedItem {
@@ -2076,6 +2168,7 @@ pub fn prepare_dataset(
                 cond_shape,
                 mask_shape,
                 variants: variants.into_iter().map(|v| v.path).collect(),
+                variant_shapes,
                 bucket: entry.bucket,
             });
         }
@@ -2101,7 +2194,9 @@ pub fn prepare_dataset(
             cond_shape,
             mask_shape,
         };
-        check_empty_matches_items(&empty, &items)?;
+        if allowed == Shapes::Equal {
+            check_empty_matches_items(&empty, &items)?;
+        }
         Some(empty)
     } else {
         None
@@ -2114,6 +2209,84 @@ pub fn prepare_dataset(
         empty_conditioning,
         content_hash,
     })
+}
+
+/// The captions [`prepare_with`] would have to encode, so that an encoder can
+/// take many in one call.
+pub(crate) struct MissingCaptions {
+    cache: DatasetCache,
+    /// Each distinct text and every cache file it belongs in, in scan order.
+    pending: Vec<(String, Vec<PathBuf>)>,
+}
+
+impl MissingCaptions {
+    /// Look for the captions, tag-dropout variants and empty caption of
+    /// `config` in the cache. Reads image headers and captions only.
+    pub(crate) fn find(config: &DatasetConfig, fingerprint: &str) -> Result<Self> {
+        config.validate()?;
+        let mut buckets = bucket_set(config)?;
+        let entries = scan_dataset(&config.path, &mut buckets, config.no_upscale)?;
+        let cache = DatasetCache::new(&config.path, fingerprint)?;
+
+        let mut wanted = Vec::new();
+        for entry in &entries {
+            let stem = file_stem(entry)?;
+            let hash = caption_hash(&entry.caption);
+            wanted.push((entry.caption.clone(), cache.cond_path(stem, &hash)));
+            let variants = entry_variants(entry, stem, &cache, config);
+            wanted.extend(variants.into_iter().filter_map(|v| Some((v.text?, v.path))));
+        }
+        if config.caption_dropout_rate > 0.0 {
+            wanted.push((String::new(), cache.empty_cond_path()));
+        }
+
+        let mut pending: Vec<(String, Vec<PathBuf>)> = Vec::new();
+        let mut by_text = HashMap::new();
+        let mut seen = HashSet::new();
+        for (text, path) in wanted {
+            if path.is_file() || !seen.insert(path.clone()) {
+                continue;
+            }
+            let at = *by_text.entry(text.clone()).or_insert_with(|| {
+                pending.push((text, Vec::new()));
+                pending.len() - 1
+            });
+            pending[at].1.push(path);
+        }
+        Ok(Self { cache, pending })
+    }
+
+    /// How many distinct texts are missing.
+    pub(crate) fn len(&self) -> usize {
+        self.pending.len()
+    }
+
+    /// Encode all of them, at most `at_once` in one call of `encode`, and cache
+    /// each call's results before the next.
+    pub(crate) fn encode(
+        self,
+        at_once: usize,
+        mut encode: impl FnMut(&[&str]) -> Result<Vec<(Tensor<4>, Tensor<2, Int>)>>,
+    ) -> Result<()> {
+        for group in self.pending.chunks(at_once) {
+            let texts: Vec<&str> = group.iter().map(|(text, _)| text.as_str()).collect();
+            let encoded = encode(&texts)
+                .with_context(|| format!("encoding {} captions together", texts.len()))?;
+            if encoded.len() != texts.len() {
+                bail!(
+                    "the text encoder returned {} results for {} captions",
+                    encoded.len(),
+                    texts.len()
+                );
+            }
+            for ((_, paths), tensors) in group.iter().zip(encoded) {
+                for path in paths {
+                    write_conditioning(&self.cache, path, tensors.clone())?;
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 /// A dropped row's conditioning is concatenated with kept rows' on the batch
@@ -2176,6 +2349,16 @@ fn check_batchable(
 pub fn plan_dataset(
     config: &DatasetConfig,
     fingerprint: &str,
+    progress: impl FnMut(DatasetProgress<'_>),
+) -> Result<PreparedDataset> {
+    plan_with(config, fingerprint, Shapes::Equal, progress)
+}
+
+/// [`plan_dataset`] for a family's [`CaptionLength`].
+pub(crate) fn plan_with(
+    config: &DatasetConfig,
+    fingerprint: &str,
+    allowed: Shapes,
     mut progress: impl FnMut(DatasetProgress<'_>),
 ) -> Result<PreparedDataset> {
     config.validate()?;
@@ -2217,7 +2400,12 @@ pub fn plan_dataset(
             ),
         };
         let variants = entry_variants(entry, paths.stem, &cache, config);
-        for variant in variants.iter().filter(|v| v.text.is_some()) {
+        let mut variant_shapes = Vec::with_capacity(variants.len());
+        for variant in &variants {
+            if variant.text.is_none() {
+                variant_shapes.push((cond_shape, mask_shape));
+                continue;
+            }
             let Some(shapes) = cached_cond_shapes(&variant.path)? else {
                 bail!(
                     "tag-dropout conditioning cache miss after the encode phase — did the \
@@ -2225,7 +2413,10 @@ pub fn plan_dataset(
                     variant.path.display()
                 );
             };
-            check_batchable(&variant.path, shapes, &paths.cond, (cond_shape, mask_shape))?;
+            if allowed == Shapes::Equal {
+                check_batchable(&variant.path, shapes, &paths.cond, (cond_shape, mask_shape))?;
+            }
+            variant_shapes.push(shapes);
         }
 
         items.push(CachedItem {
@@ -2235,6 +2426,7 @@ pub fn plan_dataset(
             cond_shape,
             mask_shape,
             variants: variants.into_iter().map(|v| v.path).collect(),
+            variant_shapes,
             bucket: entry.bucket,
         });
     }
@@ -2257,7 +2449,9 @@ pub fn plan_dataset(
             cond_shape,
             mask_shape,
         };
-        check_empty_matches_items(&empty, &items)?;
+        if allowed == Shapes::Equal {
+            check_empty_matches_items(&empty, &items)?;
+        }
         Some(empty)
     } else {
         None

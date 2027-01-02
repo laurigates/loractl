@@ -88,8 +88,7 @@ pub fn preflight_advisory(config: &TrainConfig) -> Option<String> {
     // 67.9 GiB, int8's ~17.1 GB step OOMed). Warning about resolution there
     // would name the second-largest problem.
     if config.dataset.resolution > MEASURED_RESOLUTION && config.compute.quant != Quant::None {
-        let (mmdit, _, vae, caption_tokens) =
-            crate::diffusion_trainer::variant_configs(config.model.variant);
+        let (mmdit, _, vae, caption_tokens) = crate::krea2::variant_configs(config.model.variant);
         let compression = vae.spatial_compression();
         let batch = config.dataset.batch_size.max(1) as usize;
         let here = crate::mmdit::token_geometry(
