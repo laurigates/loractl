@@ -353,6 +353,19 @@ run-cuda config="config/examples/lora.yaml":
 quant-probe denoiser quant="int8":
     cargo run --release -p loractl-core --features cuda --example quant_probe -- {{denoiser}} --quant {{quant}}
 
+# Resident footprint of a quantized base from tensor shapes alone (#204, Gate 1):
+# random tensors, no weights and no model code, since packed storage depends on
+# shape only. Arms: krea2 (calibration against ADR-0005), h3-all, h3-no-adaln,
+# h3-adaln-only, h3-pruned (the set a real run would hold). Prints one
+# QUANT_FOOTPRINT_SUMMARY line and fails if the device logged a warning.
+# It does not measure activations or a training step (`just step-probe` does
+# that), nor whether the AdaLN projections can be removed.
+# It fills the card: check what else holds memory there first.
+# e.g. `just quant-footprint h3-pruned --quant int4 --cleanup-every 1`
+[group('probe')]
+quant-footprint *args:
+    cargo run --release -p loractl-core --features cuda --example quant_footprint -- "$@"
+
 # ADR-0005 step-VRAM probe (#96, #25): run a few REAL DiffusionTrainer steps
 # from a config and report peak resident VRAM per LoRA target set, so this is
 # the sweep that confirms a config fits the 24 GB card. Note what Addendum 2
@@ -582,6 +595,14 @@ export-reference:
 [group('maintenance')]
 krea2-lora-keys-reference:
     uv run reference/krea2_lora_keys_reference.py --out crates/loractl-core/tests/golden
+
+# Regenerate the MiniMax H3 shape golden (#204, Gate 1): every denoiser tensor's
+# name and shape, from diffusers' H3 classes at a pinned commit on torch's meta
+# device. No weights. Fails if a published total no longer matches. Needs network
+# on the first run (the git dependency).
+[group('maintenance')]
+h3-shapes-reference:
+    uv run reference/h3_shapes_reference.py --out crates/loractl-core/tests/golden
 
 # Regenerate the optim.schedule golden from diffusers' own schedule code at a
 # pinned tag (#247). Pure-Python AST extraction; no torch.

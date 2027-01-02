@@ -1,6 +1,11 @@
 //! `just test-cuda` and `just test-wgpu` name the test files they build, so a GPU
 //! test in a file they do not name would never run. This fails instead.
+//!
+//! The dispatch commands in `gpu.yml`'s header are checked against its inputs.
 
+use figment::Figment;
+use figment::providers::{Format, Yaml};
+use std::collections::BTreeMap;
 use std::path::Path;
 
 /// The one command line of a justfile recipe.
@@ -44,4 +49,32 @@ fn every_gpu_test_is_built_and_selected_by_its_recipe() {
         }
     }
     assert!(checked >= 10, "only {checked} GPU tests found");
+}
+
+/// GitHub refuses a dispatch that leaves out a required input without a default.
+#[test]
+fn every_documented_gpu_dispatch_passes_the_required_inputs() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let workflow = std::fs::read_to_string(root.join("../../.github/workflows/gpu.yml")).unwrap();
+    let inputs: BTreeMap<String, serde_json::Value> = Figment::from(Yaml::string(&workflow))
+        .extract_inner("on.workflow_dispatch.inputs")
+        .unwrap();
+    let required: Vec<&String> = (inputs.iter())
+        .filter(|(_, input)| input["required"] == true && input.get("default").is_none())
+        .map(|(name, _)| name)
+        .collect();
+    let commands: Vec<&str> = (workflow.lines())
+        .filter_map(|line| line.strip_prefix('#'))
+        .map(str::trim)
+        .filter(|line| line.starts_with("gh workflow run gpu.yml"))
+        .collect();
+    assert!(commands.len() >= 5, "only {} found", commands.len());
+    for command in commands {
+        for name in &required {
+            assert!(
+                command.contains(&format!("-f {name}=")),
+                "`{command}` leaves out {name}"
+            );
+        }
+    }
 }
