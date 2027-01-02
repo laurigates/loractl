@@ -91,6 +91,19 @@ on:
         required: false
         type: string
         default: --quant int4
+      h3_step_probe:
+        description: "Also run the #204 MiniMax H3 step probe on this denoiser checkpoint (a path on the runner)"
+        required: false
+        type: string
+        # Empty skips the job. No default path, for the reason given at
+        # `bench_dataset`.
+        default: ""
+      h3_step_probe_args:
+        description: "Flags forwarded to `just h3-step-probe <checkpoint>`, e.g. --shape 512x512x1 --steps 5"
+        required: false
+        type: string
+        # Empty climbs the probe's default ladder.
+        default: ""
 
 permissions:
   contents: read
@@ -395,4 +408,76 @@ jobs:
         with:
           name: h3-load-probe-log
           path: h3-load-probe.log
+          if-no-files-found: error
+
+  # The #204 step probe: quantize the same checkpoint on load at int4, then run a
+  # few block-checkpointed training steps with AdamW updates on synthetic items
+  # at each of a ladder of sequence lengths, up to the first that does not fit.
+  # Opt-in via `h3_step_probe`, which names the checkpoint, because it fills the
+  # card on purpose: stop the other processes on it first. Finding the end of
+  # what fits is the result, so the job is green once one shape fits. Read the
+  # H3_STEP_PROBE_SHAPE lines with the example's header.
+  #
+  #   gh workflow run gpu.yml -f bench_dataset=unused -f h3_step_probe=/path/on/the/runner.safetensors
+  h3-step-probe:
+    name: H3 step probe (#204, self-hosted GPU)
+    if: inputs.h3_step_probe != ''
+    runs-on: [self-hosted, gpu, cuda]
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      # Before the build, which takes minutes. 18 GiB is the measured int4 base
+      # (15,149 MiB of card) plus what the probe predicts for its smallest
+      # default shape (about 1,750 MiB with the adapters), rounded up. The probe
+      # checks each shape against the free memory itself.
+      - name: Preflight — checkpoint present and GPU uncontended
+        shell: bash -euo pipefail {0}
+        env:
+          CHECKPOINT: ${{ inputs.h3_step_probe }}
+        run: |
+          if [ ! -f "$CHECKPOINT" ]; then
+            echo "::error::H3 denoiser checkpoint not found: $CHECKPOINT"
+            exit 1
+          fi
+          free_mib=$(nvidia-smi --query-gpu=memory.free --format=csv,noheader,nounits | head -1)
+          echo "GPU free: ${free_mib} MiB"
+          nvidia-smi --query-compute-apps=pid,process_name,used_gpu_memory --format=csv || true
+          if [ "$free_mib" -lt 18432 ]; then
+            echo "::error::only ${free_mib} MiB GPU memory free; the int4 H3 base and the smallest step need about 18 GiB."
+            echo "If it is an idle ComfyUI cache, release it and re-dispatch:"
+            echo "  curl -X POST http://127.0.0.1:8188/free -H 'Content-Type: application/json' -d '{\"unload_models\":true,\"free_memory\":true}'"
+            exit 1
+          fi
+
+      # The rust-toolchain.toml pin, with superseded pins pruned (#254).
+      - name: Install Rust
+        uses: ./.github/actions/rust-pinned
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2.9.3
+        with:
+          # Persistent self-hosted runner — see the cuda job's cache-bin note.
+          cache-bin: "false"
+
+      # Mirrors `just h3-step-probe <checkpoint> [flags]`. `pipefail` and the
+      # `env:` indirection are for the reasons given in the bench job;
+      # `$PROBE_ARGS` is unquoted because it must word-split.
+      - name: H3 step probe
+        shell: bash -euo pipefail {0}
+        env:
+          CHECKPOINT: ${{ inputs.h3_step_probe }}
+          PROBE_ARGS: ${{ inputs.h3_step_probe_args }}
+        run: |
+          # shellcheck disable=SC2086
+          just h3-step-probe "$CHECKPOINT" $PROBE_ARGS 2>&1 | tee h3-step-probe.log
+
+      # `always()`: every shape that ran is in the log, also if a later one
+      # killed the process.
+      - name: Upload probe log
+        if: always()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: h3-step-probe-log
+          path: h3-step-probe.log
           if-no-files-found: error
