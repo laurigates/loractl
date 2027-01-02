@@ -15,6 +15,15 @@ generation in ComfyUI, on a 24 GB card (details below).
 The strategy and gap analysis for the Krea 2 image-diffusion target is
 [ADR-0004](adrs/0004-krea2-image-diffusion-target.md).
 
+The second image target is **MOSS-Image**
+([#236](https://github.com/laurigates/loractl/issues/236),
+[ADR-0016](adrs/0016-moss-image-target.md)): `model.variant: moss-image`. Each of
+its three models, and four whole training steps, match PyTorch on tiny weights,
+and the exported file is checked against ComfyUI's key map. What is open needs the
+real files and a GPU: a fit probe (`just step-probe`), the opt-in real-weight
+parity tests, and a LoRA that visibly works in ComfyUI.
+`gh workflow run gpu.yml -f moss_image=true` runs the first two.
+
 ## Text-domain harness (M1–M5)
 
 - **M1 — Skeleton.** Workspace, CLI (`train`/`sample`/`completions`), config

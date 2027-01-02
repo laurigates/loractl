@@ -60,8 +60,8 @@ dataset:
   with the count and the first few names, and `loractl captions check` lists
   them all. A folder holding nothing else fails fast (`no .png/.jpg/.jpeg images
   found in …`).
-- **`resolution` must be a multiple of 16** (Krea 2's compression × patch
-  grid). An unaligned value is a config error, not a panic.
+- **`resolution` must be a multiple of 16**, the side of one image token in both
+  supported models. An unaligned value is a config error, not a panic.
 
 ### Captions
 
@@ -253,6 +253,57 @@ box never scales the source up.
 The pipeline itself — bucket generation, the cache layout and its fingerprint
 keying, and the encode-once-per-example contract — is documented in
 [`crates/loractl-core/src/dataset.rs`](../crates/loractl-core/src/dataset.rs).
+
+## MOSS-Image
+
+`model.variant: moss-image` trains a LoRA for MOSS-Image, Base or SFT. Nothing
+has been measured on the real model yet, so start with
+`just step-probe <config> --steps 3`; [ADR-0016](adrs/0016-moss-image-target.md)
+lists what is known.
+
+```sh
+loractl init --preset moss-image-comfyui -o moss-image.yaml
+```
+
+**Files.** With `model.base` set to a download of
+`OpenMOSS-Team/MOSS-Image-Base`, its `transformer/`, `text_encoder/`,
+`tokenizer/` and `vae/` are used as they are. In a ComfyUI models folder, name
+the files:
+
+| Key | File | From |
+|---|---|---|
+| `model.denoiser` | `diffusion_models/moss_image_base_bf16.safetensors` | `Comfy-Org/MOSS-Image` |
+| `model.text_encoder` | `text_encoders/qwen3.5_9b_bf16.safetensors` | `Comfy-Org/Qwen3.5` |
+| `model.vae` | `vae/flux2-vae.safetensors` or `vae/flux2-vae_small.safetensors` | `Comfy-Org/MOSS-Image` |
+
+The `int8_convrot` files in the same repos are refused: take bf16 or scaled fp8 and
+set `compute.quant`. A folder of shards also works for `model.denoiser` and
+`model.text_encoder`.
+
+**Tokenizer.** Only MOSS-Image's own file is accepted. Without `model.tokenizer`
+and `<base>/tokenizer/tokenizer.json` it is fetched once (20 MB, no account
+needed).
+
+**Timesteps.** A `flow` field you leave out takes the model's own default:
+
+| | `logit_mean` | `logit_std` | `shift` |
+|---|---|---|---|
+| Krea 2 | 0 | 1 | 3 |
+| MOSS-Image | 1.09 | 0.95 | 1 |
+
+MOSS-Image's are the last training stage of its technical report and
+KohakuMossTrainer's default, without the cutoff and the 1% of uniform timesteps
+both have. A value you write, in the file, the environment or an API request, is
+used as it is.
+
+**Targets.** `'^layers\.\d+\.proj\.'` is every projection of the 42 blocks.
+
+**Captions** of up to 4096 tokens are used in full. The 9B text encoder runs on the
+CPU, layer by layer, for up to 64 captions at once: besides the page cache it needs
+about 3 GB of memory, and up to 4 GB more for 64 very long captions.
+
+**Not supported**, and refused before the run starts: preview images
+(`output.sample_every`), `model.training_adapter` and `compute.precision: f16`.
 
 ## Sample images
 
