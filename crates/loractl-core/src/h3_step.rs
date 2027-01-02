@@ -13,21 +13,25 @@
 //!
 //! | Quantity | Value |
 //! |---|---|
-//! | Noise levels | one base value shifted twice: `σ` video at 12, `σ` audio at 3 ([`stream_sigmas`]) |
+//! | Noise level | the base value shifted at 12, the video stream's `σ` ([`stream_sigmas`]) |
 //! | Video rows | the latent noised at the video `σ` ([`noised_sample`]), then patchified |
 //! | Audio rows | the caller's noise as it is, or none ([`H3AudioPolicy`]) |
-//! | Time of a row | `1 − σ`, unscaled ([`model_time`]): the video's for caption and video rows, the audio's for audio rows |
+//! | Time of a row | `1 − σ`, unscaled ([`model_time`]), for caption and video rows; 0 for audio rows |
 //! | Target | `x₀ − ε` on the video rows ([`data_ward_target`]) |
 //! | Loss | the unweighted mean squared error over the video rows |
 //!
-//! Audio and caption rows are read by the attention and are not scored. The
-//! audio rows carry the audio stream's own time because that is what H3's
-//! pipeline gives them: diffusers' `before_denoise.py` (commit `f53d5520`)
-//! starts every row at the video time (line 1212), so caption rows keep it,
-//! writes `audio_timestep` to the generated audio rows (line 1214), and takes
-//! that from the audio scheduler, which steps the video scheduler's base grid
-//! at its own shift (lines 1224 to 1226 and 1243). The noise is not scaled to
-//! that time: the rows hold `ε`, which is an audio latent at `σ = 1` only.
+//! Audio and caption rows are read by the attention and are not scored.
+//! Caption rows carry the video time because that is what H3's pipeline gives
+//! them: diffusers' `before_denoise.py` (commit `f53d5520`) starts every row
+//! at the video time (line 1212).
+//!
+//! The audio rows hold the caller's noise `ε` as it is. Pure noise is an audio
+//! latent at `σ = 1`, so the rows carry model time 0. H3's pipeline gives its
+//! generated audio rows the audio scheduler's time at the same step (lines
+//! 1214, 1224 to 1226 and 1243), which a step without a soundtrack cannot
+//! reproduce: it has no audio `x₀` to noise to that level. Time 0 keeps the
+//! rows' content and their time in agreement. Which choice trains the better
+//! adapter is not known.
 //!
 //! The step draws no random numbers. The base value and both noises come from
 //! the caller, so a resumed run can repeat them.
@@ -82,7 +86,7 @@ use burn::tensor::{Tensor, TensorData, TensorReadError};
 #[derive(Debug, Clone)]
 pub enum H3AudioPolicy {
     /// The audio rows a clip of this length has, holding the caller's noise
-    /// `[rows, audio_in_channels]` as it is, at the audio stream's time.
+    /// `[rows, audio_in_channels]` as it is, at model time 0 (`σ = 1`).
     NoiseRows(Tensor<2>),
     /// No audio rows. H3's own pipelines never build this sequence.
     NoRows,
@@ -203,8 +207,11 @@ impl H3StepRows {
     }
 }
 
-/// One base value as the video rows' noise level and the two streams' model
-/// times.
+/// The model time of audio rows that hold pure noise: `1 − σ` at `σ = 1`.
+const NOISE_AUDIO_TIME: f32 = 0.0;
+
+/// One base value as the video rows' noise level and model time, and the
+/// audio rows' model time.
 struct StreamLevels {
     video_sigma: f32,
     video_time: f32,
@@ -223,7 +230,7 @@ impl StreamLevels {
         Self {
             video_sigma: sigmas.video.clone().into_scalar(),
             video_time: model_time(sigmas.video).into_scalar(),
-            audio_time: model_time(sigmas.audio).into_scalar(),
+            audio_time: NOISE_AUDIO_TIME,
         }
     }
 }

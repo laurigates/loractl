@@ -326,7 +326,8 @@ fn reference_loss(model: &H3Dit, set: &LoraAdapters, audio: Audio) -> f64 {
     let flat: usize = LATENT.iter().product();
     let sigmas = stream_sigmas(tensor(vec![BASE], [1], &device));
     let video_time = model_time(sigmas.video.clone()).into_scalar::<f32>();
-    let audio_time = model_time(sigmas.audio).into_scalar::<f32>();
+    // Audio rows hold pure noise, which is an audio latent at σ = 1.
+    let audio_time = 0.0_f32;
 
     let x0 = latents(&device).reshape([1, flat]);
     let eps = noise(&device).reshape([1, flat]);
@@ -388,17 +389,18 @@ fn the_loss_is_the_mean_squared_error_over_the_video_rows() {
 #[test]
 fn the_model_times_are_one_minus_sigma() {
     let (video_sigma, video_time) = sigma_and_time(12.0);
-    let (audio_sigma, audio_time) = sigma_and_time(3.0);
     // The test would not tell `σ` from `1 − σ` at a base where they coincide.
-    assert!((video_sigma - video_time).abs() > 0.5 && (audio_sigma - audio_time).abs() > 0.1);
-    assert!(video_time < audio_time);
+    assert!((video_sigma - video_time).abs() > 0.5);
+    // Audio rows hold pure noise: σ = 1, so their time is 0, below the video's.
+    let audio_time = 0.0;
+    assert!(audio_time < video_time);
 
     let device = cpu_device();
     let close = |ours: f32, by_hand: f64| (f64::from(ours) - by_hand).abs() < 1e-6;
     let with_audio = rows(Audio::Noise, &device).layout.timesteps;
     assert_eq!(with_audio.len(), 2);
-    assert!(close(with_audio[0], video_time), "{with_audio:?}");
-    assert!(close(with_audio[1], audio_time), "{with_audio:?}");
+    assert!(close(with_audio[0], audio_time), "{with_audio:?}");
+    assert!(close(with_audio[1], video_time), "{with_audio:?}");
     let without = rows(Audio::None, &device).layout.timesteps;
     assert_eq!(without.len(), 1);
     assert!(close(without[0], video_time), "{without:?}");
@@ -407,7 +409,7 @@ fn the_model_times_are_one_minus_sigma() {
 #[test]
 fn caption_and_video_rows_carry_the_video_time_and_audio_rows_the_audio_time() {
     let device = cpu_device();
-    let (video_time, audio_time) = (sigma_and_time(12.0).1 as f32, sigma_and_time(3.0).1 as f32);
+    let (video_time, audio_time) = (sigma_and_time(12.0).1 as f32, 0.0_f32);
     for audio in POLICIES {
         let layout = rows(audio, &device).layout;
         let by_hand = layout_by_hand(audio, video_time, audio_time);
@@ -429,7 +431,8 @@ fn caption_and_video_rows_carry_the_video_time_and_audio_rows_the_audio_time() {
     let text_and_video = TEXT_LEN + VIDEO_ROWS;
     let with_audio = rows(Audio::Noise, &device).layout;
     assert_eq!(with_audio.seq_len(), text_and_video + AUDIO_ROWS);
-    assert_eq!(with_audio.timestep_indices[..TEXT_LEN], [0; TEXT_LEN]);
+    // Time 0, the audio rows', sorts first, so the video time is entry 1.
+    assert_eq!(with_audio.timestep_indices[..TEXT_LEN], [1; TEXT_LEN]);
     assert_eq!(rows(Audio::None, &device).layout.seq_len(), text_and_video);
 }
 
