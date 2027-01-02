@@ -148,6 +148,11 @@ lint-vae-real:
 lint-qwen3vl-real:
     cargo clippy -p loractl-core --all-targets --features qwen3vl-real -- -D warnings
 
+# Lint the opt-in qwen35-real feature path (compiles the ignored real MOSS-Image conditioner tests).
+[group('quality')]
+lint-qwen35-real:
+    cargo clippy -p loractl-core --all-targets --features qwen35-real -- -D warnings
+
 # Lint the opt-in mmdit-real feature path (compiles the ignored real-MMDiT test).
 [group('quality')]
 lint-mmdit-real:
@@ -304,6 +309,18 @@ test-vae-real:
 [group('test')]
 test-qwen3vl-real:
     cargo test --release -p loractl-core --features qwen3vl-real -- --ignored real_qwen3vl_conditioning_matches_transformers_golden
+
+# Check MOSS-Image's real tokenizer against transformers' token ids (needs
+# `just moss-tokenizer-reference` first).
+[group('test')]
+test-moss-tokenizer-real:
+    cargo test -p loractl-core --features qwen35-real --test qwen35_real -- --ignored real_moss_tokenizer_matches_transformers
+
+# Run the opt-in real Qwen3.5-9B conditioning parity test (needs
+# `just qwen35-real-reference` first). --release: a 9B-parameter forward.
+[group('test')]
+test-qwen35-real:
+    cargo test --release -p loractl-core --features qwen35-real --test qwen35_real -- --ignored --nocapture real_moss_conditioning_matches_transformers_golden
 
 # Run the opt-in real Krea-2-Raw MMDiT staged-parity test (needs
 # `just mmdit-real-reference` first). Depth-truncated real widths — see the test docs.
@@ -640,6 +657,24 @@ qwen3vl-reference:
 [group('maintenance')]
 qwen3vl-real-reference:
     uv run reference/qwen3vl_reference.py --real --out crates/loractl-core/tests/fixtures
+
+# Regenerate the checked-in tiny Qwen3.5 fixture for MOSS-Image's conditioner
+# (weights, tokenizer, goldens; fetches one pinned chat template, torch via uv).
+[group('maintenance')]
+qwen35-reference:
+    uv run reference/qwen35_reference.py --out crates/loractl-core/tests/fixtures
+
+# Fetch MOSS-Image's real tokenizer (20 MB, pinned, uncommitted) and regenerate
+# the checked-in token ids.
+[group('maintenance')]
+moss-tokenizer-reference:
+    uv run reference/qwen35_reference.py --real-tokenizer --out crates/loractl-core/tests/fixtures
+
+# Generate the (uncommitted) goldens of the real Qwen3.5-9B text encoder for the
+# opt-in parity test. Downloads 18 GB, or pass `--model-dir <MOSS-Image-Base>`.
+[group('maintenance')]
+qwen35-real-reference *args:
+    uv run reference/qwen35_reference.py --real --out crates/loractl-core/tests/fixtures {{args}}
 
 # Regenerate the checked-in tiny MMDiT parity fixture (weights + golden;
 # downloads krea-ai/krea-2's mmdit.py at a pinned commit; torch via uv).

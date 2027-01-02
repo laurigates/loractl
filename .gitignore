@@ -29,6 +29,15 @@
 /crates/loractl-core/tests/fixtures/qwen3vl_real_golden.json
 /crates/loractl-core/tests/fixtures/qwen3vl_real_golden.safetensors
 
+# Real MOSS-Image conditioner files (the 20 MB tokenizer and the 9B goldens),
+# generated locally by `just moss-tokenizer-reference` and `just
+# qwen35-real-reference` for the opt-in `qwen35-real` tests (#236) — never
+# committed. The tiny Qwen3.5 fixture IS committed (see
+# tests/fixtures/tiny-qwen35/).
+/crates/loractl-core/tests/fixtures/qwen35-real/
+/crates/loractl-core/tests/fixtures/qwen35_real_golden.json
+/crates/loractl-core/tests/fixtures/qwen35_real_golden.safetensors
+
 # Real Krea-2-Raw MMDiT fixtures (the 26.3 GB raw.safetensors download + the
 # ~6 GB depth-truncated f32 re-save + golden), generated locally by
 # `just mmdit-real-reference` for the opt-in `mmdit-real` test (M11) — never
