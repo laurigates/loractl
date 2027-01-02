@@ -8,6 +8,9 @@
 //! counting allocator sees every weight that is materialized and nothing of
 //! the file.
 //!
+//! A second part bounds what long captions add: nothing between layers but
+//! their own states, and two copies of the attention scores inside one.
+//!
 //! One test in this binary: the counter is global.
 
 use burn::module::Module;
@@ -154,10 +157,10 @@ fn the_streamed_encode_holds_one_layer_whatever_the_depth() {
     let layer = layer_bytes(LayerKind::Linear).max(layer_bytes(LayerKind::Full));
     assert!(layer > 3_000_000);
     let table = (4 * config(1).vocab_size * config(1).hidden_size) as isize;
-    let rows: Vec<Vec<i64>> = vec![vec![1, 2, 3, 4, 5, 6], vec![7, 8]];
+    let short: Vec<Vec<i64>> = vec![vec![1, 2, 3, 4, 5, 6], vec![7, 8]];
     // The encode's peak, and what was live each time a layer had finished,
     // above the live total the encode started at.
-    let measure = |depth: usize| -> (isize, Vec<isize>) {
+    let measure = |depth: usize, rows: &[Vec<i64>]| -> (isize, Vec<isize>) {
         let trunk = StreamedTrunk::open(&file(depth), config(depth)).unwrap();
         let mut between = Vec::with_capacity(depth);
         let mut layers_peak = 0;
@@ -165,7 +168,7 @@ fn the_streamed_encode_holds_one_layer_whatever_the_depth() {
         // The embedding table is read whole before the first layer; the peak
         // of interest starts after it.
         let out = trunk
-            .encode(&rows, &device, &mut |done, _| {
+            .encode(rows, &device, &mut |done, _| {
                 if done == 1 {
                     PEAK.store(live(), Ordering::Relaxed);
                 }
@@ -182,9 +185,9 @@ fn the_streamed_encode_holds_one_layer_whatever_the_depth() {
     };
 
     // The first call fills thread pools that later calls reuse.
-    measure(4);
-    let (shallow, _) = measure(4);
-    let (deep, between) = measure(DEPTH);
+    measure(4, &short);
+    let (shallow, _) = measure(4, &short);
+    let (deep, between) = measure(DEPTH, &short);
     eprintln!(
         "layer {layer} B: peak {shallow} B over 4, {deep} B over {DEPTH}; between {between:?}"
     );
@@ -203,6 +206,32 @@ fn the_streamed_encode_holds_one_layer_whatever_the_depth() {
     assert!(
         between.iter().all(|&live| live < layer / 10),
         "{between:?} B live after each layer, against a {layer} B layer and a {table} B table"
+    );
+
+    // Captions of 16 lengths. What stays between layers is their hidden states
+    // and RoPE tables, and nothing that grows with the square of a length.
+    let rows: Vec<Vec<i64>> = (241..=256).map(|len| vec![7; len]).collect();
+    let (_, between) = measure(4, &rows);
+    let tokens: usize = rows.iter().map(Vec::len).sum();
+    let per_token = config(1).hidden_size + 2 * config(1).rotary_dim();
+    let linear = (4 * tokens * per_token) as isize;
+    let square = 4 * 256 * 256;
+    eprintln!("16 lengths: {linear} B of states and tables, {square} B a mask; {between:?}");
+    assert!(
+        between.iter().all(|&live| live < linear + square / 2),
+        "{between:?} B live after each layer, against {linear} B of states and tables"
+    );
+
+    // Full attention holds two arrays of one value per head and pair of tokens
+    // at its peak, and the mask. On the real model at 4096 tokens that is
+    // 2.2 GB, which the memory figures of ADR-0016 count.
+    let long = [vec![7; 2048]];
+    let (peak, _) = measure(4, &long);
+    let scores = (4 * config(1).num_attention_heads * 2048 * 2048) as isize;
+    eprintln!("2048 tokens: peak {peak} B, {scores} B a copy of the scores");
+    assert!(
+        2 * scores < peak && 2 * peak < 5 * scores,
+        "peak {peak} B is not two copies of {scores} B and a little more"
     );
 
     // Control: the resident trunk holds every layer.
