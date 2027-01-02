@@ -479,13 +479,16 @@ fn train(
         let rows = item.rows(&model.config, device)?;
         let (loss, grads) = checkpointed_step(model, &set, rows, LOSS_SCALE)
             .with_context(|| format!("reading the loss of step {step}"))?;
-        let mut reading = StepReading {
+        let reading = StepReading {
             loss,
             ms: ms(),
             adapter_sum: None,
         };
-        if !reading.has_healthy_loss() {
-            readings.steps.push(reading);
+        // Recorded before the backward's readings: a step that fails after its
+        // loss was read keeps that loss in the shape's line.
+        let healthy = reading.has_healthy_loss();
+        readings.steps.push(reading);
+        if !healthy {
             return Ok(());
         }
 
@@ -495,9 +498,9 @@ fn train(
         set = optim.step(LEARNING_RATE, set, grads);
         let updated = factors(&set).map(|factor| factor.val().inner());
         let sum = read_abs_sum(updated, "adapters").with_context(|| format!("step {step}"))?;
+        let reading = readings.steps.last_mut().expect("pushed above");
         reading.adapter_sum = Some(sum);
         reading.ms = ms();
-        readings.steps.push(reading);
     }
     readings.allocator = Allocator::read(device);
     Ok(())

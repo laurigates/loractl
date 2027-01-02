@@ -429,7 +429,7 @@ jobs:
 
       # Before the build, which takes minutes. 18 GiB is the measured int4 base
       # (15,149 MiB of card) plus what the probe predicts for its smallest
-      # default shape (about 1,750 MiB with the adapters), rounded up. The probe
+      # default shape (about 1,725 MiB with the adapters), rounded up. The probe
       # checks each shape against the free memory itself.
       - name: Preflight — checkpoint present and GPU uncontended
         shell: bash -euo pipefail {0}
