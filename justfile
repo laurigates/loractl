@@ -382,10 +382,10 @@ run-cuda config="config/examples/lora.yaml":
 # krea2() depth on cuda as int8 (default) or int4 and report coverage, resident
 # VRAM (int8 ≈ 13–15 GB, int4 ≈ 8 GB), and real-weight dequant error.
 # Linux+NVIDIA + a 24 GB GPU; needs the multi-GB checkpoint. int4: `just
-# quant-probe <denoiser> int4`.
+# quant-probe <denoiser> int4`; MOSS-Image: `just quant-probe <denoiser> int8 moss-image`.
 [group('probe')]
-quant-probe denoiser quant="int8":
-    cargo run --release -p loractl-core --features cuda --example quant_probe -- {{denoiser}} --quant {{quant}}
+quant-probe denoiser quant="int8" variant="krea2":
+    cargo run --release -p loractl-core --features cuda --example quant_probe -- {{denoiser}} --quant {{quant}} --variant {{variant}}
 
 # ADR-0005 step-VRAM probe (#96, #25): run a few REAL DiffusionTrainer steps
 # from a config and report peak resident VRAM per LoRA target set, so this is
@@ -450,6 +450,16 @@ bench-offline *args:
     mkdir -p tmp/bench/dataset
     cp crates/loractl-core/tests/fixtures/dataset-tiny/* tmp/bench/dataset/
     cargo run --release -p loractl-core --example bench_step -- config/probes/tiny-bench.yaml "$@"
+
+# What `step_probe` and `bench_step` do with a MOSS-Image config, offline: the
+# tiny fixture on ndarray. The numbers are meaningless.
+[group('probe')]
+moss-probe-offline:
+    rm -rf tmp/moss-probe
+    mkdir -p tmp/moss-probe/dataset
+    cp crates/loractl-core/tests/fixtures/dataset-tiny/* tmp/moss-probe/dataset/
+    cargo run -p loractl-core --example step_probe -- config/probes/tiny-moss-image.yaml --steps 3
+    cargo run -p loractl-core --example bench_step -- config/probes/tiny-moss-image.yaml
 
 # Materialize a PINNED PUBLIC captioned dataset into loractl's image + .txt
 # layout. `just dataset-fetch` with no arguments lists the registry; otherwise
@@ -749,6 +759,12 @@ lora-metadata-keys-reference:
 [group('maintenance')]
 moss-dit-reference:
     uv run reference/moss_dit_reference.py --out crates/loractl-core/tests/fixtures
+
+# Regenerate the tiny MOSS-Image bundle and its training golden: a LoRA trained by
+# PyTorch on the official model class (requires uv and network).
+[group('maintenance')]
+moss-image-train-reference:
+    uv run reference/moss_image_train_reference.py --out crates/loractl-core/tests/fixtures
 
 # Generate the (uncommitted) real-weight MOSS-Image golden from a downloaded
 # single-file denoiser, truncated to its first blocks (requires uv and network).
